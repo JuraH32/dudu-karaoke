@@ -8,23 +8,24 @@
 
 namespace kl {
 
-// Shared audio context + chirp latency test controller used by all native backends
 struct SharedEngineState {
     EngineConfig cfg{};
     EngineTelemetry tel{};
+    std::mutex telMutex{};
+
     vox::VocalParams vocalParams{};
     vox::VocalChain vocalChain{};
+    ChannelMixer inputMixer{};
 
     SpscRing<float> liveRing{65536};
     DriftResampler resampler{};
-    TaggedCaptureRing captureRing{262144}; // ~5.4 s @ 48 kHz
+    TaggedCaptureRing captureRing{262144};
 
     LockFreeLog<CbStamp, 4096> txCbLog{};
     LockFreeLog<CbStamp, 4096> rxCbLog{};
     LockFreeLog<HwStamp, 512> txHwLog{};
     LockFreeLog<HwStamp, 512> rxHwLog{};
 
-    // Monotonic frame counters (updated only on respective audio thread)
     std::atomic<int64_t> txFrames{0};
     std::atomic<int64_t> rxFrames{0};
 
@@ -35,11 +36,11 @@ struct SharedEngineState {
     std::atomic<bool> chirpDone{false};
     std::atomic<int32_t> chirpPos{0};
     std::atomic<int64_t> chirpN0{-1};
-    std::atomic<int64_t> chirpRxFrameAtN0{-1}; // for Mode A full-duplex loop domain
-    std::atomic<int32_t> chirpChanMask{3};     // bit0=L, bit1=R
+    std::atomic<int64_t> chirpRxFrameAtN0{-1};
+    std::atomic<int32_t> chirpChanMask{3};
     std::atomic<float> chirpGain{0.35f};
 
-    // Live meters (updated on audio thread, read on UI thread at 30 fps)
+    // Live meters & RT-safe atomic error flags (zero string alloc on RT thread!)
     std::atomic<float> inPeak{0.f};
     std::atomic<float> inRms{0.f};
     std::atomic<float> outPeak{0.f};
@@ -48,11 +49,14 @@ struct SharedEngineState {
     std::atomic<int64_t> usbPktsOk{0};
     std::atomic<int64_t> usbPktsErr{0};
     std::atomic<bool> fullDuplexGlitch{false};
+    std::atomic<int32_t> rtErrorCode{0};       // non-zero on AAudio disconnect / USB ENODEV
+    std::atomic<int32_t> inputChannelMode{0};  // 0=AUTO, 1=L, 2=R, 3=SUM
 
-    void resetRuntime(double fsIn, double fsOut, double targetFillFrames) {
+    void resetRuntime(double fsIn, double fsOut, double marginFrames, double inBurstFrames) {
         liveRing.reset();
-        resampler.reset(fsIn, fsOut, targetFillFrames);
+        resampler.reset(fsIn, fsOut, marginFrames, inBurstFrames);
         captureRing.reset();
+        inputMixer.reset();
         txCbLog.reset();
         rxCbLog.reset();
         txHwLog.reset();
@@ -73,6 +77,8 @@ struct SharedEngineState {
         usbPktsOk.store(0, std::memory_order_relaxed);
         usbPktsErr.store(0, std::memory_order_relaxed);
         fullDuplexGlitch.store(false, std::memory_order_relaxed);
+        rtErrorCode.store(0, std::memory_order_relaxed);
+        inputChannelMode.store(cfg.inputChannelMode, std::memory_order_relaxed);
         vocalChain.prepare(fsOut > 0.0 ? fsOut : 48000.0);
     }
 
@@ -100,7 +106,6 @@ struct SharedEngineState {
         outRms.store(std::sqrt(s2 / std::max(1, n)), std::memory_order_relaxed);
     }
 
-    // Inject chirp samples into mono buffer when testActive & chirpArmed
     inline void renderChirpMono(float* dst, int nFrames, int64_t txFirstFrame, int64_t rxFirstFrameForLoop) {
         std::memset(dst, 0, sizeof(float) * size_t(nFrames));
         if (!chirpArmed.load(std::memory_order_acquire)) return;
@@ -139,8 +144,7 @@ public:
     virtual void pollTelemetry(SharedEngineState& st) {}
 };
 
-// ---------- Build JSON for Telemetry ----------
-inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig& req) {
+inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig& req, int32_t rtErr) {
     std::ostringstream o;
     o.precision(3);
     o << std::fixed;
@@ -149,12 +153,14 @@ inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig&
     o << "\"running\":" << (t.running ? "true" : "false") << ",";
     o << "\"backend\":\"" << jsonEscape(t.backendName) << "\",";
     o << "\"error\":\"" << jsonEscape(t.errorMsg) << "\",";
+    o << "\"rt_error_code\":" << rtErr << ",";
     o << "\"open_ms\":" << t.openMs << ",";
     o << "\"requested\":{";
     o << "\"backend\":" << req.backend << ",\"topology\":" << req.topology
       << ",\"perf\":" << req.perfMode << ",\"sharing\":" << req.sharingMode
       << ",\"mmap_policy\":" << req.mmapPolicy << ",\"preset\":" << req.inputPreset
       << ",\"usage\":" << req.outputUsage << ",\"sample_rate\":" << req.sampleRate
+      << ",\"opensl_stream\":" << req.openSlStreamType
       << ",\"format\":" << req.format << ",\"in_ch\":" << req.inChannels
       << ",\"out_ch\":" << req.outChannels << ",\"buffer_bursts\":" << req.bufferBursts
       << ",\"in_device\":" << req.inDeviceId << ",\"out_device\":" << req.outDeviceId;
@@ -173,13 +179,19 @@ inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig&
       << ",\"mmap_in\":" << (t.mmapIn ? "true" : "false")
       << ",\"mmap_out\":" << (t.mmapOut ? "true" : "false")
       << ",\"mmap_api_avail\":" << (t.mmapApiAvailable ? "true" : "false")
-      << ",\"adpf_active\":" << (t.adpfActive ? "true" : "false");
+      << ",\"adpf_active\":" << (t.adpfActive ? "true" : "false")
+      << ",\"usb_speed\":" << t.usbSpeed
+      << ",\"usb_period_us\":" << t.usbServicePeriodUs
+      << ",\"usb_pkts_per_urb\":" << t.usbPktsPerUrb
+      << ",\"usb_num_urbs\":" << t.usbNumUrbs
+      << ",\"usb_reap_in_cb\":" << (t.usbReapInCbActual ? "true" : "false");
     o << "},";
     o << "\"runtime\":{";
     o << "\"xruns_in\":" << t.xrunsIn << ",\"xruns_out\":" << t.xrunsOut
       << ",\"usb_pkts_ok\":" << t.usbPacketsOk << ",\"usb_pkts_err\":" << t.usbPacketsErr
       << ",\"rep_in_ms\":" << t.repInMs << ",\"rep_out_ms\":" << t.repOutMs
-      << ",\"ring_fill_ms\":" << t.ringFillMs << ",\"drift_ppm\":" << t.driftPpm
+      << ",\"ring_fill_ms\":" << t.ringFillMs << ",\"ring_margin_ms\":" << t.ringMarginMs
+      << ",\"drift_ppm\":" << t.driftPpm
       << ",\"cb_mean_ms\":" << t.cbMeanPeriodMs << ",\"cb_max_ms\":" << t.cbMaxPeriodMs
       << ",\"cb_work_max_ms\":" << t.cbMaxWorkMs
       << ",\"ts_source_in\":\"" << jsonEscape(t.tsSourceIn) << "\""
@@ -188,7 +200,6 @@ inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig&
     return o.str();
 }
 
-// ---------- Build JSON for Latency Analysis Result + Decomposition ----------
 struct TrialDecomposition {
     bool isLoopDomain = false;
     double rtAppMs = 0.0;
@@ -278,8 +289,7 @@ inline std::string trialResultToJson(const lat::LatencyResult& r, const TrialDec
     return o.str();
 }
 
-// ---------- Execute one acoustic trial against active native backend ----------
-inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backend,
+inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr<IAudioBackend>& backend,
                                     int signalType, double distMeters, double cabinTempC,
                                     int chanMask, float txGainDb, double maxLagMs) {
     lat::LatencyResult errRes;
@@ -287,22 +297,26 @@ inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backen
     const double speedOfSound = 331.3 + 0.606 * cabinTempC;
     d.airMs = (distMeters / speedOfSound) * 1000.0;
 
-    if (!st.tel.running || st.tel.actualRateOut <= 0 || st.tel.actualRateIn <= 0) {
+    EngineTelemetry snapTel;
+    {
+        std::lock_guard<std::mutex> lk(st.telMutex);
+        snapTel = st.tel;
+    }
+    if (!snapTel.running || snapTel.actualRateOut <= 0 || snapTel.actualRateIn <= 0) {
         errRes.reason = "ENGINE_NOT_RUNNING";
         d.verdict = "FAILED";
         return trialResultToJson(errRes, d);
     }
 
-    const double fsOut = double(st.tel.actualRateOut);
-    const double fsIn = double(st.tel.actualRateIn);
+    const double fsOut = double(snapTel.actualRateOut);
+    const double fsIn = double(snapTel.actualRateIn);
     const double sweepT = (signalType == SIG_CLICK_TRAIN) ? 0.004 : 0.25;
     const float txLin = std::min(0.85f, vox::dbToLin(txGainDb));
 
-    // Build TX signal at fsOut and RX reference analytically at fsIn
     std::vector<float> txSig, rxRef;
     if (signalType == SIG_GATED_NOISE) {
         txSig = lat::makeGatedNoise(fsOut, 0.30, 1.0f);
-        rxRef = (st.tel.actualRateIn == st.tel.actualRateOut) ? txSig : lat::makeGatedNoise(fsIn, 0.30, 1.0f);
+        rxRef = (snapTel.actualRateIn == snapTel.actualRateOut) ? txSig : lat::makeGatedNoise(fsIn, 0.30, 1.0f);
     } else if (signalType == SIG_CLICK_TRAIN) {
         txSig = lat::makeClickPulse(fsOut, 1.0f);
         rxRef = lat::makeClickPulse(fsIn, 1.0f);
@@ -315,7 +329,6 @@ inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backen
     const int tailMs = 150;
     const int preRollIn = int(std::lround(preRollMs * 1e-3 * fsIn));
 
-    // Pause karaoke monitor during chirp so voice doesn't contaminate measurement
     st.testActive.store(true, std::memory_order_release);
     st.chirpBuf = txSig;
     st.chirpPos.store(0, std::memory_order_relaxed);
@@ -326,25 +339,28 @@ inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backen
     st.chirpGain.store(txLin, std::memory_order_relaxed);
     st.fullDuplexGlitch.store(false, std::memory_order_relaxed);
 
-    // Wait 240 ms for clean pre-roll silence & callback anchors
     std::this_thread::sleep_for(std::chrono::milliseconds(240));
     const int64_t tTrialStart = nowMonoNs();
     if (backend) backend->pollTelemetry(st);
-    const int xrunsBefore = st.tel.xrunsIn + st.tel.xrunsOut;
+    int xrunsBefore = 0;
+    {
+        std::lock_guard<std::mutex> lk(st.telMutex);
+        xrunsBefore = st.tel.xrunsIn + st.tel.xrunsOut;
+    }
 
-    // Fire chirp!
     st.chirpArmed.store(true, std::memory_order_release);
 
-    // Wait for chirp + maxLagMs + tailMs
     const int waitMs = int(std::ceil(sweepT * 1000.0 + maxLagMs + tailMs + 80.0));
-    const int stepMs = 40;
-    for (int elapsed = 0; elapsed < waitMs; elapsed += stepMs) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(stepMs));
+    for (int elapsed = 0; elapsed < waitMs; elapsed += 40) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
         if (backend) backend->pollTelemetry(st);
     }
     const int64_t tTrialEnd = nowMonoNs();
-    const int xrunsAfter = st.tel.xrunsIn + st.tel.xrunsOut;
-    d.xrunDelta = std::max(0, xrunsAfter - xrunsBefore);
+    {
+        std::lock_guard<std::mutex> lk(st.telMutex);
+        snapTel = st.tel;
+    }
+    d.xrunDelta = std::max(0, (snapTel.xrunsIn + snapTel.xrunsOut) - xrunsBefore);
 
     st.chirpArmed.store(false, std::memory_order_release);
     st.testActive.store(false, std::memory_order_release);
@@ -373,12 +389,12 @@ inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backen
     AnchorFit rxHwFit = fitHwTimestampAnchor(rxHws, fsIn, winStart, winEnd);
 
     if (txCbFit.valid) {
+        std::lock_guard<std::mutex> lk(st.telMutex);
         st.tel.cbMeanPeriodMs = txCbFit.meanPeriodMs;
         st.tel.cbMaxPeriodMs = txCbFit.maxPeriodMs;
     }
     d.driftPpm = rxCbFit.driftPpm - txCbFit.driftPpm;
 
-    // Choose RX recording slice [m0, m0 + totalSamples)
     int64_t m0 = 0;
     double tTxN0Ns = 0.0;
     if (isModeA) {
@@ -426,8 +442,8 @@ inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backen
         if (r.ok) r.reason = "GLITCH";
     }
 
-    const double burstOutMs = (st.tel.actualBurstOut > 0) ? (1000.0 * st.tel.actualBurstOut / fsOut) : 5.0;
-    const double burstInMs = (st.tel.actualBurstIn > 0) ? (1000.0 * st.tel.actualBurstIn / fsIn) : 5.0;
+    const double burstOutMs = (snapTel.actualBurstOut > 0) ? (1000.0 * snapTel.actualBurstOut / fsOut) : 5.0;
+    const double burstInMs = (snapTel.actualBurstIn > 0) ? (1000.0 * snapTel.actualBurstIn / fsIn) : 5.0;
 
     if (isModeA) {
         d.rtLoopMs = r.firstArrivalMs;
@@ -436,12 +452,12 @@ inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backen
     } else {
         const double nEcho = double(m0 + preRollIn) + r.firstArrivalSamples;
         const double tRxEchoNs = rxCbFit.anchorNs + nEcho * (1e9 / fsIn);
-        double usbBiasMs = (st.cfg.backend == BACKEND_USB_UAC_TO_AAUDIO || st.cfg.backend == BACKEND_USB_UAC_DUPLEX) ? 1.0 : 0.0;
+        double usbBiasMs = (st.cfg.backend == BACKEND_USB_UAC_TO_AAUDIO || st.cfg.backend == BACKEND_USB_UAC_DUPLEX)
+            ? std::max(0.25, snapTel.usbServicePeriodUs * 1e-3) : 0.0;
         d.rtAppMs = (tRxEchoNs - tTxN0Ns) * 1e-6 + usbBiasMs;
-        d.loopPredMs = d.rtAppMs + std::max(burstOutMs, st.tel.ringFillMs);
+        d.loopPredMs = d.rtAppMs + std::max(burstOutMs, snapTel.ringFillMs);
     }
 
-    // Hardware timestamp decomposition
     if (txHwFit.valid && txCbFit.valid) {
         double lo = (txHwFit.anchorNs - txCbFit.anchorNs) * 1e-6;
         if (lo > 0.0 && lo < 500.0) d.lOutRepMs = lo;
@@ -450,12 +466,11 @@ inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backen
         double li = (rxCbFit.anchorNs - rxHwFit.anchorNs) * 1e-6;
         if (li > 0.0 && li < 500.0) d.lInRepMs = li;
     }
-    // For Direct USB IN, reported input latency is known (~pktsPerUrb * 1 ms + 1 ms bias)
     if (st.cfg.backend == BACKEND_USB_UAC_TO_AAUDIO || st.cfg.backend == BACKEND_USB_UAC_DUPLEX) {
-        d.lInRepMs = double(st.cfg.usbInPktsPerUrb) * 1.0 + 1.0;
+        d.lInRepMs = (snapTel.repInMs > 0.0) ? snapTel.repInMs : 2.0;
     }
-    if (st.cfg.backend == BACKEND_USB_UAC_DUPLEX) {
-        d.lOutRepMs = double(st.cfg.usbOutNumUrbs * st.cfg.usbOutPktsPerUrb) * 1.0;
+    if (st.cfg.backend == BACKEND_USB_UAC_DUPLEX && snapTel.repOutMs > 0.0) {
+        d.lOutRepMs = snapTel.repOutMs;
     }
 
     if (d.lOutRepMs > 0.0 && d.lInRepMs > 0.0) {
@@ -466,12 +481,11 @@ inline std::string runAcousticTrial(SharedEngineState& st, IAudioBackend* backen
         double minSwMs = 2.0 * burstOutMs + 2.0 * burstInMs;
         d.swExcessMs = (d.lOutRepMs + d.lInRepMs) - minSwMs;
     } else {
-        // Fallback estimate from stream buffers
-        if (d.lOutRepMs <= 0.0 && st.tel.actualBufOut > 0) {
-            d.lOutRepMs = 1000.0 * double(st.tel.actualBufOut) / fsOut;
+        if (d.lOutRepMs <= 0.0 && snapTel.actualBufOut > 0) {
+            d.lOutRepMs = 1000.0 * double(snapTel.actualBufOut) / fsOut;
         }
-        if (d.lInRepMs <= 0.0 && st.tel.actualBurstIn > 0) {
-            d.lInRepMs = 1000.0 * double(st.tel.actualBurstIn) / fsIn;
+        if (d.lInRepMs <= 0.0 && snapTel.actualBurstIn > 0) {
+            d.lInRepMs = 1000.0 * double(snapTel.actualBurstIn) / fsIn;
         }
         d.uMs = d.rtAppMs - std::max(0.0, d.lOutRepMs) - std::max(0.0, d.lInRepMs) - d.airMs;
     }

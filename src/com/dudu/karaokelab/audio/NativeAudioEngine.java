@@ -7,23 +7,27 @@ public class NativeAudioEngine {
 
     public static native boolean nativeOpen(
         int backend, int topology, int perfMode, int sharingMode, int mmapPolicy,
-        int inputPreset, int outputUsage, int sampleRate, int format,
-        int inChannels, int outChannels, int bufferBursts,
-        int inDeviceId, int outDeviceId, boolean autoTuneXruns,
+        int inputPreset, int outputUsage, int sampleRate,
+        int nativeRate, int nativeBurst, int openSlStreamType,
+        int format, int inChannels, int outChannels, int inputChannelMode,
+        int bufferBursts, int inDeviceId, int outDeviceId,
+        float ringMarginMs, boolean autoTuneXruns,
         int usbFd, int usbInEp, int usbInMaxPkt, int usbInCh, int usbInSubframe,
-        int usbInRate, int usbInPktsPerUrb, int usbInNumUrbs, boolean usbReapInCb,
-        int usbOutEp, int usbOutMaxPkt, int usbOutCh, int usbOutSubframe, int usbOutRate
+        int usbInRate, int usbInBInterval, boolean usbIsUac2, boolean usbReapInCb,
+        int usbOutEp, int usbOutMaxPkt, int usbOutCh, int usbOutSubframe, int usbOutRate, int usbOutBInterval
     );
 
     public static boolean open(EngineConfig c) {
         return nativeOpen(
             c.backend, c.topology, c.perfMode, c.sharingMode, c.mmapPolicy,
-            c.inputPreset, c.outputUsage, c.sampleRate, c.format,
-            c.inChannels, c.outChannels, c.bufferBursts,
-            c.inDeviceId, c.outDeviceId, c.autoTuneXruns,
+            c.inputPreset, c.outputUsage, c.sampleRate,
+            c.nativeRate, c.nativeBurst, c.openSlStreamType,
+            c.format, c.inChannels, c.outChannels, c.inputChannelMode,
+            c.bufferBursts, c.inDeviceId, c.outDeviceId,
+            c.ringMarginMs, c.autoTuneXruns,
             c.usbFd, c.usbInEp, c.usbInMaxPkt, c.usbInChannels, c.usbInSubframeBytes,
-            c.usbInSampleRate, c.usbInPktsPerUrb, c.usbInNumUrbs, c.usbReapInCallback,
-            c.usbOutEp, c.usbOutMaxPkt, c.usbOutChannels, c.usbOutSubframeBytes, c.usbOutSampleRate
+            c.usbInSampleRate, c.usbInBInterval, c.usbIsUac2, c.usbReapInCallback,
+            c.usbOutEp, c.usbOutMaxPkt, c.usbOutChannels, c.usbOutSubframeBytes, c.usbOutSampleRate, c.usbOutBInterval
         );
     }
 
@@ -32,17 +36,20 @@ public class NativeAudioEngine {
     public static native void nativeClose();
 
     public static native void nativeSetKaraokeEnabled(boolean enabled);
+    public static native void nativeSetInputChannelMode(int mode);
     public static native void nativeSetVocalParams(
-        boolean bypassDsp, float micGainDb, float masterGainDb,
-        float reverbWet, float slapbackWet, float hpfHz,
-        float gateThrDb, boolean gateEnabled,
+        boolean bypassDsp, float micGainDb, float masterGainDb, float dryGainDb,
+        float reverbWet, float reverbRoom,
+        float slapbackWet, float slapDelayMs, float slapFeedback,
+        float hpfHz, float gateThrDb, boolean gateEnabled,
         float eqPresDb, float eqAirDb,
+        boolean compEnabled, float compThrDb, float compRatio, float compMakeupDb,
         boolean musicFriendly, boolean howlGuardOn
     );
     public static native void nativePanicMute();
     public static native void nativeResetHowl();
 
-    public static native void nativeGetMeters(float[] out16);
+    public static native void nativeGetMeters(float[] out20);
     public static native String nativeGetTelemetryJson();
 
     public static native String nativeRunSingleLatencyTest(

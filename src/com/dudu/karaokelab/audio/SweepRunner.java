@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Automated adaptive one-factor-at-a-time latency sweep + triangulation + JSON/Summary exporter.
+ * True adaptive one-factor-at-a-time latency sweep + early Direct USB UAC test + triangulation + exporter.
  */
 public class SweepRunner {
     private static final String TAG = "DUDU_RESULT";
@@ -82,6 +82,7 @@ public class SweepRunner {
         void onProgress(int idx, int total, String message);
         void onRowFinished(SweepRow row);
         void onSweepComplete(List<SweepRow> rows, String summaryText, String exportPath);
+        void onRequestUsbPermission(UsbDevice dev);
     }
 
     private final Context ctx;
@@ -97,148 +98,21 @@ public class SweepRunner {
         this.javaEngine = javaEngine;
     }
 
-    public void cancel() {
-        cancelled.set(true);
-    }
-
-    public List<SweepSpec> buildMatrix(boolean full, int builtinMicId, int usbMicId, int usbOutId,
-                                       boolean hasUsbPermission, boolean hasUsbOutAlt) {
-        List<SweepSpec> list = new ArrayList<>();
-
-        EngineConfig base = new EngineConfig();
-        base.backend = EngineConfig.BACKEND_AAUDIO;
-        base.topology = EngineConfig.TOPO_DUAL_CALLBACK;
-        base.perfMode = EngineConfig.PERF_LOW_LATENCY;
-        base.sharingMode = EngineConfig.SHARING_SHARED;
-        base.mmapPolicy = EngineConfig.MMAP_AUTO;
-        base.inputPreset = EngineConfig.PRESET_VOICE_RECOGNITION;
-        base.outputUsage = EngineConfig.USAGE_GAME;
-        base.sampleRate = 0;
-        base.format = EngineConfig.FORMAT_FLOAT;
-        base.inChannels = 1;
-        base.outChannels = 2;
-        base.bufferBursts = 2;
-        base.inDeviceId = builtinMicId;
-
-        // Stage A: Backends
-        list.add(new SweepSpec("A1", "A", "AAudio LL Shared (MMAP auto)", base.copy(), false, false, false));
-
-        EngineConfig a2 = base.copy(); a2.sharingMode = EngineConfig.SHARING_EXCLUSIVE;
-        list.add(new SweepSpec("A2", "A", "AAudio LL Exclusive (MMAP auto)", a2, false, false, false));
-
-        EngineConfig a3 = base.copy(); a3.mmapPolicy = EngineConfig.MMAP_NEVER;
-        list.add(new SweepSpec("A3", "A", "AAudio LL Legacy (MMAP NEVER)", a3, false, false, false));
-
-        EngineConfig a5 = base.copy(); a5.backend = EngineConfig.BACKEND_OPENSL;
-        list.add(new SweepSpec("A5", "A", "OpenSL ES Fast (2-buf)", a5, false, false, false));
-
-        EngineConfig a6 = base.copy(); a6.backend = EngineConfig.BACKEND_JAVA_FAST;
-        list.add(new SweepSpec("A6", "A", "Java AudioTrack LL + AudioRecord", a6, false, false, false));
-
-        if (full) {
-            EngineConfig a4 = base.copy(); a4.perfMode = EngineConfig.PERF_NONE; a4.mmapPolicy = EngineConfig.MMAP_NEVER;
-            list.add(new SweepSpec("A4", "A", "AAudio Perf=NONE (worst ref)", a4, false, false, false));
-        }
-
-        // Stage B: Input Presets (critical on Unisoc/FYT!)
-        EngineConfig b1 = base.copy(); b1.sharingMode = EngineConfig.SHARING_EXCLUSIVE; b1.inputPreset = EngineConfig.PRESET_VOICE_PERFORMANCE;
-        list.add(new SweepSpec("B1", "B", "Preset VOICE_PERFORMANCE (karaoke)", b1, false, false, false));
-
-        EngineConfig b2 = base.copy(); b2.sharingMode = EngineConfig.SHARING_EXCLUSIVE; b2.inputPreset = EngineConfig.PRESET_UNPROCESSED;
-        list.add(new SweepSpec("B2", "B", "Preset UNPROCESSED (raw)", b2, false, false, false));
-
-        if (full) {
-            EngineConfig b3 = base.copy(); b3.inputPreset = EngineConfig.PRESET_GENERIC;
-            list.add(new SweepSpec("B3", "B", "Preset GENERIC (MIC)", b3, false, false, false));
-
-            EngineConfig b4 = base.copy(); b4.inputPreset = EngineConfig.PRESET_CAMCORDER;
-            list.add(new SweepSpec("B4", "B", "Preset CAMCORDER", b4, false, false, false));
-
-            EngineConfig b5 = base.copy(); b5.inputPreset = EngineConfig.PRESET_VOICE_COMMUNICATION;
-            list.add(new SweepSpec("B5", "B", "Preset VOICE_COMM (neg control)", b5, false, false, false));
-        }
-
-        // Stage C: Output Usage
-        EngineConfig c1 = b1.copy(); c1.outputUsage = EngineConfig.USAGE_MEDIA;
-        list.add(new SweepSpec("C1", "C", "Usage MEDIA", c1, false, false, false));
-
-        if (full) {
-            EngineConfig c2 = b1.copy(); c2.outputUsage = EngineConfig.USAGE_NAV_GUIDANCE;
-            list.add(new SweepSpec("C2", "C", "Usage NAV_GUIDANCE (mix bus?)", c2, false, false, false));
-
-            EngineConfig c3 = b1.copy(); c3.outputUsage = EngineConfig.USAGE_SONIFICATION;
-            list.add(new SweepSpec("C3", "C", "Usage SONIFICATION", c3, false, false, false));
-        }
-
-        // Stage D: Buffers, Format, Sample Rate, Channels
-        if (full) {
-            EngineConfig d1 = b1.copy(); d1.bufferBursts = 1;
-            list.add(new SweepSpec("D1", "D", "Buffer 1x burst", d1, false, false, false));
-
-            EngineConfig d2 = b1.copy(); d2.format = EngineConfig.FORMAT_I16;
-            list.add(new SweepSpec("D2", "D", "Format PCM_I16 (input FAST check)", d2, false, false, false));
-
-            EngineConfig d3 = b1.copy(); d3.inChannels = 2;
-            list.add(new SweepSpec("D3", "D", "Stereo Input (HAL mask match)", d3, false, false, false));
-
-            EngineConfig d4 = b1.copy(); d4.sampleRate = 48000;
-            list.add(new SweepSpec("D4", "D", "Forced 48000 Hz", d4, false, false, false));
-
-            EngineConfig d5 = b1.copy(); d5.sampleRate = 44100;
-            list.add(new SweepSpec("D5", "D", "Forced 44100 Hz (resampler check)", d5, false, false, false));
-        }
-
-        // Stage F: Mode A Full-Duplex Single Callback
-        EngineConfig f1 = b1.copy(); f1.topology = EngineConfig.TOPO_FULL_DUPLEX;
-        list.add(new SweepSpec("F1", "F", "AAudio Mode-A Full-Duplex (1-CB)", f1, false, false, false));
-
-        // Stage E: USB Mic & Direct UAC Triangulation (if USB audio is plugged in!)
-        if (usbMicId > 0) {
-            EngineConfig e1 = b1.copy(); e1.inDeviceId = usbMicId; e1.inDeviceLabel = "USB Mic (Android HAL)";
-            list.add(new SweepSpec("E1", "E", "USB Mic (Android HAL) → Car Spk", e1, false, false, false));
-        }
-        if (hasUsbPermission) {
-            EngineConfig e2 = b1.copy();
-            e2.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
-            e2.usbReapInCallback = true;
-            e2.inDeviceLabel = "Direct USB UAC (usbfs)";
-            list.add(new SweepSpec("E2", "E", "Direct USB UAC (CB reap) → Car Spk", e2, true, false, false));
-
-            if (full) {
-                EngineConfig e2b = e2.copy();
-                e2b.usbReapInCallback = false;
-                list.add(new SweepSpec("E2b", "E", "Direct USB UAC (Thread) → Car Spk", e2b, true, false, false));
-            }
-            if (hasUsbOutAlt) {
-                EngineConfig e3 = b1.copy();
-                e3.backend = EngineConfig.BACKEND_USB_UAC_DUPLEX;
-                e3.inDeviceLabel = "Direct USB UAC Duplex";
-                list.add(new SweepSpec("E3", "E", "Direct USB UAC IN → USB UAC OUT", e3, true, true, false));
-            }
-        }
-        if (usbMicId > 0 && usbOutId > 0) {
-            EngineConfig e4 = b1.copy(); e4.inDeviceId = usbMicId; e4.outDeviceId = usbOutId;
-            list.add(new SweepSpec("E4", "E", "Android USB Mic → Android USB Out", e4, false, false, false));
-        }
-
-        // Stage G: AK7739 Neutral Min-Latency Bypass (only if com.syu.ms is connected)
-        if (dspClient != null && dspClient.isConnected()) {
-            EngineConfig g1 = b1.copy(); g1.ak7739Bypass = true;
-            list.add(new SweepSpec("G1", "G", "Best + AK7739 DSP Neutral (TA=0)", g1, false, false, true));
-        }
-
-        return list;
-    }
+    public void cancel() { cancelled.set(true); }
 
     public void runSweep(boolean full, double distMeters, double cabinTempC,
-                         float txGainDb, int signalType, Callback cb) {
+                         float txGainDb, int signalType, UsbDevice preferredUsbDev, Callback cb) {
         cancelled.set(false);
-        new Thread(() -> executeSweep(full, distMeters, cabinTempC, txGainDb, signalType, cb), "SweepRunner").start();
+        new Thread(() -> executeAdaptiveSweep(full, distMeters, cabinTempC, txGainDb, signalType, preferredUsbDev, cb),
+            "SweepRunner").start();
     }
 
-    private void executeSweep(boolean full, double distMeters, double cabinTempC,
-                              float txGainDb, int signalType, Callback cb) {
+    private void executeAdaptiveSweep(boolean full, double distMeters, double cabinTempC,
+                                      float txGainDb, int signalType, UsbDevice preferredUsbDev, Callback cb) {
         AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        int nativeRate = parseIntProp(am, AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE, 48000);
+        int nativeBurst = parseIntProp(am, AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER, 192);
+
         int builtinMicId = 0, usbMicId = 0, usbOutId = 0;
         for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
             if (d.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC && builtinMicId == 0) builtinMicId = d.getId();
@@ -252,8 +126,16 @@ public class SweepRunner {
             }
         }
 
-        List<UsbDevice> usbDevs = usbHelper.listAudioDevices();
-        UsbDevice usbDev = usbDevs.isEmpty() ? null : usbDevs.get(0);
+        UsbDevice usbDev = (preferredUsbDev != null) ? preferredUsbDev : usbHelper.pickBestMicDevice();
+        // P1-5: If a USB mic is attached without permission yet, prompt and wait up to 15 s!
+        if (usbDev != null && !usbHelper.hasPermission(usbDev)) {
+            cb.onProgress(0, 1, "Requesting USB permission for " + (usbDev.getProductName() != null ? usbDev.getProductName() : "USB Mic") + "...");
+            cb.onRequestUsbPermission(usbDev);
+            long deadline = System.currentTimeMillis() + 15000L;
+            while (!usbHelper.hasPermission(usbDev) && System.currentTimeMillis() < deadline && !cancelled.get()) {
+                sleepQuiet(250);
+            }
+        }
         boolean hasUsbPerm = usbDev != null && usbHelper.hasPermission(usbDev);
         boolean hasUsbOutAlt = false;
         if (hasUsbPerm) {
@@ -261,33 +143,228 @@ public class SweepRunner {
             hasUsbOutAlt = !p.outputs.isEmpty();
         }
 
-        List<SweepSpec> specs = buildMatrix(full, builtinMicId, usbMicId, usbOutId, hasUsbPerm, hasUsbOutAlt);
-        List<SweepRow> rows = new ArrayList<>();
         int trialsPerConfig = full ? 3 : 2;
+        List<SweepRow> allRows = new ArrayList<>();
+        StringBuilder winnerChain = new StringBuilder();
+        int stepIdx = 0;
+        int estTotal = (full ? 22 : 10) + (hasUsbPerm ? 2 : 0) + (usbMicId > 0 ? 1 : 0)
+            + ((dspClient != null && dspClient.isConnected()) ? 1 : 0);
+
+        EngineConfig base = new EngineConfig();
+        base.backend = EngineConfig.BACKEND_AAUDIO;
+        base.topology = EngineConfig.TOPO_DUAL_CALLBACK;
+        base.perfMode = EngineConfig.PERF_LOW_LATENCY;
+        base.sharingMode = EngineConfig.SHARING_SHARED;
+        base.mmapPolicy = EngineConfig.MMAP_AUTO;
+        base.inputPreset = EngineConfig.PRESET_VOICE_RECOGNITION;
+        base.outputUsage = EngineConfig.USAGE_GAME;
+        base.sampleRate = 0;
+        base.nativeRate = nativeRate;
+        base.nativeBurst = nativeBurst;
+        base.format = EngineConfig.FORMAT_FLOAT;
+        base.inChannels = 1;
+        base.outChannels = 2;
+        base.inputChannelMode = EngineConfig.CH_MODE_AUTO;
+        base.bufferBursts = 2;
+        base.inDeviceId = builtinMicId;
+
         boolean dspNeutralApplied = false;
-
         try {
-            for (int i = 0; i < specs.size(); i++) {
+            // ===== STAGE A: Backends (plus EARLY Direct USB UAC E2 right after A1!) =====
+            List<SweepSpec> stageA = new ArrayList<>();
+            stageA.add(new SweepSpec("A1", "A", "AAudio LL Shared (MMAP auto)", base.copy(), false, false, false));
+
+            if (hasUsbPerm) {
+                EngineConfig e2 = base.copy();
+                e2.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
+                e2.sharingMode = EngineConfig.SHARING_EXCLUSIVE;
+                e2.usbReapInCallback = true;
+                e2.inDeviceLabel = "Direct USB UAC";
+                stageA.add(new SweepSpec("E2", "E", "Direct USB UAC (usbfs) → Car Spk", e2, true, false, false));
+            }
+
+            EngineConfig a2 = base.copy(); a2.sharingMode = EngineConfig.SHARING_EXCLUSIVE;
+            stageA.add(new SweepSpec("A2", "A", "AAudio LL Exclusive (MMAP auto)", a2, false, false, false));
+
+            EngineConfig a3 = base.copy(); a3.mmapPolicy = EngineConfig.MMAP_NEVER;
+            stageA.add(new SweepSpec("A3", "A", "AAudio LL Legacy (MMAP NEVER)", a3, false, false, false));
+
+            EngineConfig a5 = base.copy(); a5.backend = EngineConfig.BACKEND_OPENSL;
+            stageA.add(new SweepSpec("A5", "A", "OpenSL ES Fast (native burst)", a5, false, false, false));
+
+            EngineConfig a6 = base.copy(); a6.backend = EngineConfig.BACKEND_JAVA_FAST;
+            stageA.add(new SweepSpec("A6", "A", "Java AudioTrack LL + AudioRecord", a6, false, false, false));
+
+            if (full) {
+                EngineConfig a4 = base.copy(); a4.perfMode = EngineConfig.PERF_NONE; a4.mmapPolicy = EngineConfig.MMAP_NEVER;
+                stageA.add(new SweepSpec("A4", "A", "AAudio Perf=NONE (worst ref)", a4, false, false, false));
+
+                EngineConfig a5s = base.copy(); a5s.backend = EngineConfig.BACKEND_OPENSL; a5s.openSlStreamType = EngineConfig.SL_STREAM_SYSTEM;
+                stageA.add(new SweepSpec("A5s", "A", "OpenSL ES STREAM_SYSTEM", a5s, false, false, false));
+
+                EngineConfig a5a = base.copy(); a5a.backend = EngineConfig.BACKEND_OPENSL; a5a.openSlStreamType = EngineConfig.SL_STREAM_ALARM;
+                stageA.add(new SweepSpec("A5a", "A", "OpenSL ES STREAM_ALARM", a5a, false, false, false));
+            }
+
+            List<SweepRow> rowsA = new ArrayList<>();
+            for (SweepSpec sp : stageA) {
                 if (cancelled.get()) break;
-                SweepSpec sp = specs.get(i);
-                cb.onProgress(i + 1, specs.size(), "Stage " + sp.stage + " · " + sp.id + ": " + sp.label);
-
-                // Toggle AK7739 Neutral if Stage G
-                if (sp.ak7739Neutral && dspClient != null && dspClient.isConnected() && !dspNeutralApplied) {
-                    CountDownLatch latch = new CountDownLatch(1);
-                    dspClient.applyNeutralMinLatency(latch::countDown);
-                    latch.await(3, TimeUnit.SECONDS);
-                    dspNeutralApplied = true;
-                    sleepQuiet(150);
-                }
-
-                SweepRow row = runSingleConfig(sp, usbDev, trialsPerConfig, distMeters, cabinTempC, txGainDb, signalType);
-                rows.add(row);
-                logRow(row);
-                cb.onRowFinished(row);
-
-                // Let AudioFlinger release streams cleanly between configs
+                cb.onProgress(++stepIdx, estTotal, "Stage " + sp.stage + " · " + sp.id + ": " + sp.label);
+                SweepRow r = runSingleConfig(sp, usbDev, trialsPerConfig, distMeters, cabinTempC, txGainDb, signalType);
+                rowsA.add(r); allRows.add(r); logRow(r); cb.onRowFinished(r);
                 sleepQuiet(90);
+            }
+
+            // Pick best non-USB AAudio/OpenSL winner for Stage B presets (keep bestA overall too)
+            SweepRow winA = pickStageWinner(rowsA, true);
+            EngineConfig bestBuiltin = (winA != null && winA.config.backend == EngineConfig.BACKEND_AAUDIO)
+                ? winA.config.copy() : a2.copy();
+            if (winA != null) winnerChain.append(winA.id);
+
+            // ===== STAGE B: Input Presets (built on Stage A winner!) =====
+            List<SweepSpec> stageB = new ArrayList<>();
+            EngineConfig b1 = bestBuiltin.copy(); b1.inputPreset = EngineConfig.PRESET_VOICE_PERFORMANCE;
+            stageB.add(new SweepSpec("B1", "B", "Preset VOICE_PERFORMANCE (karaoke)", b1, false, false, false));
+
+            EngineConfig b2 = bestBuiltin.copy(); b2.inputPreset = EngineConfig.PRESET_UNPROCESSED;
+            stageB.add(new SweepSpec("B2", "B", "Preset UNPROCESSED (raw)", b2, false, false, false));
+
+            if (full) {
+                EngineConfig b3 = bestBuiltin.copy(); b3.inputPreset = EngineConfig.PRESET_GENERIC;
+                stageB.add(new SweepSpec("B3", "B", "Preset GENERIC (MIC)", b3, false, false, false));
+
+                EngineConfig b4 = bestBuiltin.copy(); b4.inputPreset = EngineConfig.PRESET_CAMCORDER;
+                stageB.add(new SweepSpec("B4", "B", "Preset CAMCORDER", b4, false, false, false));
+
+                EngineConfig b5 = bestBuiltin.copy(); b5.inputPreset = EngineConfig.PRESET_VOICE_COMMUNICATION;
+                stageB.add(new SweepSpec("B5", "B", "Preset VOICE_COMM (neg control)", b5, false, false, false));
+            }
+
+            List<SweepRow> rowsB = new ArrayList<>();
+            for (SweepSpec sp : stageB) {
+                if (cancelled.get()) break;
+                cb.onProgress(++stepIdx, estTotal, "Stage B · " + sp.id + ": " + sp.label);
+                SweepRow r = runSingleConfig(sp, usbDev, trialsPerConfig, distMeters, cabinTempC, txGainDb, signalType);
+                rowsB.add(r); allRows.add(r); logRow(r); cb.onRowFinished(r);
+                sleepQuiet(90);
+            }
+            SweepRow winB = pickStageWinner(rowsB, false);
+            EngineConfig bestSoFar = (winB != null) ? winB.config.copy() : b1.copy();
+            if (winB != null) winnerChain.append(" → ").append(winB.id);
+
+            // ===== STAGE C: Output Usages (built on Stage B winner!) =====
+            List<SweepSpec> stageC = new ArrayList<>();
+            EngineConfig c1 = bestSoFar.copy(); c1.outputUsage = EngineConfig.USAGE_MEDIA;
+            stageC.add(new SweepSpec("C1", "C", "Usage MEDIA", c1, false, false, false));
+            if (full) {
+                EngineConfig c2 = bestSoFar.copy(); c2.outputUsage = EngineConfig.USAGE_NAV_GUIDANCE;
+                stageC.add(new SweepSpec("C2", "C", "Usage NAV_GUIDANCE", c2, false, false, false));
+                EngineConfig c3 = bestSoFar.copy(); c3.outputUsage = EngineConfig.USAGE_SONIFICATION;
+                stageC.add(new SweepSpec("C3", "C", "Usage SONIFICATION", c3, false, false, false));
+                EngineConfig c4 = bestSoFar.copy(); c4.outputUsage = EngineConfig.USAGE_ALARM;
+                stageC.add(new SweepSpec("C4", "C", "Usage ALARM", c4, false, false, false));
+            }
+            List<SweepRow> rowsC = new ArrayList<>();
+            for (SweepSpec sp : stageC) {
+                if (cancelled.get()) break;
+                cb.onProgress(++stepIdx, estTotal, "Stage C · " + sp.id + ": " + sp.label);
+                SweepRow r = runSingleConfig(sp, usbDev, trialsPerConfig, distMeters, cabinTempC, txGainDb, signalType);
+                rowsC.add(r); allRows.add(r); logRow(r); cb.onRowFinished(r);
+                sleepQuiet(90);
+            }
+            SweepRow winC = pickStageWinner(rowsC, false);
+            if (winC != null && (winB == null || winC.medianRtMs < winB.medianRtMs)) {
+                bestSoFar = winC.config.copy();
+                winnerChain.append(" → ").append(winC.id);
+            }
+
+            // ===== STAGE D: Buffers, Format, Sample Rate, Stereo Input =====
+            if (full) {
+                List<SweepSpec> stageD = new ArrayList<>();
+                EngineConfig d1 = bestSoFar.copy(); d1.bufferBursts = 1;
+                stageD.add(new SweepSpec("D1", "D", "Buffer 1x burst", d1, false, false, false));
+                EngineConfig d2 = bestSoFar.copy(); d2.format = EngineConfig.FORMAT_I16;
+                stageD.add(new SweepSpec("D2", "D", "Format PCM_I16 (FAST input check)", d2, false, false, false));
+                EngineConfig d3 = bestSoFar.copy(); d3.inChannels = 2;
+                stageD.add(new SweepSpec("D3", "D", "Stereo Input (HAL mask match)", d3, false, false, false));
+                EngineConfig d4 = bestSoFar.copy(); d4.sampleRate = 48000;
+                stageD.add(new SweepSpec("D4", "D", "Forced 48000 Hz", d4, false, false, false));
+                EngineConfig d5 = bestSoFar.copy(); d5.sampleRate = 44100;
+                stageD.add(new SweepSpec("D5", "D", "Forced 44100 Hz (resampler check)", d5, false, false, false));
+
+                List<SweepRow> rowsD = new ArrayList<>();
+                for (SweepSpec sp : stageD) {
+                    if (cancelled.get()) break;
+                    cb.onProgress(++stepIdx, estTotal, "Stage D · " + sp.id + ": " + sp.label);
+                    SweepRow r = runSingleConfig(sp, usbDev, trialsPerConfig, distMeters, cabinTempC, txGainDb, signalType);
+                    rowsD.add(r); allRows.add(r); logRow(r); cb.onRowFinished(r);
+                    sleepQuiet(90);
+                }
+                SweepRow winD = pickStageWinner(rowsD, false);
+                if (winD != null && (winB == null || winD.medianRtMs < winB.medianRtMs)) {
+                    bestSoFar = winD.config.copy();
+                    winnerChain.append(" → ").append(winD.id);
+                }
+            }
+
+            // ===== STAGE F: Mode A Full-Duplex Single Callback =====
+            if (!cancelled.get()) {
+                EngineConfig f1 = bestSoFar.copy(); f1.topology = EngineConfig.TOPO_FULL_DUPLEX;
+                SweepSpec spF = new SweepSpec("F1", "F", "AAudio Mode-A Full-Duplex (1-CB)", f1, false, false, false);
+                cb.onProgress(++stepIdx, estTotal, "Stage F · F1: " + spF.label);
+                SweepRow rF = runSingleConfig(spF, usbDev, trialsPerConfig, distMeters, cabinTempC, txGainDb, signalType);
+                allRows.add(rF); logRow(rF); cb.onRowFinished(rF);
+                sleepQuiet(90);
+            }
+
+            // ===== STAGE E (remaining USB triangulation variants) =====
+            List<SweepSpec> stageE = new ArrayList<>();
+            if (usbMicId > 0) {
+                EngineConfig e1 = bestSoFar.copy(); e1.inDeviceId = usbMicId; e1.inDeviceLabel = "USB Mic (Android HAL)";
+                stageE.add(new SweepSpec("E1", "E", "USB Mic (Android HAL) → Car Spk", e1, false, false, false));
+            }
+            if (hasUsbPerm && full) {
+                EngineConfig e2b = bestSoFar.copy();
+                e2b.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
+                e2b.usbReapInCallback = false;
+                e2b.inDeviceLabel = "Direct USB UAC (Thread)";
+                stageE.add(new SweepSpec("E2b", "E", "Direct USB UAC (Reaper Thread)", e2b, true, false, false));
+            }
+            if (hasUsbPerm && hasUsbOutAlt) {
+                EngineConfig e3 = bestSoFar.copy();
+                e3.backend = EngineConfig.BACKEND_USB_UAC_DUPLEX;
+                e3.inDeviceLabel = "Direct USB UAC Duplex";
+                stageE.add(new SweepSpec("E3", "E", "Direct USB UAC IN → USB UAC OUT", e3, true, true, false));
+            }
+            if (usbMicId > 0 && usbOutId > 0) {
+                EngineConfig e4 = bestSoFar.copy(); e4.inDeviceId = usbMicId; e4.outDeviceId = usbOutId;
+                stageE.add(new SweepSpec("E4", "E", "Android USB Mic → Android USB Out", e4, false, false, false));
+            }
+            for (SweepSpec sp : stageE) {
+                if (cancelled.get()) break;
+                cb.onProgress(++stepIdx, estTotal, "Stage E · " + sp.id + ": " + sp.label);
+                SweepRow r = runSingleConfig(sp, usbDev, trialsPerConfig, distMeters, cabinTempC, txGainDb, signalType);
+                allRows.add(r); logRow(r); cb.onRowFinished(r);
+                sleepQuiet(90);
+            }
+
+            // ===== STAGE G: AK7739 Neutral Min-Latency Bypass on overall best config! =====
+            if (!cancelled.get() && dspClient != null && dspClient.isConnected()) {
+                SweepRow overallBest = pickStageWinner(allRows, false);
+                EngineConfig gCfg = (overallBest != null ? overallBest.config.copy() : bestSoFar.copy());
+                boolean gUsb = (gCfg.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO);
+                gCfg.ak7739Bypass = true;
+                SweepSpec spG = new SweepSpec("G1", "G", "Winner + AK7739 Neutral (TA=0)", gCfg, gUsb, false, true);
+
+                CountDownLatch latch = new CountDownLatch(1);
+                dspClient.applyNeutralMinLatency(latch::countDown);
+                latch.await(3, TimeUnit.SECONDS);
+                dspNeutralApplied = true;
+                sleepQuiet(150);
+
+                cb.onProgress(++stepIdx, estTotal, "Stage G · G1: " + spG.label);
+                SweepRow rG = runSingleConfig(spG, usbDev, trialsPerConfig, distMeters, cabinTempC, txGainDb, signalType);
+                allRows.add(rG); logRow(rG); cb.onRowFinished(rG);
             }
         } catch (Throwable t) {
             Log.e(TAG, "Sweep interrupted", t);
@@ -302,9 +379,20 @@ public class SweepRunner {
             }
         }
 
-        String summary = buildHumanSummary(rows, distMeters);
-        String exportPath = exportResults(rows, summary, distMeters, cabinTempC);
-        cb.onSweepComplete(rows, summary, exportPath);
+        String summary = buildHumanSummary(allRows, distMeters, winnerChain.toString());
+        String exportPath = exportResults(allRows, summary, distMeters, cabinTempC);
+        cb.onSweepComplete(allRows, summary, exportPath);
+    }
+
+    private SweepRow pickStageWinner(List<SweepRow> rows, boolean skipUsbDirect) {
+        SweepRow best = null;
+        for (SweepRow r : rows) {
+            if (!r.ok || r.confMedian < 0.5) continue;
+            if (skipUsbDirect && (r.config.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
+                || r.config.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX)) continue;
+            if (best == null || r.medianRtMs < best.medianRtMs) best = r;
+        }
+        return best;
     }
 
     private SweepRow runSingleConfig(SweepSpec sp, UsbDevice usbDev, int numTrials,
@@ -343,7 +431,6 @@ public class SweepRunner {
                 return row;
             }
 
-            // Warm-up 250 ms
             sleepQuiet(250);
 
             List<Double> rts = new ArrayList<>();
@@ -372,7 +459,6 @@ public class SweepRunner {
                         us.add(tj.optDouble("u_ms", -1));
                         row.airMs = tj.optDouble("air_ms", 2.92);
                         row.verdict = tj.optString("verdict", "OK");
-                        // Adaptive window after trial 1!
                         maxLag = Math.min(1000.0, Math.max(150.0, rt + 180.0));
                     }
                 } else if (row.error.isEmpty()) {
@@ -380,7 +466,6 @@ public class SweepRunner {
                 }
             }
 
-            // Refresh telemetry after trials
             row.telemetryJson = new JSONObject(isJava ? javaEngine.getTelemetryJson() : NativeAudioEngine.nativeGetTelemetryJson());
             JSONObject act = row.telemetryJson.optJSONObject("actual");
             if (act != null) {
@@ -394,7 +479,7 @@ public class SweepRunner {
             if (!rts.isEmpty()) {
                 row.ok = true;
                 row.medianRtMs = calcMedian(rts);
-                row.iqrMs = calcIqr(rts);
+                row.iqrMs = calcSpread(rts);
                 row.confMedian = calcMedian(confs);
                 row.lOutMs = calcMedian(lOuts);
                 row.lInMs = calcMedian(lIns);
@@ -409,10 +494,18 @@ public class SweepRunner {
             else NativeAudioEngine.nativeClose();
             if (sp.useUsbDirect) {
                 usbHelper.releaseClaimed(true);
-                sleepQuiet(250); // let Android re-enumerate snd-usb-audio if needed
+                // P1-3: Give snd-usb-audio >= 1.0 s to re-probe cleanly after releasing all interfaces!
+                sleepQuiet(1050);
             }
         }
         return row;
+    }
+
+    private static int parseIntProp(AudioManager am, String key, int def) {
+        try {
+            String v = am.getProperty(key);
+            return v != null ? Integer.parseInt(v) : def;
+        } catch (Exception e) { return def; }
     }
 
     private static double calcMedian(List<Double> in) {
@@ -423,7 +516,7 @@ public class SweepRunner {
         return (n % 2 == 1) ? s.get(n / 2) : 0.5 * (s.get(n / 2 - 1) + s.get(n / 2));
     }
 
-    private static double calcIqr(List<Double> in) {
+    private static double calcSpread(List<Double> in) {
         if (in.size() < 2) return 0;
         List<Double> s = new ArrayList<>(in);
         Collections.sort(s);
@@ -432,12 +525,12 @@ public class SweepRunner {
 
     private void logRow(SweepRow r) {
         Log.i(TAG, String.format(Locale.US,
-            "%s %-32s RT=%.1fms (iqr=%.1f) conf=%.2f Lout=%.1f Lin=%.1f U=%.1f mmap=%s/%s xr=%d %s %s",
+            "%s %-32s RT=%.1fms (spr=%.1f) conf=%.2f Lout=%.1f Lin=%.1f U=%.1f mmap=%s/%s xr=%d %s %s",
             r.id, r.label, r.medianRtMs, r.iqrMs, r.confMedian, r.lOutMs, r.lInMs, r.uMs,
             r.mmapIn ? "Y" : "-", r.mmapOut ? "Y" : "-", r.xruns, r.verdict, r.error));
     }
 
-    public static String buildHumanSummary(List<SweepRow> rows, double distMeters) {
+    public static String buildHumanSummary(List<SweepRow> rows, double distMeters, String chain) {
         StringBuilder sb = new StringBuilder();
         SweepRow best = null;
         SweepRow builtinRef = null, usbHalRef = null, usbUacRef = null, dspNeutralRef = null;
@@ -450,7 +543,8 @@ public class SweepRunner {
             if (r.id.equals("G1") && r.ok) dspNeutralRef = r;
         }
 
-        sb.append(String.format(Locale.US, "DUDU7 Karaoke Latency Sweep (%d configs, dist=%.1fm)\n", rows.size(), distMeters));
+        sb.append(String.format(Locale.US, "DUDU7 Karaoke Adaptive Sweep (%d configs, dist=%.1fm)  Chain: %s\n",
+            rows.size(), distMeters, chain));
         if (best != null) {
             sb.append(String.format(Locale.US, "BEST: %s %s -> %.1f ms (conf %.2f, U=%.1f ms, %s)\n\n",
                 best.id, best.label, best.medianRtMs, best.confMedian, best.uMs, best.verdict));
@@ -470,28 +564,30 @@ public class SweepRunner {
             }
         }
         sb.append("\n=== TRIANGULATION & VERDICT ===\n");
-        if (builtinRef != null && usbHalRef != null) {
-            double delta = builtinRef.medianRtMs - usbHalRef.medianRtMs;
-            sb.append(String.format(Locale.US, "Built-in vs Android USB Mic: %+.1f ms (%s)\n",
-                delta, delta > 15 ? "USB mic is MUCH faster!" : (delta < -15 ? "Built-in mic is faster!" : "Similar")));
+        if (builtinRef != null && usbUacRef != null) {
+            double delta = builtinRef.medianRtMs - usbUacRef.medianRtMs;
+            sb.append(String.format(Locale.US, "Built-in Mic vs Direct USB UAC: %+.1f ms (%s)\n",
+                delta, delta > 15 ? "Direct USB UAC is MUCH faster!" : "Similar"));
         }
         if (usbHalRef != null && usbUacRef != null) {
             double delta = usbHalRef.medianRtMs - usbUacRef.medianRtMs;
-            sb.append(String.format(Locale.US, "Android USB HAL vs Direct UAC usbfs: %+.1f ms saved by bypassing USB HAL\n", delta));
+            sb.append(String.format(Locale.US, "Android USB HAL vs Direct UAC usbfs: %+.1f ms saved\n", delta));
         }
-        if (builtinRef != null && dspNeutralRef != null) {
-            double delta = builtinRef.medianRtMs - dspNeutralRef.medianRtMs;
+        if (best != null && dspNeutralRef != null && !best.id.equals("G1")) {
+            double delta = best.medianRtMs - dspNeutralRef.medianRtMs;
             sb.append(String.format(Locale.US, "AK7739 DSP Normal vs Neutral (TA=0): %+.1f ms saved\n", delta));
         }
         if (best != null) {
             if (best.medianRtMs < 25.0) {
                 sb.append("CONCLUSION: SUB-25ms ACHIEVED! Software karaoke is VIABLE without external mixer.\n");
             } else if (best.medianRtMs < 45.0) {
-                sb.append("CONCLUSION: BORDERLINE (25-45ms). Usable with reverb/slapback masking.\n");
+                sb.append("CONCLUSION: BORDERLINE (25-45ms). Usable with Echo Mask preset on LIVE tab.\n");
             } else if (best.uMs >= 40.0) {
-                sb.append("CONCLUSION: UNACCOUNTED HW/HAL DELAY >= 40ms. Software cannot fix it — use FM mic (BusKtv), AUX-in, or external mixer.\n");
+                sb.append("CONCLUSION: UNACCOUNTED HW/HAL DELAY >= 40ms. Best hardware paths:\n"
+                    + "  1) USB audio interface with direct monitor -> AUX-in (Spotify plays to USB DAC, ~0ms mic!)\n"
+                    + "  2) FM wireless mic -> DUDU7 FM tuner via BusKtv mode (~1-5ms mic, mixed over TwII2s)\n");
             } else {
-                sb.append("CONCLUSION: >45ms due to Android buffers (no FAST/MMAP). Pull JSON + adb dumps for Round 2.\n");
+                sb.append("CONCLUSION: >45ms due to Android buffers (no FastMixer). Run './scripts/dudu_adb_diag.sh harvest'.\n");
             }
         }
         return sb.toString();
@@ -504,7 +600,7 @@ public class SweepRunner {
 
         JSONObject root = new JSONObject();
         try {
-            root.put("schema", "dudu-karaoke-results/1");
+            root.put("schema", "dudu-karaoke-results/2");
             root.put("timestamp", ts);
             root.put("speaker_mic_distance_m", distMeters);
             root.put("cabin_temp_c", cabinTempC);
@@ -519,7 +615,7 @@ public class SweepRunner {
                 o.put("ok", r.ok);
                 o.put("error", r.error);
                 o.put("median_rt_app_ms", r.medianRtMs);
-                o.put("iqr_ms", r.iqrMs);
+                o.put("spread_ms", r.iqrMs);
                 o.put("conf_median", r.confMedian);
                 o.put("l_out_rep_ms", r.lOutMs);
                 o.put("l_in_rep_ms", r.lInMs);
@@ -537,8 +633,7 @@ public class SweepRunner {
             root.put("static_diagnostics", AudioDiagnostics.collectJson(ctx, usbHelper, dspClient));
         } catch (Exception ignored) {}
 
-        String jsonStr = root.toString();
-        String savedPath = saveToDownloadsAndAppDir(ctx, jsonName, "application/json", jsonStr);
+        String savedPath = saveToDownloadsAndAppDir(ctx, jsonName, "application/json", root.toString());
         saveToDownloadsAndAppDir(ctx, txtName, "text/plain", summary);
         return savedPath;
     }
@@ -546,7 +641,6 @@ public class SweepRunner {
     public static String saveToDownloadsAndAppDir(Context ctx, String fileName, String mime, String content) {
         byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         String outPath = "";
-        // 1. Always mirror to app external files dir (adb-pullable without permissions)
         try {
             File dir = ctx.getExternalFilesDir("results");
             if (dir != null) {
@@ -555,10 +649,7 @@ public class SweepRunner {
                 try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(bytes); }
                 outPath = f.getAbsolutePath();
             }
-        } catch (Exception e) {
-            Log.w(TAG, "Mirror save failed: " + e.getMessage());
-        }
-        // 2. Write to /sdcard/Download via MediaStore.Downloads (API 29+, zero permission needed!)
+        } catch (Exception ignored) {}
         if (Build.VERSION.SDK_INT >= 29) {
             try {
                 ContentValues cv = new ContentValues();
@@ -572,9 +663,7 @@ public class SweepRunner {
                     }
                     outPath = "/sdcard/Download/" + fileName;
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "MediaStore save failed: " + e.getMessage());
-            }
+            } catch (Exception ignored) {}
         }
         return outPath;
     }

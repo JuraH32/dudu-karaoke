@@ -16,11 +16,14 @@ static_assert(sizeof(struct usbdevfs_urb) == 56, "arm64 usbdevfs_urb size mismat
 static_assert(offsetof(struct usbdevfs_urb, buffer) == 16, "arm64 usbdevfs_urb buffer offset mismatch");
 #endif
 
+#ifndef USBDEVFS_GET_SPEED
+#define USBDEVFS_GET_SPEED _IO('U', 31)
+#endif
+
 namespace kl {
 
 static inline size_t roundUp64(size_t v) { return (v + 63u) & ~size_t(63u); }
 
-// Re-attach Linux kernel snd-usb-audio driver after Direct UAC session finishes
 int reattachUsbKernelDriver(int fd, int ifaceNum) {
     if (fd < 0 || ifaceNum < 0) return -1;
     struct usbdevfs_ioctl cmd{};
@@ -41,16 +44,19 @@ public:
         cfg_ = cfg;
         const int64_t t0 = nowMonoNs();
 
-        st.tel = EngineTelemetry{};
         isDuplexUsb_ = (cfg.backend == BACKEND_USB_UAC_DUPLEX);
-        st.tel.backendName = isDuplexUsb_ ? "Direct USB UAC (IN+OUT)" : "Direct USB UAC IN -> AAudio OUT";
+        {
+            std::lock_guard<std::mutex> lk(st.telMutex);
+            st.tel = EngineTelemetry{};
+            st.tel.backendName = isDuplexUsb_ ? "Direct USB UAC (IN+OUT)" : "Direct USB UAC IN -> AAudio OUT";
+        }
 
         if (cfg.usbFd < 0 || cfg.usbInEp == 0 || cfg.usbInMaxPkt <= 0) {
-            st.tel.errorMsg = "Invalid USB UAC IN parameters (no USB audio device claimed)";
+            setErr("Invalid USB UAC IN parameters (no USB audio device claimed)");
             return false;
         }
         if (isDuplexUsb_ && (cfg.usbOutEp == 0 || cfg.usbOutMaxPkt <= 0)) {
-            st.tel.errorMsg = "USB device has no AudioStreaming OUT endpoint for USB Duplex mode";
+            setErr("USB device has no AudioStreaming OUT endpoint for USB Duplex mode");
             return false;
         }
 
@@ -60,13 +66,21 @@ public:
         inCh_ = std::max(1, cfg.usbInChannels);
         inSubframe_ = std::clamp(cfg.usbInSubframeBytes, 2, 4);
         inRate_ = (cfg.usbInSampleRate > 0) ? cfg.usbInSampleRate : 48000;
-        inPktsPerUrb_ = std::clamp(cfg.usbInPktsPerUrb, 1, 16);
-        inNumUrbs_ = std::clamp(cfg.usbInNumUrbs, 4, 24);
-        reapInCallback_ = (!isDuplexUsb_) && cfg.usbReapInCallback;
 
-        // Allocate ISO IN URBs
-        allocIsoUrbs(inUrbs_, inEp_, inMaxPkt_, inPktsPerUrb_, inNumUrbs_, false);
-        usbInConvertScratch_.assign(size_t(inPktsPerUrb_ * inMaxPkt_ / std::max(1, inSubframe_) + 256), 0.f);
+        // P0-2: Query true USB speed via USBDEVFS_GET_SPEED (1=LOW, 2=FULL, 3=HIGH, 5=SUPER)
+        int spd = ioctl(fd_, USBDEVFS_GET_SPEED);
+        if (spd < 1 || spd > 6) {
+            spd = cfg.usbIsUac2 ? 3 : 2; // fallback heuristic
+        }
+        usbSpeed_ = spd;
+        const bool isHighSpeed = (spd >= 3);
+        const int bIntIn = std::clamp(cfg.usbInBInterval, 1, 16);
+        inPeriodUs_ = (isHighSpeed ? 125 : 1000) << std::min(bIntIn - 1, 6);
+        inPktsPerUrb_ = std::clamp(int(std::lround(500.0 / std::max(125, inPeriodUs_))), 1, 8);
+        inUrbMs_ = double(inPktsPerUrb_ * inPeriodUs_) * 1e-3;
+        inFramesPerUrb_ = std::max(1, int(std::lround(double(inRate_) * inUrbMs_ * 1e-3)));
+        KLOGI("USB UAC IN: speed=%d (HS=%d) bInterval=%d periodUs=%d pkts/URB=%d urbMs=%.2f",
+              usbSpeed_, isHighSpeed, bIntIn, inPeriodUs_, inPktsPerUrb_, inUrbMs_);
 
         if (isDuplexUsb_) {
             outEp_ = uint8_t(cfg.usbOutEp);
@@ -74,39 +88,57 @@ public:
             outCh_ = std::max(1, cfg.usbOutChannels);
             outSubframe_ = std::clamp(cfg.usbOutSubframeBytes, 2, 4);
             outRate_ = (cfg.usbOutSampleRate > 0) ? cfg.usbOutSampleRate : inRate_;
-            outPktsPerUrb_ = std::clamp(cfg.usbOutPktsPerUrb, 1, 8);
-            outNumUrbs_ = std::clamp(cfg.usbOutNumUrbs, 2, 6);
-            allocIsoUrbs(outUrbs_, outEp_, outMaxPkt_, outPktsPerUrb_, outNumUrbs_, true);
+            const int bIntOut = std::clamp(cfg.usbOutBInterval, 1, 16);
+            outPeriodUs_ = (isHighSpeed ? 125 : 1000) << std::min(bIntOut - 1, 6);
+            outPktsPerUrb_ = std::clamp(int(std::lround(1000.0 / std::max(125, outPeriodUs_))), 1, 8);
+            outNumUrbs_ = 3;
+            inNumUrbs_ = std::clamp(int(std::ceil(24.0 / std::max(0.25, inUrbMs_))), 8, 64);
+            reapGuard_ = inNumUrbs_;
+            reapInCallback_ = false;
 
-            outBurst_ = std::max(1, outRate_ / 1000) * outPktsPerUrb_;
+            allocIsoUrbs(inUrbs_, inEp_, inMaxPkt_, inPktsPerUrb_, inNumUrbs_, false);
+            allocIsoUrbs(outUrbs_, outEp_, outMaxPkt_, outPktsPerUrb_, outNumUrbs_, true);
+            sizeUsbScratch();
+
+            outBurst_ = std::max(1, int(std::lround(double(outRate_) * outPktsPerUrb_ * outPeriodUs_ * 1e-6)));
             outMonoScratch_.assign(size_t(outBurst_ * 4 + 256), 0.f);
 
-            st.tel.open = true;
-            st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
-            st.tel.actualRateIn = inRate_;
-            st.tel.actualRateOut = outRate_;
-            st.tel.actualBurstIn = std::max(1, inRate_ / 1000) * inPktsPerUrb_;
-            st.tel.actualBurstOut = outBurst_;
-            st.tel.actualBufIn = st.tel.actualBurstIn;
-            st.tel.actualBufOut = outBurst_ * outNumUrbs_;
-            st.tel.actualCapIn = st.tel.actualBurstIn * inNumUrbs_;
-            st.tel.actualCapOut = outBurst_ * outNumUrbs_;
-            st.tel.actualPerfIn = 12;
-            st.tel.actualPerfOut = 12;
-            st.tel.actualChIn = inCh_;
-            st.tel.actualChOut = outCh_;
-            st.tel.actualFormatIn = (inSubframe_ == 2) ? 1 : 3;
-            st.tel.actualFormatOut = (outSubframe_ == 2) ? 1 : 3;
-            st.tel.tsSourceIn = "usbfs";
-            st.tel.tsSourceOut = "usbfs";
+            {
+                std::lock_guard<std::mutex> lk(st.telMutex);
+                st.tel.open = true;
+                st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
+                st.tel.actualRateIn = inRate_;
+                st.tel.actualRateOut = outRate_;
+                st.tel.actualBurstIn = inFramesPerUrb_;
+                st.tel.actualBurstOut = outBurst_;
+                st.tel.actualBufIn = inFramesPerUrb_;
+                st.tel.actualBufOut = outBurst_ * outNumUrbs_;
+                st.tel.actualCapIn = inFramesPerUrb_ * inNumUrbs_;
+                st.tel.actualCapOut = outBurst_ * outNumUrbs_;
+                st.tel.actualPerfIn = 12;
+                st.tel.actualPerfOut = 12;
+                st.tel.actualChIn = inCh_;
+                st.tel.actualChOut = outCh_;
+                st.tel.actualFormatIn = (inSubframe_ == 2) ? 1 : 3;
+                st.tel.actualFormatOut = (outSubframe_ == 2) ? 1 : 3;
+                st.tel.usbSpeed = usbSpeed_;
+                st.tel.usbServicePeriodUs = inPeriodUs_;
+                st.tel.usbPktsPerUrb = inPktsPerUrb_;
+                st.tel.usbNumUrbs = inNumUrbs_;
+                st.tel.usbReapInCbActual = false;
+                st.tel.repInMs = inUrbMs_ + double(inPeriodUs_) * 1e-3;
+                st.tel.repOutMs = double(outNumUrbs_ * outPktsPerUrb_ * outPeriodUs_) * 1e-3;
+                st.tel.tsSourceIn = "usbfs";
+                st.tel.tsSourceOut = "usbfs";
+            }
 
-            st.resetRuntime(double(inRate_), double(outRate_), double(st.tel.actualBurstIn) * 2.0);
+            const double marginFrames = std::max(double(inFramesPerUrb_), double(cfg.ringMarginMs) * 1e-3 * double(inRate_));
+            st.resetRuntime(double(inRate_), double(outRate_), marginFrames, double(inFramesPerUrb_));
             return true;
         }
 
         // --- Mode 1: Direct USB UAC IN -> AAudio Low-Latency OUT ---
         auto& testApi = AAudioTestingApi::get();
-        st.tel.mmapApiAvailable = (testApi.isMMapUsed != nullptr);
         if (testApi.setMMapPolicy && cfg.mmapPolicy >= 1 && cfg.mmapPolicy <= 3) {
             testApi.setMMapPolicy(cfg.mmapPolicy);
         }
@@ -114,7 +146,7 @@ public:
         AAudioStreamBuilder* b = nullptr;
         aaudio_result_t r = AAudio_createStreamBuilder(&b);
         if (r != AAUDIO_OK || !b) {
-            st.tel.errorMsg = "AAudio builder failed for USB->AAudio";
+            setErr("AAudio builder failed for USB->AAudio");
             close();
             return false;
         }
@@ -129,10 +161,12 @@ public:
         AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MUSIC);
         AAudioStreamBuilder_setAllowedCapturePolicy(b, AAUDIO_ALLOW_CAPTURE_BY_NONE);
         AAudioStreamBuilder_setDataCallback(b, &UsbUacBackend::aaudioOutCallback, this);
+        AAudioStreamBuilder_setErrorCallback(b, &UsbUacBackend::onAAudioError, this);
 
         r = AAudioStreamBuilder_openStream(b, &outStream_);
         AAudioStreamBuilder_delete(b);
         if (r != AAUDIO_OK || !outStream_) {
+            std::lock_guard<std::mutex> lk(st.telMutex);
             st.tel.errorMsg = std::string("AAudio out open failed: ") + AAudio_convertResultToText(r);
             close();
             return false;
@@ -146,45 +180,56 @@ public:
             AAudioStream_setBufferSizeInFrames(outStream_, std::min(outCap, cfg.bufferBursts * outBurst_));
         }
 
-        // Ensure enough in-flight USB URBs to cover >= 3x output burst duration when reaping in callback
-        double outBurstMs = 1000.0 * double(outBurst_) / std::max(1, outRate_);
-        int neededUrbs = std::clamp(int(std::ceil(outBurstMs * 3.0 / std::max(1, inPktsPerUrb_))) + 4, 8, 24);
-        if (neededUrbs > inNumUrbs_) {
-            freeIsoUrbs(inUrbs_);
-            inNumUrbs_ = neededUrbs;
-            allocIsoUrbs(inUrbs_, inEp_, inMaxPkt_, inPktsPerUrb_, inNumUrbs_, false);
-        }
+        // P0-1: Size URB queue to 3*outBurstMs + 10ms (up to 128 URBs!) & auto-switch to reaper thread if burst > 8ms!
+        const double outBurstMs = 1000.0 * double(outBurst_) / std::max(1, outRate_);
+        reapInCallback_ = cfg.usbReapInCallback && (outBurstMs <= 8.0);
+        const double coverMs = reapInCallback_ ? (3.0 * outBurstMs + 12.0) : std::max(28.0, 2.0 * outBurstMs + 12.0);
+        inNumUrbs_ = std::clamp(int(std::ceil(coverMs / std::max(0.25, inUrbMs_))), 8, 128);
+        reapGuard_ = inNumUrbs_;
+
+        allocIsoUrbs(inUrbs_, inEp_, inMaxPkt_, inPktsPerUrb_, inNumUrbs_, false);
+        sizeUsbScratch();
 
         maxOutFrames_ = std::max(outBurst_ * 8, 4096);
         outMonoScratch_.assign(size_t(maxOutFrames_), 0.f);
 
-        st.tel.open = true;
-        st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
-        st.tel.actualRateIn = inRate_;
-        st.tel.actualRateOut = outRate_;
-        st.tel.actualBurstIn = std::max(1, inRate_ / 1000) * inPktsPerUrb_;
-        st.tel.actualBurstOut = outBurst_;
-        st.tel.actualBufIn = st.tel.actualBurstIn;
-        st.tel.actualBufOut = AAudioStream_getBufferSizeInFrames(outStream_);
-        st.tel.actualCapIn = st.tel.actualBurstIn * inNumUrbs_;
-        st.tel.actualCapOut = outCap;
-        st.tel.actualPerfIn = 12; // Direct usbfs = lowest latency
-        st.tel.actualPerfOut = AAudioStream_getPerformanceMode(outStream_);
-        st.tel.actualSharingIn = 0; // Exclusive USB claim
-        st.tel.actualSharingOut = AAudioStream_getSharingMode(outStream_);
-        st.tel.actualFormatIn = (inSubframe_ == 2) ? 1 : 3;
-        st.tel.actualFormatOut = AAUDIO_FORMAT_PCM_FLOAT;
-        st.tel.actualChIn = inCh_;
-        st.tel.actualChOut = outCh_;
-        st.tel.actualDeviceOut = AAudioStream_getDeviceId(outStream_);
-        st.tel.actualUsage = AAudioStream_getUsage(outStream_);
-        st.tel.mmapIn = true; // Direct DMA/usbfs
-        st.tel.mmapOut = testApi.isMMapUsed ? testApi.isMMapUsed(outStream_) : (st.tel.actualSharingOut == 0);
-        st.tel.tsSourceIn = "usbfs";
+        {
+            std::lock_guard<std::mutex> lk(st.telMutex);
+            st.tel.open = true;
+            st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
+            st.tel.mmapApiAvailable = (testApi.isMMapUsed != nullptr);
+            st.tel.actualRateIn = inRate_;
+            st.tel.actualRateOut = outRate_;
+            st.tel.actualBurstIn = inFramesPerUrb_;
+            st.tel.actualBurstOut = outBurst_;
+            st.tel.actualBufIn = inFramesPerUrb_;
+            st.tel.actualBufOut = AAudioStream_getBufferSizeInFrames(outStream_);
+            st.tel.actualCapIn = inFramesPerUrb_ * inNumUrbs_;
+            st.tel.actualCapOut = outCap;
+            st.tel.actualPerfIn = 12;
+            st.tel.actualPerfOut = AAudioStream_getPerformanceMode(outStream_);
+            st.tel.actualSharingIn = 0;
+            st.tel.actualSharingOut = AAudioStream_getSharingMode(outStream_);
+            st.tel.actualFormatIn = (inSubframe_ == 2) ? 1 : 3;
+            st.tel.actualFormatOut = AAUDIO_FORMAT_PCM_FLOAT;
+            st.tel.actualChIn = inCh_;
+            st.tel.actualChOut = outCh_;
+            st.tel.actualDeviceOut = AAudioStream_getDeviceId(outStream_);
+            st.tel.actualUsage = AAudioStream_getUsage(outStream_);
+            st.tel.mmapIn = true;
+            st.tel.mmapOut = testApi.isMMapUsed ? testApi.isMMapUsed(outStream_) : (st.tel.actualSharingOut == 0);
+            st.tel.usbSpeed = usbSpeed_;
+            st.tel.usbServicePeriodUs = inPeriodUs_;
+            st.tel.usbPktsPerUrb = inPktsPerUrb_;
+            st.tel.usbNumUrbs = inNumUrbs_;
+            st.tel.usbReapInCbActual = reapInCallback_;
+            st.tel.repInMs = inUrbMs_ + double(inPeriodUs_) * 1e-3;
+            st.tel.tsSourceIn = "usbfs";
+        }
 
-        // Target fill: ~2 ms (or 1 USB URB + 1 ms jitter margin)
-        const double targetFill = std::max(double(st.tel.actualBurstIn) * 2.0, double(inRate_) * 0.002);
-        st.resetRuntime(double(inRate_), double(outRate_), targetFill);
+        // P0-2 & P0-3: Tight min-fill margin (max(inFramesPerUrb, ringMarginMs))
+        const double marginFrames = std::max(double(inFramesPerUrb_), double(cfg.ringMarginMs) * 1e-3 * double(inRate_));
+        st.resetRuntime(double(inRate_), double(outRate_), marginFrames, double(inFramesPerUrb_));
         return true;
     }
 
@@ -193,26 +238,32 @@ public:
         stopFlag_.store(false, std::memory_order_relaxed);
         running_.store(true, std::memory_order_release);
         usbDisconnected_.store(false, std::memory_order_relaxed);
+        adpfTidCaptured_.store(false, std::memory_order_relaxed);
+        outTid_.store(0, std::memory_order_relaxed);
         outFracAccum_ = 0.0;
+        startupDiscardFrames_ = int(std::lround(0.030 * double(inRate_))); // discard 30 ms startup junk
+        inFlightUrbs_.store(0, std::memory_order_relaxed);
 
-        // Submit all IN URBs
         for (auto* u : inUrbs_) {
             if (submitUrb(u) < 0) {
+                std::lock_guard<std::mutex> lk(st_->telMutex);
                 st_->tel.errorMsg = std::string("USBDEVFS_SUBMITURB IN failed: errno=") + std::to_string(errno);
                 stop();
                 return false;
             }
+            inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
         }
 
         if (isDuplexUsb_) {
-            // Prime silent OUT URBs and run dedicated duplex USB loop thread
             for (auto* u : outUrbs_) {
                 fillOutUrb(u, true);
                 if (submitUrb(u) < 0) {
+                    std::lock_guard<std::mutex> lk(st_->telMutex);
                     st_->tel.errorMsg = std::string("USBDEVFS_SUBMITURB OUT failed: errno=") + std::to_string(errno);
                     stop();
                     return false;
                 }
+                inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
             }
             usbThread_ = std::thread(&UsbUacBackend::usbDuplexLoop, this);
         } else {
@@ -221,6 +272,7 @@ public:
             }
             aaudio_result_t r = AAudioStream_requestStart(outStream_);
             if (r != AAUDIO_OK) {
+                std::lock_guard<std::mutex> lk(st_->telMutex);
                 st_->tel.errorMsg = std::string("AAudio out start failed: ") + AAudio_convertResultToText(r);
                 stop();
                 return false;
@@ -228,7 +280,10 @@ public:
             telemThread_ = std::thread(&UsbUacBackend::telemetryLoop, this);
         }
 
-        st_->tel.running = true;
+        {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.running = true;
+        }
         return true;
     }
 
@@ -242,33 +297,48 @@ public:
             for (auto* u : outUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
         }
         if (usbThread_.joinable()) usbThread_.join();
-        // Drain any remaining discarded URBs non-blocking
-        if (fd_ >= 0) {
-            struct usbdevfs_urb* done = nullptr;
-            int guard = 0;
-            while (guard++ < 64 && ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {}
+        // P2: Properly poll & reap all discarded URBs (up to 100 ms) before freeing!
+        if (fd_ >= 0 && inFlightUrbs_.load(std::memory_order_relaxed) > 0) {
+            struct pollfd pfd{fd_, POLLOUT, 0};
+            const int64_t deadline = nowMonoNs() + 100000000LL;
+            while (inFlightUrbs_.load(std::memory_order_relaxed) > 0 && nowMonoNs() < deadline) {
+                struct usbdevfs_urb* done = nullptr;
+                bool reapedAny = false;
+                while (ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
+                    inFlightUrbs_.fetch_sub(1, std::memory_order_relaxed);
+                    reapedAny = true;
+                }
+                if (!reapedAny) {
+                    int pr = poll(&pfd, 1, 10);
+                    if (pr < 0 || (pfd.revents & (POLLHUP | POLLERR))) break;
+                }
+            }
         }
-        if (st_) st_->tel.running = false;
-        adpf_.close();
+        if (st_) {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.running = false;
+        }
     }
 
     void close() override {
         stop();
         if (outStream_) { AAudioStream_close(outStream_); outStream_ = nullptr; }
+        adpf_.close();
         freeIsoUrbs(inUrbs_);
         freeIsoUrbs(outUrbs_);
-        fd_ = -1; // Owned & closed by Java UsbDeviceConnection
-        if (st_) st_->tel.open = false;
+        fd_ = -1;
+        if (st_) {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.open = false;
+        }
     }
 
     void pollTelemetry(SharedEngineState& st) override {
         if (!running_.load(std::memory_order_acquire)) return;
-        st.tel.usbPacketsOk = st.usbPktsOk.load(std::memory_order_relaxed);
-        st.tel.usbPacketsErr = st.usbPktsErr.load(std::memory_order_relaxed);
-        st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, inRate_);
-        st.tel.driftPpm = (st.resampler.lastRatio / std::max(1e-9, st.resampler.baseRatio) - 1.0) * 1e6;
-        st.tel.cbMaxWorkMs = st.cbMaxWorkMs.load(std::memory_order_relaxed);
-        st.tel.repInMs = double(inPktsPerUrb_) * 1.0 + 1.0;
+        double repOut = -1.0;
+        bool hasOutTs = false;
+        int32_t xrunsOut = 0;
+        int actualBufOut = 0;
 
         if (outStream_) {
             const int64_t now = nowMonoNs();
@@ -277,18 +347,46 @@ public:
                 st.txHwLog.push({pos, tNs});
                 double hwNow = double(pos) + double(now - tNs) * double(outRate_) * 1e-9;
                 double rep = (double(AAudioStream_getFramesWritten(outStream_)) - hwNow) * 1000.0 / double(outRate_);
-                if (rep > 0.0 && rep < 500.0) {
-                    st.tel.repOutMs = rep;
-                    st.tel.tsSourceOut = "hal";
-                }
+                if (rep > 0.0 && rep < 500.0) { repOut = rep; hasOutTs = true; }
             }
-            st.tel.xrunsOut = AAudioStream_getXRunCount(outStream_);
-            st.tel.actualBufOut = AAudioStream_getBufferSizeInFrames(outStream_);
+            xrunsOut = AAudioStream_getXRunCount(outStream_);
+            actualBufOut = AAudioStream_getBufferSizeInFrames(outStream_);
+        }
+
+        std::lock_guard<std::mutex> lk(st.telMutex);
+        st.tel.usbPacketsOk = st.usbPktsOk.load(std::memory_order_relaxed);
+        st.tel.usbPacketsErr = st.usbPktsErr.load(std::memory_order_relaxed);
+        st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, inRate_);
+        st.tel.ringMarginMs = 1000.0 * st.resampler.margin / std::max(1, inRate_);
+        st.tel.driftPpm = (st.resampler.lastRatio / std::max(1e-9, st.resampler.baseRatio) - 1.0) * 1e6;
+        st.tel.cbMaxWorkMs = st.cbMaxWorkMs.load(std::memory_order_relaxed);
+        st.tel.repInMs = inUrbMs_ + double(inPeriodUs_) * 1e-3;
+        if (outStream_) {
+            if (hasOutTs) { st.tel.repOutMs = repOut; st.tel.tsSourceOut = "hal"; }
+            st.tel.xrunsOut = xrunsOut;
+            st.tel.actualBufOut = actualBufOut;
             st.tel.adpfActive = (adpf_.session != nullptr);
         }
     }
 
 private:
+    void setErr(const char* msg) {
+        if (!st_) return;
+        std::lock_guard<std::mutex> lk(st_->telMutex);
+        st_->tel.errorMsg = msg;
+    }
+
+    static void onAAudioError(AAudioStream*, void* user, aaudio_result_t err) {
+        auto* self = static_cast<UsbUacBackend*>(user);
+        if (self && self->st_) self->st_->rtErrorCode.store(int32_t(err), std::memory_order_release);
+    }
+
+    void sizeUsbScratch() {
+        size_t maxFrames = size_t(inPktsPerUrb_ * inMaxPkt_ / std::max(1, inSubframe_ * inCh_) + 256);
+        usbInInterleavedScratch_.assign(maxFrames * size_t(inCh_), 0.f);
+        usbInMonoScratch_.assign(maxFrames, 0.f);
+    }
+
     static void allocIsoUrbs(std::vector<struct usbdevfs_urb*>& list, uint8_t ep,
                              int maxPkt, int pktsPerUrb, int nUrbs, bool isOut) {
         list.clear();
@@ -308,19 +406,14 @@ private:
             u->buffer = buf;
             u->number_of_packets = pktsPerUrb;
             u->usercontext = reinterpret_cast<void*>(intptr_t(isOut ? (1000 + i) : i));
-            for (int p = 0; p < pktsPerUrb; ++p) {
-                u->iso_frame_desc[p].length = uint32_t(maxPkt);
-            }
+            for (int p = 0; p < pktsPerUrb; ++p) u->iso_frame_desc[p].length = uint32_t(maxPkt);
             list.push_back(u);
         }
     }
 
     static void freeIsoUrbs(std::vector<struct usbdevfs_urb*>& list) {
         for (auto* u : list) {
-            if (u) {
-                std::free(u->buffer);
-                std::free(u);
-            }
+            if (u) { std::free(u->buffer); std::free(u); }
         }
         list.clear();
     }
@@ -337,33 +430,37 @@ private:
         return ioctl(fd_, USBDEVFS_SUBMITURB, u);
     }
 
+    // P0-4: Decode ALL channels into interleaved float and run AUTO/L/R/SUM ChannelMixer!
     int convertUsbPacketToMono(const uint8_t* bytes, int byteLen, float* dst, int maxDst) {
         const int stride = inCh_ * inSubframe_;
         if (stride <= 0 || byteLen < stride) return 0;
         const int frames = std::min(byteLen / stride, maxDst);
+        float* inter = usbInInterleavedScratch_.data();
         if (inSubframe_ == 2) {
             constexpr float inv = 1.0f / 32768.0f;
-            for (int i = 0; i < frames; ++i) {
-                const uint8_t* p = bytes + i * stride;
+            for (int i = 0; i < frames * inCh_; ++i) {
+                const uint8_t* p = bytes + i * 2;
                 int16_t s = int16_t(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
-                dst[i] = float(s) * inv;
+                inter[i] = float(s) * inv;
             }
         } else if (inSubframe_ == 3) {
             constexpr float inv = 1.0f / 2147483648.0f;
-            for (int i = 0; i < frames; ++i) {
-                const uint8_t* p = bytes + i * stride;
+            for (int i = 0; i < frames * inCh_; ++i) {
+                const uint8_t* p = bytes + i * 3;
                 int32_t v = int32_t((uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16)) << 8);
-                dst[i] = float(v) * inv;
+                inter[i] = float(v) * inv;
             }
         } else {
             constexpr float inv = 1.0f / 2147483648.0f;
-            for (int i = 0; i < frames; ++i) {
-                const uint8_t* p = bytes + i * stride;
+            for (int i = 0; i < frames * inCh_; ++i) {
+                const uint8_t* p = bytes + i * 4;
                 int32_t v = int32_t(uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
                                     (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24));
-                dst[i] = float(v) * inv;
+                inter[i] = float(v) * inv;
             }
         }
+        const int chMode = st_->inputChannelMode.load(std::memory_order_relaxed);
+        st_->inputMixer.mixInterleavedFloat(inter, frames, inCh_, chMode, dst);
         return frames;
     }
 
@@ -375,25 +472,30 @@ private:
         for (int p = 0; p < done->number_of_packets; ++p) {
             const auto& d = done->iso_frame_desc[p];
             if (d.status == 0 && d.actual_length > 0) {
-                int avail = int(usbInConvertScratch_.size()) - totalFrames;
+                int avail = int(usbInMonoScratch_.size()) - totalFrames;
                 if (avail > 0) {
                     int f = convertUsbPacketToMono(base + off, int(d.actual_length),
-                                                   usbInConvertScratch_.data() + totalFrames, avail);
+                                                   usbInMonoScratch_.data() + totalFrames, avail);
                     totalFrames += f;
                 }
                 st->usbPktsOk.fetch_add(1, std::memory_order_relaxed);
             } else if (d.status != 0) {
                 st->usbPktsErr.fetch_add(1, std::memory_order_relaxed);
             }
-            off += d.length; // CRITICAL: advance by REQUESTED length, never actual_length!
+            off += d.length; // requested length, never actual_length!
         }
 
         if (totalFrames > 0) {
+            // Discard first 30 ms of startup junk from cheap USB mics
+            if (startupDiscardFrames_ > 0) {
+                startupDiscardFrames_ -= totalFrames;
+                return;
+            }
             const int64_t N = st->rxFrames.load(std::memory_order_relaxed);
             st->rxCbLog.push({N, totalFrames, tReap});
-            st->captureRing.writeMono(usbInConvertScratch_.data(), totalFrames, N);
-            st->liveRing.write(usbInConvertScratch_.data(), size_t(totalFrames));
-            st->updateInMeters(usbInConvertScratch_.data(), totalFrames);
+            st->captureRing.writeMono(usbInMonoScratch_.data(), totalFrames, N);
+            st->liveRing.write(usbInMonoScratch_.data(), size_t(totalFrames));
+            st->updateInMeters(usbInMonoScratch_.data(), totalFrames);
             st->rxFrames.store(N + totalFrames, std::memory_order_relaxed);
         }
     }
@@ -402,18 +504,19 @@ private:
         if (fd_ < 0 || usbDisconnected_.load(std::memory_order_relaxed)) return;
         struct usbdevfs_urb* done = nullptr;
         int guard = 0;
-        while (guard++ < 32 && ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
+        while (guard++ < reapGuard_ && ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
             const int64_t tReap = nowMonoNs();
+            inFlightUrbs_.fetch_sub(1, std::memory_order_relaxed);
             if (!done) break;
             if (done->status == -ENODEV || done->status == -ESHUTDOWN) {
                 usbDisconnected_.store(true, std::memory_order_relaxed);
-                st_->tel.errorMsg = "USB audio device disconnected";
+                st_->rtErrorCode.store(done->status, std::memory_order_release);
                 break;
             }
             if (done->status != -ENOENT) {
                 processCompletedInUrb(done, tReap);
                 if (!stopFlag_.load(std::memory_order_acquire)) {
-                    submitUrb(done);
+                    if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -423,9 +526,9 @@ private:
         auto* st = st_;
         const int64_t tNow = nowMonoNs();
         const int stride = outCh_ * outSubframe_;
-        const double nominalFramesPerPkt = double(outRate_) / 1000.0; // assumes 1ms FS / bInterval=4 HS
+        // P0-2: True HS/FS service-period frame pacing!
+        const double nominalFramesPerPkt = double(outRate_) * double(outPeriodUs_) * 1e-6;
         int totalFrames = 0;
-        int pktFrames[16]{};
 
         for (int p = 0; p < u->number_of_packets && p < 16; ++p) {
             outFracAccum_ += nominalFramesPerPkt;
@@ -433,7 +536,6 @@ private:
             outFracAccum_ -= double(f);
             int maxF = outMaxPkt_ / std::max(1, stride);
             f = std::clamp(f, 1, maxF);
-            pktFrames[p] = f;
             u->iso_frame_desc[p].length = uint32_t(f * stride);
             totalFrames += f;
         }
@@ -451,9 +553,7 @@ private:
         } else {
             st->resampler.process(st->liveRing, mono, totalFrames, double(outRate_));
             st->vocalChain.syncParams(st->vocalParams);
-            for (int i = 0; i < totalFrames; ++i) {
-                mono[i] = st->vocalChain.process(mono[i]);
-            }
+            for (int i = 0; i < totalFrames; ++i) mono[i] = st->vocalChain.process(mono[i]);
         }
 
         const int mask = testing ? st->chirpChanMask.load(std::memory_order_relaxed) : 3;
@@ -489,10 +589,11 @@ private:
         setpriority(PRIO_PROCESS, 0, -19);
         struct pollfd pfd{fd_, POLLOUT, 0};
         while (!stopFlag_.load(std::memory_order_acquire) && !usbDisconnected_.load(std::memory_order_relaxed)) {
-            int pr = poll(&pfd, 1, 20);
+            int pr = poll(&pfd, 1, 15);
             if (pr > 0) {
                 if (pfd.revents & (POLLHUP | POLLERR)) {
                     usbDisconnected_.store(true, std::memory_order_relaxed);
+                    st_->rtErrorCode.store(-ENODEV, std::memory_order_release);
                     break;
                 }
                 reapInNonBlocking();
@@ -504,30 +605,34 @@ private:
         setpriority(PRIO_PROCESS, 0, -19);
         struct pollfd pfd{fd_, POLLOUT, 0};
         while (!stopFlag_.load(std::memory_order_acquire) && !usbDisconnected_.load(std::memory_order_relaxed)) {
-            int pr = poll(&pfd, 1, 20);
+            int pr = poll(&pfd, 1, 15);
             if (pr <= 0) continue;
             if (pfd.revents & (POLLHUP | POLLERR)) {
                 usbDisconnected_.store(true, std::memory_order_relaxed);
-                st_->tel.errorMsg = "USB audio interface disconnected";
+                st_->rtErrorCode.store(-ENODEV, std::memory_order_release);
                 break;
             }
             struct usbdevfs_urb* done = nullptr;
             while (ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
                 const int64_t tReap = nowMonoNs();
+                inFlightUrbs_.fetch_sub(1, std::memory_order_relaxed);
                 if (!done) break;
                 if (done->status == -ENODEV || done->status == -ESHUTDOWN) {
                     usbDisconnected_.store(true, std::memory_order_relaxed);
+                    st_->rtErrorCode.store(done->status, std::memory_order_release);
                     break;
                 }
                 if (done->status == -ENOENT) continue;
                 intptr_t tag = reinterpret_cast<intptr_t>(done->usercontext);
                 if (tag < 1000) {
                     processCompletedInUrb(done, tReap);
-                    if (!stopFlag_.load(std::memory_order_acquire)) submitUrb(done);
+                    if (!stopFlag_.load(std::memory_order_acquire)) {
+                        if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
+                    }
                 } else {
                     if (!stopFlag_.load(std::memory_order_acquire)) {
                         fillOutUrb(done, false);
-                        submitUrb(done);
+                        if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
             }
@@ -542,7 +647,6 @@ private:
             self->outTid_.store(int32_t(syscall(SYS_gettid)), std::memory_order_release);
         }
 
-        // Reap USB ISO IN URBs directly on this SCHED_FIFO thread when enabled!
         if (self->reapInCallback_) {
             self->reapInNonBlocking();
         }
@@ -558,9 +662,7 @@ private:
         } else {
             st->resampler.process(st->liveRing, mono, n, double(self->outRate_));
             st->vocalChain.syncParams(st->vocalParams);
-            for (int i = 0; i < n; ++i) {
-                mono[i] = st->vocalChain.process(mono[i]);
-            }
+            for (int i = 0; i < n; ++i) mono[i] = st->vocalChain.process(mono[i]);
         }
 
         const int mask = testing ? st->chirpChanMask.load(std::memory_order_relaxed) : 3;
@@ -598,22 +700,29 @@ private:
     bool reapInCallback_ = true;
 
     int fd_ = -1;
+    int usbSpeed_ = 2;
     uint8_t inEp_ = 0, outEp_ = 0;
     int inMaxPkt_ = 0, outMaxPkt_ = 0;
     int inCh_ = 1, outCh_ = 2;
     int inSubframe_ = 2, outSubframe_ = 2;
     int inRate_ = 48000, outRate_ = 48000;
-    int inPktsPerUrb_ = 1, inNumUrbs_ = 12;
+    int inPeriodUs_ = 1000, outPeriodUs_ = 1000;
+    double inUrbMs_ = 1.0;
+    int inFramesPerUrb_ = 48;
+    int inPktsPerUrb_ = 1, inNumUrbs_ = 16, reapGuard_ = 16;
     int outPktsPerUrb_ = 1, outNumUrbs_ = 3;
     int outBurst_ = 192, maxOutFrames_ = 4096;
+    int startupDiscardFrames_ = 0;
     double outFracAccum_ = 0.0;
 
     std::vector<struct usbdevfs_urb*> inUrbs_;
     std::vector<struct usbdevfs_urb*> outUrbs_;
-    std::vector<float> usbInConvertScratch_;
+    std::vector<float> usbInInterleavedScratch_;
+    std::vector<float> usbInMonoScratch_;
     std::vector<float> outMonoScratch_;
 
     AAudioStream* outStream_ = nullptr;
+    std::atomic<int> inFlightUrbs_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> stopFlag_{false};
     std::atomic<bool> usbDisconnected_{false};
@@ -624,8 +733,8 @@ private:
     std::thread telemThread_;
 };
 
-std::unique_ptr<IAudioBackend> createUsbUacBackend() {
-    return std::make_unique<UsbUacBackend>();
+std::shared_ptr<IAudioBackend> createUsbUacBackend() {
+    return std::make_shared<UsbUacBackend>();
 }
 
 } // namespace kl

@@ -16,38 +16,39 @@ public:
         cfg_ = cfg;
         const int64_t t0 = nowMonoNs();
 
-        st.tel = EngineTelemetry{};
-        st.tel.backendName = "OpenSL ES (Fast)";
+        {
+            std::lock_guard<std::mutex> lk(st.telMutex);
+            st.tel = EngineTelemetry{};
+            st.tel.backendName = "OpenSL ES (Fast)";
+        }
 
-        rate_ = (cfg.sampleRate > 0) ? cfg.sampleRate : 48000;
-        // Choose burst size: use native burst if passed via bufferBursts hint or 192 frames (~4ms @ 48k)
-        burstFrames_ = (rate_ == 44100) ? 192 : 192;
-        if (cfg.bufferBursts >= 4) burstFrames_ = 480;
-        else if (cfg.bufferBursts == 1) burstFrames_ = 96;
+        // P1-1: Use device native rate & PROPERTY_OUTPUT_FRAMES_PER_BUFFER so FastMixer matches!
+        rate_ = (cfg.sampleRate > 0) ? cfg.sampleRate : (cfg.nativeRate > 0 ? cfg.nativeRate : 48000);
+        burstFrames_ = (cfg.nativeBurst > 0) ? cfg.nativeBurst : 192;
+        queueDepth_ = std::clamp(cfg.bufferBursts, 2, 4);
         inCh_ = (cfg.inChannels == 2) ? 2 : 1;
         outCh_ = 2;
 
         SLresult res = slCreateEngine(&engineObj_, 0, nullptr, 0, nullptr, nullptr);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "slCreateEngine failed"; return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("slCreateEngine failed"); return false; }
         res = (*engineObj_)->Realize(engineObj_, SL_BOOLEAN_FALSE);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "engine Realize failed"; close(); return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("engine Realize failed"); close(); return false; }
         res = (*engineObj_)->GetInterface(engineObj_, SL_IID_ENGINE, &engineItf_);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "engine GetInterface failed"; close(); return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("engine GetInterface failed"); close(); return false; }
 
-        // Output mix with ZERO effects interfaces so FastMixer is eligible
         res = (*engineItf_)->CreateOutputMix(engineItf_, &outputMixObj_, 0, nullptr, nullptr);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "CreateOutputMix failed"; close(); return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("CreateOutputMix failed"); close(); return false; }
         res = (*outputMixObj_)->Realize(outputMixObj_, SL_BOOLEAN_FALSE);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "OutputMix Realize failed"; close(); return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("OutputMix Realize failed"); close(); return false; }
 
-        // --- Audio Player (2-buffer simple buffer queue, PCM_I16 or FLOAT) ---
+        // --- Audio Player (queueDepth_ buffers of native burst, ZERO effects interfaces) ---
         SLDataLocator_AndroidSimpleBufferQueue outBqLoc = {
-            SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, 2
+            SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, SLuint32(queueDepth_)
         };
         SLAndroidDataFormat_PCM_EX outPcm = {
             SL_ANDROID_DATAFORMAT_PCM_EX,
             SLuint32(outCh_),
-            SLuint32(rate_ * 1000), // milliHz
+            SLuint32(rate_ * 1000),
             32, 32,
             SL_SPEAKER_FRONT_LEFT | SL_SPEAKER_FRONT_RIGHT,
             SL_BYTEORDER_LITTLEENDIAN,
@@ -60,19 +61,19 @@ public:
         const SLInterfaceID outIds[2] = {SL_IID_ANDROIDSIMPLEBUFFERQUEUE, SL_IID_ANDROIDCONFIGURATION};
         const SLboolean outReq[2] = {SL_BOOLEAN_TRUE, SL_BOOLEAN_TRUE};
         res = (*engineItf_)->CreateAudioPlayer(engineItf_, &playerObj_, &outSrc, &outSnk, 2, outIds, outReq);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "CreateAudioPlayer failed"; close(); return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("CreateAudioPlayer failed"); close(); return false; }
 
         SLAndroidConfigurationItf outCfg = nullptr;
         (*playerObj_)->GetInterface(playerObj_, SL_IID_ANDROIDCONFIGURATION, &outCfg);
         if (outCfg) {
             SLuint32 perf = (cfg.perfMode == 10) ? SL_ANDROID_PERFORMANCE_NONE : SL_ANDROID_PERFORMANCE_LATENCY;
             (*outCfg)->SetConfiguration(outCfg, SL_ANDROID_KEY_PERFORMANCE_MODE, &perf, sizeof(perf));
-            SLint32 streamType = SL_ANDROID_STREAM_MEDIA;
+            SLint32 streamType = SLint32(std::clamp(cfg.openSlStreamType, 0, 5));
             (*outCfg)->SetConfiguration(outCfg, SL_ANDROID_KEY_STREAM_TYPE, &streamType, sizeof(streamType));
         }
 
         res = (*playerObj_)->Realize(playerObj_, SL_BOOLEAN_FALSE);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "Player Realize failed"; close(); return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("Player Realize failed"); close(); return false; }
 
         SLuint32 actualOutPerf = 0, sz = sizeof(actualOutPerf);
         if (outCfg) {
@@ -83,7 +84,7 @@ public:
         (*playerObj_)->GetInterface(playerObj_, SL_IID_ANDROIDSIMPLEBUFFERQUEUE, &outBqItf_);
         (*outBqItf_)->RegisterCallback(outBqItf_, &OpenSLBackend::outCallback, this);
 
-        // --- Audio Recorder (2-buffer simple buffer queue, PCM_I16 for maximum FAST compatibility) ---
+        // --- Audio Recorder ---
         SLDataLocator_IODevice recDevLoc = {
             SL_DATALOCATOR_IODEVICE, SL_IODEVICE_AUDIOINPUT, SL_DEFAULTDEVICEID_AUDIOINPUT, nullptr
         };
@@ -102,7 +103,7 @@ public:
         };
         SLDataSink recSnk = {&recBqLoc, &recPcm};
         res = (*engineItf_)->CreateAudioRecorder(engineItf_, &recObj_, &recSrc, &recSnk, 2, outIds, outReq);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "CreateAudioRecorder failed"; close(); return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("CreateAudioRecorder failed"); close(); return false; }
 
         SLAndroidConfigurationItf recCfg = nullptr;
         (*recObj_)->GetInterface(recObj_, SL_IID_ANDROIDCONFIGURATION, &recCfg);
@@ -114,7 +115,7 @@ public:
         }
 
         res = (*recObj_)->Realize(recObj_, SL_BOOLEAN_FALSE);
-        if (res != SL_RESULT_SUCCESS) { st.tel.errorMsg = "Recorder Realize failed"; close(); return false; }
+        if (res != SL_RESULT_SUCCESS) { setErr("Recorder Realize failed"); close(); return false; }
 
         SLuint32 actualInPerf = 0;
         sz = sizeof(actualInPerf);
@@ -126,37 +127,40 @@ public:
         (*recObj_)->GetInterface(recObj_, SL_IID_ANDROIDSIMPLEBUFFERQUEUE, &inBqItf_);
         (*inBqItf_)->RegisterCallback(inBqItf_, &OpenSLBackend::inCallback, this);
 
-        for (int i = 0; i < 2; ++i) {
-            inBufs_[i].assign(size_t(burstFrames_ * inCh_), 0);
-            outBufs_[i].assign(size_t(burstFrames_ * outCh_), 0.f);
-        }
+        for (int i = 0; i < 2; ++i) inBufs_[i].assign(size_t(burstFrames_ * inCh_), 0);
+        for (int i = 0; i < queueDepth_; ++i) outBufs_[i].assign(size_t(burstFrames_ * outCh_), 0.f);
+        inFloatInterleaved_.assign(size_t(burstFrames_ * inCh_), 0.f);
         inMonoScratch_.assign(size_t(burstFrames_), 0.f);
         outMonoScratch_.assign(size_t(burstFrames_), 0.f);
 
-        st.tel.open = true;
-        st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
-        st.tel.actualRateIn = rate_;
-        st.tel.actualRateOut = rate_;
-        st.tel.actualBurstIn = burstFrames_;
-        st.tel.actualBurstOut = burstFrames_;
-        st.tel.actualBufIn = burstFrames_ * 2;
-        st.tel.actualBufOut = burstFrames_ * 2;
-        st.tel.actualCapIn = burstFrames_ * 2;
-        st.tel.actualCapOut = burstFrames_ * 2;
-        st.tel.actualPerfIn = (actualInPerf == SL_ANDROID_PERFORMANCE_LATENCY) ? 12 : 10;
-        st.tel.actualPerfOut = (actualOutPerf == SL_ANDROID_PERFORMANCE_LATENCY) ? 12 : 10;
-        st.tel.actualSharingIn = 1;
-        st.tel.actualSharingOut = 1;
-        st.tel.actualFormatIn = 1;  // I16
-        st.tel.actualFormatOut = 2; // FLOAT
-        st.tel.actualChIn = inCh_;
-        st.tel.actualChOut = outCh_;
-        st.tel.actualPreset = cfg.inputPreset;
-        st.tel.actualUsage = cfg.outputUsage;
-        st.tel.mmapIn = false;
-        st.tel.mmapOut = false;
+        {
+            std::lock_guard<std::mutex> lk(st.telMutex);
+            st.tel.open = true;
+            st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
+            st.tel.actualRateIn = rate_;
+            st.tel.actualRateOut = rate_;
+            st.tel.actualBurstIn = burstFrames_;
+            st.tel.actualBurstOut = burstFrames_;
+            st.tel.actualBufIn = burstFrames_ * 2;
+            st.tel.actualBufOut = burstFrames_ * queueDepth_;
+            st.tel.actualCapIn = burstFrames_ * 2;
+            st.tel.actualCapOut = burstFrames_ * queueDepth_;
+            st.tel.actualPerfIn = (actualInPerf == SL_ANDROID_PERFORMANCE_LATENCY) ? 12 : 10;
+            st.tel.actualPerfOut = (actualOutPerf == SL_ANDROID_PERFORMANCE_LATENCY) ? 12 : 10;
+            st.tel.actualSharingIn = 1;
+            st.tel.actualSharingOut = 1;
+            st.tel.actualFormatIn = 1;
+            st.tel.actualFormatOut = 2;
+            st.tel.actualChIn = inCh_;
+            st.tel.actualChOut = outCh_;
+            st.tel.actualPreset = cfg.inputPreset;
+            st.tel.actualUsage = cfg.openSlStreamType;
+            st.tel.tsSourceIn = "none";
+            st.tel.tsSourceOut = "none";
+        }
 
-        st.resetRuntime(double(rate_), double(rate_), double(burstFrames_) + 48.0);
+        const double marginFrames = std::max(24.0, double(cfg.ringMarginMs) * 1e-3 * double(rate_));
+        st.resetRuntime(double(rate_), double(rate_), marginFrames, double(burstFrames_));
         return true;
     }
 
@@ -166,19 +170,20 @@ public:
         outIdx_ = 0;
         running_.store(true, std::memory_order_release);
 
-        // Prime 2 input buffers and start recording
         for (int i = 0; i < 2; ++i) {
             (*inBqItf_)->Enqueue(inBqItf_, inBufs_[i].data(), SLuint32(inBufs_[i].size() * sizeof(int16_t)));
         }
         (*recItf_)->SetRecordState(recItf_, SL_RECORDSTATE_RECORDING);
 
-        // Prime 2 silent output buffers and start playback
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < queueDepth_; ++i) {
             std::fill(outBufs_[i].begin(), outBufs_[i].end(), 0.f);
             (*outBqItf_)->Enqueue(outBqItf_, outBufs_[i].data(), SLuint32(outBufs_[i].size() * sizeof(float)));
         }
         (*playItf_)->SetPlayState(playItf_, SL_PLAYSTATE_PLAYING);
-        st_->tel.running = true;
+        {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.running = true;
+        }
         return true;
     }
 
@@ -188,7 +193,10 @@ public:
         if (recItf_) (*recItf_)->SetRecordState(recItf_, SL_RECORDSTATE_STOPPED);
         if (outBqItf_) (*outBqItf_)->Clear(outBqItf_);
         if (inBqItf_) (*inBqItf_)->Clear(inBqItf_);
-        if (st_) st_->tel.running = false;
+        if (st_) {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.running = false;
+        }
     }
 
     void close() override {
@@ -197,19 +205,29 @@ public:
         if (recObj_) { (*recObj_)->Destroy(recObj_); recObj_ = nullptr; recItf_ = nullptr; inBqItf_ = nullptr; }
         if (outputMixObj_) { (*outputMixObj_)->Destroy(outputMixObj_); outputMixObj_ = nullptr; }
         if (engineObj_) { (*engineObj_)->Destroy(engineObj_); engineObj_ = nullptr; engineItf_ = nullptr; }
-        if (st_) st_->tel.open = false;
+        if (st_) {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.open = false;
+        }
     }
 
     void pollTelemetry(SharedEngineState& st) override {
+        std::lock_guard<std::mutex> lk(st.telMutex);
         st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, rate_);
+        st.tel.ringMarginMs = 1000.0 * st.resampler.margin / std::max(1, rate_);
         st.tel.cbMaxWorkMs = st.cbMaxWorkMs.load(std::memory_order_relaxed);
     }
 
 private:
+    void setErr(const char* msg) {
+        if (!st_) return;
+        std::lock_guard<std::mutex> lk(st_->telMutex);
+        st_->tel.errorMsg = msg;
+    }
+
     static SLuint32 mapPreset(int aaudioPreset) {
         switch (aaudioPreset) {
-            case 9: return SL_ANDROID_RECORDING_PRESET_UNPROCESSED;
-            case 10: return SL_ANDROID_RECORDING_PRESET_UNPROCESSED; // OpenSL lacks VOICE_PERFORMANCE
+            case 9: case 10: return SL_ANDROID_RECORDING_PRESET_UNPROCESSED;
             case 6: return SL_ANDROID_RECORDING_PRESET_VOICE_RECOGNITION;
             case 5: return SL_ANDROID_RECORDING_PRESET_CAMCORDER;
             case 7: return SL_ANDROID_RECORDING_PRESET_VOICE_COMMUNICATION;
@@ -231,9 +249,11 @@ private:
 
         const int16_t* src = self->inBufs_[idx].data();
         constexpr float inv = 1.0f / 32768.0f;
-        for (int i = 0; i < n; ++i) {
-            self->inMonoScratch_[size_t(i)] = float(src[i * self->inCh_]) * inv;
-        }
+        const int total = n * self->inCh_;
+        for (int i = 0; i < total; ++i) self->inFloatInterleaved_[size_t(i)] = float(src[i]) * inv;
+        const int chMode = st->inputChannelMode.load(std::memory_order_relaxed);
+        st->inputMixer.mixInterleavedFloat(self->inFloatInterleaved_.data(), n, self->inCh_, chMode, self->inMonoScratch_.data());
+
         st->captureRing.writeMono(self->inMonoScratch_.data(), n, N);
         st->liveRing.write(self->inMonoScratch_.data(), size_t(n));
         st->updateInMeters(self->inMonoScratch_.data(), n);
@@ -249,7 +269,7 @@ private:
         auto* st = self->st_;
         const int n = self->burstFrames_;
         const int idx = self->outIdx_;
-        self->outIdx_ ^= 1;
+        self->outIdx_ = (self->outIdx_ + 1) % self->queueDepth_;
 
         const int64_t N = st->txFrames.load(std::memory_order_relaxed);
         st->txCbLog.push({N, n, tEntry});
@@ -261,9 +281,7 @@ private:
         } else {
             st->resampler.process(st->liveRing, mono, n, double(self->rate_));
             st->vocalChain.syncParams(st->vocalParams);
-            for (int i = 0; i < n; ++i) {
-                mono[i] = st->vocalChain.process(mono[i]);
-            }
+            for (int i = 0; i < n; ++i) mono[i] = st->vocalChain.process(mono[i]);
         }
 
         const int mask = testing ? st->chirpChanMask.load(std::memory_order_relaxed) : 3;
@@ -295,17 +313,19 @@ private:
 
     int rate_ = 48000;
     int burstFrames_ = 192;
+    int queueDepth_ = 2;
     int inCh_ = 1, outCh_ = 2;
     int inIdx_ = 0, outIdx_ = 0;
     std::vector<int16_t> inBufs_[2];
-    std::vector<float> outBufs_[2];
+    std::vector<float> outBufs_[4];
+    std::vector<float> inFloatInterleaved_;
     std::vector<float> inMonoScratch_;
     std::vector<float> outMonoScratch_;
     std::atomic<bool> running_{false};
 };
 
-std::unique_ptr<IAudioBackend> createOpenSLBackend() {
-    return std::make_unique<OpenSLBackend>();
+std::shared_ptr<IAudioBackend> createOpenSLBackend() {
+    return std::make_shared<OpenSLBackend>();
 }
 
 } // namespace kl

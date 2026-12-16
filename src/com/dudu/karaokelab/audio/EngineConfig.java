@@ -1,31 +1,25 @@
 package com.dudu.karaokelab.audio;
 
 public class EngineConfig {
-    // Backend types (must match cpp/audio_common.h BackendType)
     public static final int BACKEND_AAUDIO = 0;
     public static final int BACKEND_OPENSL = 1;
     public static final int BACKEND_USB_UAC_TO_AAUDIO = 2;
     public static final int BACKEND_USB_UAC_DUPLEX = 3;
     public static final int BACKEND_JAVA_FAST = 4;
 
-    // Topology
     public static final int TOPO_DUAL_CALLBACK = 0;
     public static final int TOPO_FULL_DUPLEX = 1;
 
-    // AAudio performance modes
     public static final int PERF_NONE = 10;
     public static final int PERF_LOW_LATENCY = 12;
 
-    // AAudio sharing modes
     public static final int SHARING_EXCLUSIVE = 0;
     public static final int SHARING_SHARED = 1;
 
-    // AAudio MMAP policies (AAudioTesting.h)
     public static final int MMAP_NEVER = 1;
     public static final int MMAP_AUTO = 2;
     public static final int MMAP_ALWAYS = 3;
 
-    // Input presets (AAudio / MediaRecorder.AudioSource)
     public static final int PRESET_GENERIC = 1;
     public static final int PRESET_CAMCORDER = 5;
     public static final int PRESET_VOICE_RECOGNITION = 6;
@@ -33,15 +27,29 @@ public class EngineConfig {
     public static final int PRESET_UNPROCESSED = 9;
     public static final int PRESET_VOICE_PERFORMANCE = 10;
 
-    // Output usages (AAudio / AudioAttributes)
     public static final int USAGE_MEDIA = 1;
+    public static final int USAGE_ALARM = 4;
+    public static final int USAGE_NOTIFICATION = 5;
     public static final int USAGE_NAV_GUIDANCE = 12;
     public static final int USAGE_SONIFICATION = 13;
     public static final int USAGE_GAME = 14;
 
-    // Formats
+    // OpenSL ES stream types (SL_ANDROID_STREAM_*)
+    public static final int SL_STREAM_VOICE = 0;
+    public static final int SL_STREAM_SYSTEM = 1;
+    public static final int SL_STREAM_RING = 2;
+    public static final int SL_STREAM_MEDIA = 3;
+    public static final int SL_STREAM_ALARM = 4;
+    public static final int SL_STREAM_NOTIFICATION = 5;
+
     public static final int FORMAT_I16 = 1;
     public static final int FORMAT_FLOAT = 2;
+
+    // Input channel mixing mode
+    public static final int CH_MODE_AUTO = 0;
+    public static final int CH_MODE_L = 1;
+    public static final int CH_MODE_R = 2;
+    public static final int CH_MODE_SUM = 3;
 
     public int backend = BACKEND_AAUDIO;
     public int topology = TOPO_DUAL_CALLBACK;
@@ -50,13 +58,18 @@ public class EngineConfig {
     public int mmapPolicy = MMAP_AUTO;
     public int inputPreset = PRESET_VOICE_PERFORMANCE;
     public int outputUsage = USAGE_GAME;
-    public int sampleRate = 0;       // 0 = native/unspecified
+    public int sampleRate = 0;
+    public int nativeRate = 48000;
+    public int nativeBurst = 192;
+    public int openSlStreamType = SL_STREAM_MEDIA;
     public int format = FORMAT_FLOAT;
     public int inChannels = 1;
     public int outChannels = 2;
+    public int inputChannelMode = CH_MODE_AUTO;
     public int bufferBursts = 2;
-    public int inDeviceId = 0;       // 0 = default
-    public int outDeviceId = 0;      // 0 = default
+    public int inDeviceId = 0;
+    public int outDeviceId = 0;
+    public float ringMarginMs = 1.0f;
     public String inDeviceLabel = "Default";
     public String outDeviceLabel = "Default";
     public boolean autoTuneXruns = false;
@@ -70,14 +83,15 @@ public class EngineConfig {
     public int usbInChannels = 1;
     public int usbInSubframeBytes = 2;
     public int usbInSampleRate = 48000;
-    public int usbInPktsPerUrb = 1;
-    public int usbInNumUrbs = 12;
+    public int usbInBInterval = 1;
+    public boolean usbIsUac2 = false;
 
     public int usbOutEp = 0;
     public int usbOutMaxPkt = 0;
     public int usbOutChannels = 2;
     public int usbOutSubframeBytes = 2;
     public int usbOutSampleRate = 48000;
+    public int usbOutBInterval = 1;
 
     public EngineConfig copy() {
         EngineConfig c = new EngineConfig();
@@ -89,12 +103,17 @@ public class EngineConfig {
         c.inputPreset = inputPreset;
         c.outputUsage = outputUsage;
         c.sampleRate = sampleRate;
+        c.nativeRate = nativeRate;
+        c.nativeBurst = nativeBurst;
+        c.openSlStreamType = openSlStreamType;
         c.format = format;
         c.inChannels = inChannels;
         c.outChannels = outChannels;
+        c.inputChannelMode = inputChannelMode;
         c.bufferBursts = bufferBursts;
         c.inDeviceId = inDeviceId;
         c.outDeviceId = outDeviceId;
+        c.ringMarginMs = ringMarginMs;
         c.inDeviceLabel = inDeviceLabel;
         c.outDeviceLabel = outDeviceLabel;
         c.autoTuneXruns = autoTuneXruns;
@@ -106,13 +125,14 @@ public class EngineConfig {
         c.usbInChannels = usbInChannels;
         c.usbInSubframeBytes = usbInSubframeBytes;
         c.usbInSampleRate = usbInSampleRate;
-        c.usbInPktsPerUrb = usbInPktsPerUrb;
-        c.usbInNumUrbs = usbInNumUrbs;
+        c.usbInBInterval = usbInBInterval;
+        c.usbIsUac2 = usbIsUac2;
         c.usbOutEp = usbOutEp;
         c.usbOutMaxPkt = usbOutMaxPkt;
         c.usbOutChannels = usbOutChannels;
         c.usbOutSubframeBytes = usbOutSubframeBytes;
         c.usbOutSampleRate = usbOutSampleRate;
+        c.usbOutBInterval = usbOutBInterval;
         return c;
     }
 
@@ -142,6 +162,8 @@ public class EngineConfig {
     public static String usageName(int u) {
         switch (u) {
             case USAGE_MEDIA: return "MEDIA";
+            case USAGE_ALARM: return "ALARM";
+            case USAGE_NOTIFICATION: return "NOTIF";
             case USAGE_GAME: return "GAME";
             case USAGE_NAV_GUIDANCE: return "NAV";
             case USAGE_SONIFICATION: return "SONIF";
@@ -149,12 +171,15 @@ public class EngineConfig {
         }
     }
 
-    public static String mmapName(int m) {
-        switch (m) {
-            case MMAP_NEVER: return "NEVER";
-            case MMAP_AUTO: return "AUTO";
-            case MMAP_ALWAYS: return "ALWAYS";
-            default: return "M" + m;
+    public static String slStreamName(int s) {
+        switch (s) {
+            case SL_STREAM_VOICE: return "VOICE";
+            case SL_STREAM_SYSTEM: return "SYS";
+            case SL_STREAM_RING: return "RING";
+            case SL_STREAM_MEDIA: return "MEDIA";
+            case SL_STREAM_ALARM: return "ALARM";
+            case SL_STREAM_NOTIFICATION: return "NOTIF";
+            default: return "S" + s;
         }
     }
 
@@ -167,11 +192,13 @@ public class EngineConfig {
             if (mmapPolicy == MMAP_NEVER) sb.append("·NoMMAP");
             else if (mmapPolicy == MMAP_ALWAYS) sb.append("·MMAP!");
             if (topology == TOPO_FULL_DUPLEX) sb.append("·FD");
+        } else if (backend == BACKEND_OPENSL) {
+            sb.append("·").append(slStreamName(openSlStreamType));
         }
         if (backend != BACKEND_USB_UAC_TO_AAUDIO && backend != BACKEND_USB_UAC_DUPLEX) {
             sb.append("·").append(presetName(inputPreset));
         }
-        if (backend != BACKEND_USB_UAC_DUPLEX) {
+        if (backend != BACKEND_USB_UAC_DUPLEX && backend != BACKEND_OPENSL) {
             sb.append("·").append(usageName(outputUsage));
         }
         sb.append("·").append(sampleRate == 0 ? "nat" : (sampleRate / 1000) + "k");

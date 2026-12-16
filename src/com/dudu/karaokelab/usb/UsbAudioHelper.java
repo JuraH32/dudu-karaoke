@@ -3,28 +3,34 @@ package com.dudu.karaokelab.usb;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
-import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.os.Build;
 import android.util.Log;
 import com.dudu.karaokelab.audio.EngineConfig;
 import com.dudu.karaokelab.audio.NativeAudioEngine;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
- * Unrooted USB Audio Class (UAC1 / UAC2) descriptor parser, permission helper,
- * and direct usbdevfs interface claimer bypassing Android's USB Audio HAL completely.
+ * Unrooted USB Audio Class (UAC1 / UAC2) descriptor parser, smart mic scorer (avoids DVR cams!),
+ * capture Feature Unit unmute/gain/AGC initializer, and direct usbdevfs interface claimer.
  */
 public class UsbAudioHelper {
     private static final String TAG = "UsbAudioHelper";
     public static final String ACTION_USB_PERMISSION = "com.dudu.karaokelab.USB_PERMISSION";
+    private static final String PREFS = "dudu_karaoke_usb";
+    private static final String KEY_PREFERRED_DEV = "preferred_vid_pid";
 
     public static class StreamAlt {
         public int ifaceNum;
@@ -37,7 +43,7 @@ public class UsbAudioHelper {
         public int endpointAddr;
         public int maxPacketSize;
         public int bInterval;
-        public int syncType; // 0=none, 1=async, 2=adaptive, 3=sync
+        public int syncType;
         public int terminalLink;
         public int clockSourceId;
         public boolean epRateControlSupported;
@@ -63,7 +69,7 @@ public class UsbAudioHelper {
             return (isInput ? "IN" : "OUT") + " if" + ifaceNum + "/alt" + altSetting
                 + (isUac2 ? " UAC2" : " UAC1")
                 + " ep=0x" + Integer.toHexString(endpointAddr)
-                + " " + channels + "ch " + (subframeBytes * 8) + "b(sub" + subframeBytes + ")"
+                + " " + channels + "ch " + (subframeBytes * 8) + "b"
                 + " maxPkt=" + maxPacketSize + " int=" + bInterval
                 + " rates=" + (discreteRates.isEmpty() ? (minRate + "-" + maxRate) : discreteRates.toString());
         }
@@ -76,20 +82,33 @@ public class UsbAudioHelper {
         public List<StreamAlt> inputs = new ArrayList<>();
         public List<StreamAlt> outputs = new ArrayList<>();
         public List<Integer> featureUnits = new ArrayList<>();
+        // Graph maps to trace capture Feature Unit (OT -> bSourceID -> FU)
+        public Map<Integer, Integer> unitToSource = new HashMap<>();
         public Map<Integer, Integer> terminalToClock = new HashMap<>();
         public Map<Integer, Integer> selectorToClock = new HashMap<>();
         public int firstClockSourceId = -1;
         public String rawHexSnippet = "";
+
+        public int findCaptureFeatureUnit(int streamingOutputTerminalId) {
+            int cur = streamingOutputTerminalId;
+            for (int depth = 0; depth < 8; depth++) {
+                Integer src = unitToSource.get(cur);
+                if (src == null) break;
+                if (featureUnits.contains(src)) return src;
+                cur = src;
+            }
+            return featureUnits.isEmpty() ? -1 : featureUnits.get(0);
+        }
 
         public StreamAlt pickBestInput(int preferredRate) {
             StreamAlt best = null;
             int bestScore = -1;
             for (StreamAlt a : inputs) {
                 int score = 0;
-                if (a.subframeBytes == 2) score += 20;      // S16_LE lowest USB bandwidth behind hubs
+                if (a.subframeBytes == 2) score += 20;
                 else if (a.subframeBytes == 3) score += 15;
                 if (a.channels == 1) score += 10;
-                else if (a.channels == 2) score += 8;
+                else if (a.channels == 2) score += 9;
                 if (a.chooseRate(preferredRate) == 48000) score += 25;
                 else if (a.chooseRate(preferredRate) == 44100) score += 15;
                 if (score > bestScore) { bestScore = score; best = a; }
@@ -113,24 +132,81 @@ public class UsbAudioHelper {
 
     private final Context ctx;
     private final UsbManager usbManager;
+    private final SharedPreferences prefs;
 
-    // Active claimed USB session
     private UsbDeviceConnection activeConn;
     private UsbDevice activeDevice;
+    private int activeAcIfaceNum = -1;
+    private int activeCaptureFuId = -1;
+    private boolean activeIsUac2 = false;
+    private int activeCaptureChannels = 1;
+    private float hwGainMinDb = -20f, hwGainMaxDb = 20f, hwGainCurDb = 0f;
+    private boolean hwGainSupported = false;
     private final List<UsbInterface> claimedInterfaces = new ArrayList<>();
 
     public UsbAudioHelper(Context ctx) {
         this.ctx = ctx.getApplicationContext();
         this.usbManager = (UsbManager) this.ctx.getSystemService(Context.USB_SERVICE);
+        this.prefs = this.ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    public static String deviceKey(UsbDevice d) {
+        return String.format(Locale.US, "%04X:%04X", d.getVendorId(), d.getProductId());
+    }
+
+    public void setPreferredDevice(UsbDevice d) {
+        if (d != null) prefs.edit().putString(KEY_PREFERRED_DEV, deviceKey(d)).apply();
+    }
+
+    public String getPreferredDeviceKey() {
+        return prefs.getString(KEY_PREFERRED_DEV, "");
+    }
+
+    /**
+     * P0-6: Lists all USB Audio devices sorted by mic suitability score
+     * (penalizes DVR/dashcam USB_CLASS_VIDEO devices, boosts mic/wireless/karaoke names & saved choice!).
+     */
     public List<UsbDevice> listAudioDevices() {
         List<UsbDevice> out = new ArrayList<>();
         if (usbManager == null) return out;
         for (UsbDevice d : usbManager.getDeviceList().values()) {
             if (isUsbAudioDevice(d)) out.add(d);
         }
+        String saved = getPreferredDeviceKey();
+        Collections.sort(out, (a, b) -> Integer.compare(scoreDevice(b, saved), scoreDevice(a, saved)));
         return out;
+    }
+
+    public UsbDevice pickBestMicDevice() {
+        List<UsbDevice> list = listAudioDevices();
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    public int scoreDevice(UsbDevice d, String savedKey) {
+        int score = 10;
+        if (!savedKey.isEmpty() && savedKey.equals(deviceKey(d))) score += 100;
+        boolean hasVideo = false;
+        boolean hasAudioInEp = false;
+        for (int i = 0; i < d.getInterfaceCount(); i++) {
+            UsbInterface ifc = d.getInterface(i);
+            if (ifc.getInterfaceClass() == UsbConstants.USB_CLASS_VIDEO) hasVideo = true;
+            if (ifc.getInterfaceClass() == UsbConstants.USB_CLASS_AUDIO && ifc.getInterfaceSubclass() == 2) {
+                for (int e = 0; e < ifc.getEndpointCount(); e++) {
+                    if (ifc.getEndpoint(e).getDirection() == UsbConstants.USB_DIR_IN
+                        && ifc.getEndpoint(e).getType() == UsbConstants.USB_ENDPOINT_XFER_ISOC) {
+                        hasAudioInEp = true;
+                    }
+                }
+            }
+        }
+        if (hasVideo) score -= 50; // Penalize USB DVR dashcams & 360 cameras!
+        if (hasAudioInEp) score += 20;
+        String name = ((d.getProductName() != null ? d.getProductName() : "") + " "
+            + (d.getManufacturerName() != null ? d.getManufacturerName() : "")).toLowerCase(Locale.US);
+        if (name.matches(".*(mic|wireless|karaoke|uhf|receiver|ktv|rode|fifine|yeti|shure|boya|dji|lark|c-media|pnp).*")) {
+            score += 30;
+        }
+        return score;
     }
 
     public static boolean isUsbAudioDevice(UsbDevice d) {
@@ -179,6 +255,7 @@ public class UsbAudioHelper {
 
         int curIfNum = -1, curAlt = 0, curClass = 0, curSub = 0, curProto = 0;
         StreamAlt curStream = null;
+        boolean curFormatIsPcm = true;
         int i = 0;
         while (i + 1 < d.length) {
             int len = d[i] & 0xFF;
@@ -192,6 +269,7 @@ public class UsbAudioHelper {
                 curSub = d[i + 6] & 0xFF;
                 curProto = d[i + 7] & 0xFF;
                 curStream = null;
+                curFormatIsPcm = true;
                 if (curClass == 1 && curSub == 1) {
                     p.acIfaceNum = curIfNum;
                     if (curProto == 0x20) p.isUac2 = true;
@@ -207,33 +285,37 @@ public class UsbAudioHelper {
                     int bcd = (d[i + 3] & 0xFF) | ((d[i + 4] & 0xFF) << 8);
                     if (bcd >= 0x0200) p.isUac2 = true;
                 } else if (sub == 0x02 && p.isUac2 && len >= 8) { // UAC2 INPUT_TERMINAL
+                    p.terminalToClock.put(d[i + 3] & 0xFF, d[i + 7] & 0xFF);
+                } else if (sub == 0x03 && len >= 8) { // OUTPUT_TERMINAL (UAC1 & UAC2 bSourceID = d[7])
                     int tid = d[i + 3] & 0xFF;
-                    int cid = d[i + 7] & 0xFF;
-                    p.terminalToClock.put(tid, cid);
-                } else if (sub == 0x03 && p.isUac2 && len >= 9) { // UAC2 OUTPUT_TERMINAL
-                    int tid = d[i + 3] & 0xFF;
-                    int cid = d[i + 8] & 0xFF;
-                    p.terminalToClock.put(tid, cid);
-                } else if (sub == 0x06 && len >= 4) { // FEATURE_UNIT
-                    p.featureUnits.add(d[i + 3] & 0xFF);
+                    p.unitToSource.put(tid, d[i + 7] & 0xFF);
+                    if (p.isUac2 && len >= 9) p.terminalToClock.put(tid, d[i + 8] & 0xFF);
+                } else if (sub == 0x05 && len >= 6) { // SELECTOR_UNIT
+                    p.unitToSource.put(d[i + 3] & 0xFF, d[i + 5] & 0xFF);
+                } else if (sub == 0x06 && len >= 5) { // FEATURE_UNIT
+                    int fid = d[i + 3] & 0xFF;
+                    p.featureUnits.add(fid);
+                    p.unitToSource.put(fid, d[i + 4] & 0xFF);
                 } else if (sub == 0x0A && len >= 6) { // UAC2 CLOCK_SOURCE
-                    int cid = d[i + 3] & 0xFF;
-                    if (p.firstClockSourceId < 0) p.firstClockSourceId = cid;
+                    if (p.firstClockSourceId < 0) p.firstClockSourceId = d[i + 3] & 0xFF;
                 } else if (sub == 0x0B && len >= 6) { // UAC2 CLOCK_SELECTOR
-                    int sid = d[i + 3] & 0xFF;
-                    int pin1 = d[i + 5] & 0xFF;
-                    p.selectorToClock.put(sid, pin1);
+                    p.selectorToClock.put(d[i + 3] & 0xFF, d[i + 5] & 0xFF);
                 }
             } else if (type == 0x24 && curClass == 1 && curSub == 2 && curStream != null && len >= 4) { // AS CS_INTERFACE
                 int sub = d[i + 2] & 0xFF;
                 if (sub == 0x01) { // AS_GENERAL
                     curStream.terminalLink = d[i + 3] & 0xFF;
-                    if (curStream.isUac2 && len >= 11) {
+                    if (!curStream.isUac2 && len >= 7) {
+                        int fmtTag = (d[i + 5] & 0xFF) | ((d[i + 6] & 0xFF) << 8);
+                        curFormatIsPcm = (fmtTag == 0x0001); // PCM only (skip IEEE_FLOAT/AC3)
+                    } else if (curStream.isUac2 && len >= 11) {
+                        int bmFormats = (d[i + 6] & 0xFF) | ((d[i + 7] & 0xFF) << 8);
+                        curFormatIsPcm = ((bmFormats & 0x01) != 0);
                         curStream.channels = d[i + 10] & 0xFF;
                     }
                 } else if (sub == 0x02) { // FORMAT_TYPE
                     int fmtType = d[i + 3] & 0xFF;
-                    if (fmtType == 1) { // PCM
+                    if (fmtType == 1) {
                         if (!curStream.isUac2 && len >= 8) {
                             curStream.channels = d[i + 4] & 0xFF;
                             curStream.subframeBytes = d[i + 5] & 0xFF;
@@ -256,9 +338,9 @@ public class UsbAudioHelper {
             } else if (type == 0x05 && curStream != null && len >= 7) { // ENDPOINT
                 int epAddr = d[i + 2] & 0xFF;
                 int attrs = d[i + 3] & 0xFF;
-                if ((attrs & 0x03) == 0x01) { // Isochronous
+                if ((attrs & 0x03) == 0x01 && curFormatIsPcm) {
                     int usage = (attrs >> 4) & 0x03;
-                    if (usage == 0 || usage == 2) { // Data or implicit-feedback data (skip pure feedback ep)
+                    if (usage == 0 || usage == 2) {
                         int rawMax = (d[i + 4] & 0xFF) | ((d[i + 5] & 0xFF) << 8);
                         int pktBytes = rawMax & 0x7FF;
                         int mult = ((rawMax >> 11) & 0x03) + 1;
@@ -266,22 +348,19 @@ public class UsbAudioHelper {
                         curStream.isInput = (epAddr & 0x80) != 0;
                         curStream.syncType = (attrs >> 2) & 0x03;
                         curStream.maxPacketSize = pktBytes * mult;
-                        curStream.bInterval = d[i + 6] & 0xFF;
+                        curStream.bInterval = Math.max(1, d[i + 6] & 0xFF);
                         if (curStream.subframeBytes >= 2 && curStream.channels >= 1 && curStream.maxPacketSize > 0) {
                             if (curStream.isInput) p.inputs.add(curStream);
                             else p.outputs.add(curStream);
                         }
                     }
                 }
-            } else if (type == 0x25 && curStream != null && len >= 4) { // CS_ENDPOINT
-                if (!curStream.isUac2) {
-                    curStream.epRateControlSupported = ((d[i + 3] & 0x01) != 0);
-                }
+            } else if (type == 0x25 && curStream != null && len >= 4) {
+                if (!curStream.isUac2) curStream.epRateControlSupported = ((d[i + 3] & 0x01) != 0);
             }
             i += len;
         }
 
-        // Resolve UAC2 clock source IDs for streaming alts
         for (StreamAlt a : p.inputs) resolveClock(a, p);
         for (StreamAlt a : p.outputs) resolveClock(a, p);
     }
@@ -289,9 +368,7 @@ public class UsbAudioHelper {
     private static void resolveClock(StreamAlt a, ParsedUsbAudio p) {
         if (!a.isUac2) return;
         Integer cid = p.terminalToClock.get(a.terminalLink);
-        if (cid != null && p.selectorToClock.containsKey(cid)) {
-            cid = p.selectorToClock.get(cid);
-        }
+        if (cid != null && p.selectorToClock.containsKey(cid)) cid = p.selectorToClock.get(cid);
         a.clockSourceId = (cid != null) ? cid : p.firstClockSourceId;
     }
 
@@ -299,10 +376,6 @@ public class UsbAudioHelper {
         return (d[off] & 0xFF) | ((d[off + 1] & 0xFF) << 8) | ((d[off + 2] & 0xFF) << 16);
     }
 
-    /**
-     * Claims USB audio device, detaches snd-usb-audio, sets alt setting & sample rate,
-     * unmutes feature units, and populates EngineConfig with usbfs fd + endpoint info.
-     */
     public String claimAndConfigure(UsbDevice dev, EngineConfig cfg, boolean needOutput) {
         releaseClaimed(true);
         if (usbManager == null || dev == null) return "No USB device";
@@ -319,17 +392,11 @@ public class UsbAudioHelper {
 
         int prefRate = (cfg.sampleRate > 0) ? cfg.sampleRate : 48000;
         StreamAlt inAlt = parsed.pickBestInput(prefRate);
-        if (inAlt == null) {
-            conn.close();
-            return "USB device has no PCM AudioStreaming IN alt-setting";
-        }
+        if (inAlt == null) { conn.close(); return "USB device has no PCM AudioStreaming IN alt-setting"; }
         StreamAlt outAlt = needOutput ? parsed.pickBestOutput(prefRate) : null;
-        if (needOutput && outAlt == null) {
-            conn.close();
-            return "USB device has no PCM AudioStreaming OUT alt-setting";
-        }
+        if (needOutput && outAlt == null) { conn.close(); return "USB device has no PCM AudioStreaming OUT alt-setting"; }
 
-        // Claim AudioControl interface first (detaches kernel snd-usb-audio driver)
+        // Claim AudioControl interface (leave HID interfaces untouched!)
         UsbInterface acIf = findInterface(dev, parsed.acIfaceNum, 0);
         if (acIf != null) {
             if (!conn.claimInterface(acIf, true)) {
@@ -339,7 +406,6 @@ public class UsbAudioHelper {
             claimedInterfaces.add(acIf);
         }
 
-        // Claim IN AudioStreaming interface
         UsbInterface inZero = findInterface(dev, inAlt.ifaceNum, 0);
         UsbInterface inTarget = findInterface(dev, inAlt.ifaceNum, inAlt.altSetting);
         if (inTarget == null) {
@@ -353,7 +419,6 @@ public class UsbAudioHelper {
         }
         claimedInterfaces.add(inZero != null ? inZero : inTarget);
 
-        // Claim OUT AudioStreaming interface if duplex
         UsbInterface outTarget = null;
         if (outAlt != null) {
             UsbInterface outZero = findInterface(dev, outAlt.ifaceNum, 0);
@@ -364,7 +429,6 @@ public class UsbAudioHelper {
             }
         }
 
-        // Query UAC2 clock ranges if needed and set sample rate
         int chosenInRate = inAlt.chooseRate(prefRate);
         if (inAlt.isUac2 && inAlt.clockSourceId > 0) {
             List<Integer> uac2Rates = queryUac2Rates(conn, parsed.acIfaceNum, inAlt.clockSourceId);
@@ -375,13 +439,6 @@ public class UsbAudioHelper {
             setUac2ClockRate(conn, parsed.acIfaceNum, inAlt.clockSourceId, chosenInRate);
         }
 
-        // Unmute any feature units so mic isn't stuck muted from ALSA teardown
-        for (int fu : parsed.featureUnits) {
-            byte[] unmute = new byte[] { 0 };
-            conn.controlTransfer(0x21, 0x01, 0x0100, (fu << 8) | Math.max(0, parsed.acIfaceNum), unmute, 1, 200);
-            conn.controlTransfer(0x21, 0x01, 0x0101, (fu << 8) | Math.max(0, parsed.acIfaceNum), unmute, 1, 200);
-        }
-
         // Activate IN alt-setting
         if (!conn.setInterface(inTarget)) {
             releaseClaimed(false);
@@ -389,10 +446,22 @@ public class UsbAudioHelper {
             return "setInterface(IN alt=" + inAlt.altSetting + ") failed";
         }
 
-        // UAC1: set endpoint sampling frequency AFTER setInterface (matches Linux snd-usb-audio)
+        // UAC1: set endpoint sampling frequency AFTER setInterface (retry before if stalled)
         if (!inAlt.isUac2 && (inAlt.epRateControlSupported || inAlt.discreteRates.size() > 1 || inAlt.minRate > 0)) {
-            setUac1EndpointRate(conn, inAlt.endpointAddr, chosenInRate);
+            int sr = setUac1EndpointRate(conn, inAlt.endpointAddr, chosenInRate);
+            if (sr < 0) {
+                if (inZero != null) conn.setInterface(inZero);
+                setUac1EndpointRate(conn, inAlt.endpointAddr, chosenInRate);
+                conn.setInterface(inTarget);
+            }
         }
+
+        // P1-2: Unmute, set hardware PGA gain to 0 dB (or max if <0), and disable AGC on the capture Feature Unit!
+        activeAcIfaceNum = Math.max(0, parsed.acIfaceNum);
+        activeCaptureFuId = parsed.findCaptureFeatureUnit(inAlt.terminalLink);
+        activeIsUac2 = parsed.isUac2;
+        activeCaptureChannels = inAlt.channels;
+        initCaptureFeatureUnit(conn, activeAcIfaceNum, activeCaptureFuId, activeIsUac2, activeCaptureChannels);
 
         int chosenOutRate = chosenInRate;
         if (outAlt != null && outTarget != null) {
@@ -408,6 +477,7 @@ public class UsbAudioHelper {
 
         activeConn = conn;
         activeDevice = dev;
+        setPreferredDevice(dev);
 
         cfg.usbFd = conn.getFileDescriptor();
         cfg.usbInEp = inAlt.endpointAddr;
@@ -415,9 +485,8 @@ public class UsbAudioHelper {
         cfg.usbInChannels = inAlt.channels;
         cfg.usbInSubframeBytes = inAlt.subframeBytes;
         cfg.usbInSampleRate = chosenInRate;
-        // Full-speed bInterval=1 -> 1 packet/ms; High-speed bInterval=1 -> 8 pkts/ms -> use 4 pkts (0.5 ms)
-        cfg.usbInPktsPerUrb = (inAlt.isUac2 && inAlt.bInterval == 1) ? 4 : 1;
-        cfg.usbInNumUrbs = 12;
+        cfg.usbInBInterval = inAlt.bInterval;
+        cfg.usbIsUac2 = inAlt.isUac2;
 
         if (outAlt != null) {
             cfg.usbOutEp = outAlt.endpointAddr;
@@ -425,15 +494,94 @@ public class UsbAudioHelper {
             cfg.usbOutChannels = outAlt.channels;
             cfg.usbOutSubframeBytes = outAlt.subframeBytes;
             cfg.usbOutSampleRate = chosenOutRate;
+            cfg.usbOutBInterval = outAlt.bInterval;
         }
-        Log.i(TAG, "Claimed USB Audio OK: " + inAlt.summary() + " rate=" + chosenInRate + " fd=" + cfg.usbFd);
-        return null; // null = success
+        Log.i(TAG, "Claimed USB Audio OK: " + inAlt.summary() + " rate=" + chosenInRate
+            + " FU=" + activeCaptureFuId + " hwGain=" + hwGainCurDb + "dB");
+        return null;
     }
 
+    /** P1-2: Unmute, disable FU AGC, read hardware gain range, and initialize to 0 dB (or max if <0). */
+    private void initCaptureFeatureUnit(UsbDeviceConnection conn, int acIf, int fuId, boolean uac2, int channels) {
+        hwGainSupported = false;
+        if (fuId < 0) return;
+        int wIndex = (fuId << 8) | acIf;
+
+        // 1. Unmute master (ch 0) and per-channel (ch 1..N)
+        byte[] zero = new byte[] { 0 };
+        for (int ch = 0; ch <= Math.min(channels, 2); ch++) {
+            conn.controlTransfer(0x21, 0x01, (0x01 << 8) | ch, wIndex, zero, 1, 150);
+            // Disable AGC (CS=0x07) so hardware doesn't pump cabin noise & cause feedback!
+            conn.controlTransfer(0x21, 0x01, (0x07 << 8) | ch, wIndex, zero, 1, 150);
+        }
+
+        // 2. Query Volume range (CS=0x02, signed 1/256 dB)
+        short minQ8 = 0, maxQ8 = 0;
+        boolean gotRange = false;
+        if (!uac2) {
+            byte[] bMin = new byte[2], bMax = new byte[2];
+            int r1 = conn.controlTransfer(0xA1, 0x82, (0x02 << 8) | 0, wIndex, bMin, 2, 150);
+            int r2 = conn.controlTransfer(0xA1, 0x83, (0x02 << 8) | 0, wIndex, bMax, 2, 150);
+            if (r1 < 2 || r2 < 2) {
+                // Retry on channel 1 (many cheap USB mics only implement per-channel controls!)
+                r1 = conn.controlTransfer(0xA1, 0x82, (0x02 << 8) | 1, wIndex, bMin, 2, 150);
+                r2 = conn.controlTransfer(0xA1, 0x83, (0x02 << 8) | 1, wIndex, bMax, 2, 150);
+            }
+            if (r1 >= 2 && r2 >= 2) {
+                minQ8 = (short) ((bMin[0] & 0xFF) | ((bMin[1] & 0xFF) << 8));
+                maxQ8 = (short) ((bMax[0] & 0xFF) | ((bMax[1] & 0xFF) << 8));
+                gotRange = true;
+            }
+        } else {
+            byte[] hdr = new byte[2];
+            if (conn.controlTransfer(0xA1, 0x02, (0x02 << 8) | 0, wIndex, hdr, 2, 150) >= 2) {
+                int numSub = (hdr[0] & 0xFF) | ((hdr[1] & 0xFF) << 8);
+                if (numSub >= 1 && numSub <= 16) {
+                    byte[] rng = new byte[2 + numSub * 6];
+                    if (conn.controlTransfer(0xA1, 0x02, (0x02 << 8) | 0, wIndex, rng, rng.length, 150) >= 8) {
+                        minQ8 = (short) ((rng[2] & 0xFF) | ((rng[3] & 0xFF) << 8));
+                        maxQ8 = (short) ((rng[4] & 0xFF) | ((rng[5] & 0xFF) << 8));
+                        gotRange = true;
+                    }
+                }
+            }
+        }
+
+        if (gotRange && maxQ8 >= minQ8) {
+            hwGainSupported = true;
+            hwGainMinDb = (minQ8 == Short.MIN_VALUE) ? -40f : (minQ8 / 256.0f);
+            hwGainMaxDb = maxQ8 / 256.0f;
+            float targetDb = (hwGainMaxDb >= 0f && hwGainMinDb <= 0f) ? 0f : (hwGainMinDb + 0.8f * (hwGainMaxDb - hwGainMinDb));
+            setUsbMicHardwareGainDb(conn, targetDb);
+        }
+    }
+
+    public void setLiveHardwareGainDb(float db) {
+        if (activeConn != null && hwGainSupported && activeCaptureFuId >= 0) {
+            setUsbMicHardwareGainDb(activeConn, db);
+        }
+    }
+
+    private void setUsbMicHardwareGainDb(UsbDeviceConnection conn, float db) {
+        float clamped = Math.max(hwGainMinDb, Math.min(hwGainMaxDb, db));
+        short q8 = (short) Math.round(clamped * 256.0f);
+        byte[] val = new byte[] { (byte) (q8 & 0xFF), (byte) ((q8 >> 8) & 0xFF) };
+        int wIndex = (activeCaptureFuId << 8) | activeAcIfaceNum;
+        for (int ch = 0; ch <= Math.min(activeCaptureChannels, 2); ch++) {
+            conn.controlTransfer(0x21, 0x01, (0x02 << 8) | ch, wIndex, val, 2, 150);
+        }
+        hwGainCurDb = clamped;
+    }
+
+    public String getHwGainSummary() {
+        if (!hwGainSupported) return "USB HW PGA: n/a";
+        return String.format(Locale.US, "USB HW PGA: %.1f dB (range %.0f..%.0f dB)", hwGainCurDb, hwGainMinDb, hwGainMaxDb);
+    }
+
+    /** P1-3: Release ALL interfaces FIRST, then re-attach kernel driver on AudioControl LAST! */
     public void releaseClaimed(boolean reattachKernel) {
         if (activeConn == null) return;
         int fd = activeConn.getFileDescriptor();
-        // Switch streaming interfaces back to alt 0 (quiesce)
         if (activeDevice != null) {
             for (UsbInterface iface : claimedInterfaces) {
                 UsbInterface alt0 = findInterface(activeDevice, iface.getId(), 0);
@@ -442,17 +590,23 @@ public class UsbAudioHelper {
                 }
             }
         }
+        // Step 1: release EVERY claimed interface first so snd-usb-audio doesn't skip AS-IN!
+        List<Integer> ifNums = new ArrayList<>();
         for (UsbInterface iface : claimedInterfaces) {
-            int ifno = iface.getId();
+            ifNums.add(iface.getId());
             try { activeConn.releaseInterface(iface); } catch (Exception ignored) {}
-            if (reattachKernel && fd >= 0) {
-                NativeAudioEngine.nativeReattachUsbDriver(fd, ifno);
-            }
         }
         claimedInterfaces.clear();
+        // Step 2: CONNECT AudioControl LAST (triggers snd-usb-audio probe across all free interfaces)
+        if (reattachKernel && fd >= 0 && activeAcIfaceNum >= 0) {
+            NativeAudioEngine.nativeReattachUsbDriver(fd, activeAcIfaceNum);
+        }
         try { activeConn.close(); } catch (Exception ignored) {}
         activeConn = null;
         activeDevice = null;
+        activeAcIfaceNum = -1;
+        activeCaptureFuId = -1;
+        hwGainSupported = false;
     }
 
     private static UsbInterface findInterface(UsbDevice dev, int ifNum, int alt) {
@@ -463,7 +617,7 @@ public class UsbAudioHelper {
         return null;
     }
 
-    private static void setUac1EndpointRate(UsbDeviceConnection conn, int epAddr, int rate) {
+    private static int setUac1EndpointRate(UsbDeviceConnection conn, int epAddr, int rate) {
         byte[] b = new byte[] {
             (byte) (rate & 0xFF),
             (byte) ((rate >> 8) & 0xFF),
@@ -471,6 +625,7 @@ public class UsbAudioHelper {
         };
         int r = conn.controlTransfer(0x22, 0x01, 0x0100, epAddr, b, 3, 300);
         Log.i(TAG, "UAC1 SET_CUR ep=0x" + Integer.toHexString(epAddr) + " rate=" + rate + " -> " + r);
+        return r;
     }
 
     private static void setUac2ClockRate(UsbDeviceConnection conn, int acIf, int clockId, int rate) {
@@ -487,18 +642,20 @@ public class UsbAudioHelper {
 
     private static List<Integer> queryUac2Rates(UsbDeviceConnection conn, int acIf, int clockId) {
         List<Integer> rates = new ArrayList<>();
-        byte[] buf = new byte[256];
         int wIndex = (clockId << 8) | Math.max(0, acIf);
+        // Two-step UAC2 RANGE read (some devices stall on oversized 256-byte read)
+        byte[] hdr = new byte[2];
+        if (conn.controlTransfer(0xA1, 0x02, 0x0100, wIndex, hdr, 2, 250) < 2) return rates;
+        int subRanges = (hdr[0] & 0xFF) | ((hdr[1] & 0xFF) << 8);
+        if (subRanges < 1 || subRanges > 32) return rates;
+        byte[] buf = new byte[2 + subRanges * 12];
         int n = conn.controlTransfer(0xA1, 0x02, 0x0100, wIndex, buf, buf.length, 300);
-        if (n >= 14) {
-            int subRanges = (buf[0] & 0xFF) | ((buf[1] & 0xFF) << 8);
-            for (int k = 0; k < subRanges && (2 + k * 12 + 11) < n; k++) {
-                int off = 2 + k * 12;
-                int dMin = le32(buf, off);
-                int dMax = le32(buf, off + 4);
-                if (dMin > 0) rates.add(dMin);
-                if (dMax > dMin) rates.add(dMax);
-            }
+        for (int k = 0; k < subRanges && (2 + k * 12 + 11) < n; k++) {
+            int off = 2 + k * 12;
+            int dMin = le32(buf, off);
+            int dMax = le32(buf, off + 4);
+            if (dMin > 0) rates.add(dMin);
+            if (dMax > dMin) rates.add(dMax);
         }
         return rates;
     }
@@ -508,12 +665,41 @@ public class UsbAudioHelper {
             | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24);
     }
 
+    /** USB Mic Doctor: detects the exact WaveEditor vs OboeTester DUDU7 scenario! */
+    public String buildDoctorBanner() {
+        List<UsbDevice> usbList = listAudioDevices();
+        if (usbList.isEmpty()) return "USB Mic Doctor: No USB audio device plugged in.";
+
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        boolean androidSeesUsbIn = false;
+        if (am != null) {
+            for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+                if (d.getType() == AudioDeviceInfo.TYPE_USB_DEVICE || d.getType() == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                    androidSeesUsbIn = true;
+                    break;
+                }
+            }
+        }
+        UsbDevice top = usbList.get(0);
+        String name = top.getProductName() != null ? top.getProductName() : deviceKey(top);
+        if (!androidSeesUsbIn) {
+            return "USB DOCTOR: Found \"" + name + "\" via UsbManager, but Android AudioManager HIDES it! "
+                + "(Same reason WaveEditor works & OboeTester didn't.) Use 'USB→AA' Direct UAC backend"
+                + (hasPermission(top) ? " [PERM OK]." : " — tap 'Grant USB Perm'!");
+        }
+        return "USB DOCTOR: \"" + name + "\" visible to BOTH Android HAL and Direct UAC"
+            + (usbList.size() > 1 ? " (" + usbList.size() + " USB audio devices — check picker!)" : ".");
+    }
+
     public String buildDiagnosticSummary() {
         List<UsbDevice> list = listAudioDevices();
         if (list.isEmpty()) return "No USB Audio devices attached (plug a USB mic or USB DAC/interface).";
         StringBuilder sb = new StringBuilder();
+        sb.append(buildDoctorBanner()).append("\n");
+        String saved = getPreferredDeviceKey();
         for (UsbDevice d : list) {
-            sb.append(String.format("USB Audio: %s (VID=%04X PID=%04X) perm=%s\n",
+            sb.append(String.format(Locale.US, "USB Audio [score=%d]: %s (VID=%04X PID=%04X) perm=%s\n",
+                scoreDevice(d, saved),
                 d.getProductName() != null ? d.getProductName() : d.getDeviceName(),
                 d.getVendorId(), d.getProductId(), hasPermission(d) ? "YES" : "NO"));
             if (hasPermission(d)) {

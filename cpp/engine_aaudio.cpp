@@ -1,7 +1,8 @@
 #include "engine_base.h"
 #include <aaudio/AAudio.h>
-#include <unistd.h>
+#include <memory>
 #include <sys/syscall.h>
+#include <unistd.h>
 
 namespace kl {
 
@@ -16,20 +17,23 @@ public:
         const int64_t t0 = nowMonoNs();
 
         auto& testApi = AAudioTestingApi::get();
-        st.tel = EngineTelemetry{};
-        st.tel.backendName = (cfg.topology == TOPO_FULL_DUPLEX) ? "AAudio (Full-Duplex)" : "AAudio (Dual-CB)";
-        st.tel.mmapApiAvailable = (testApi.isMMapUsed != nullptr);
+        {
+            std::lock_guard<std::mutex> lk(st.telMutex);
+            st.tel = EngineTelemetry{};
+            st.tel.backendName = (cfg.topology == TOPO_FULL_DUPLEX) ? "AAudio (Full-Duplex)" : "AAudio (Dual-CB)";
+            st.tel.mmapApiAvailable = (testApi.isMMapUsed != nullptr);
+        }
 
         if (testApi.setMMapPolicy && cfg.mmapPolicy >= 1 && cfg.mmapPolicy <= 3) {
             testApi.setMMapPolicy(cfg.mmapPolicy);
         }
 
-        // Open OUTPUT stream first (to learn native rate if unspecified)
         outStream_ = openOneStream(AAUDIO_DIRECTION_OUTPUT, cfg.outDeviceId, cfg.sampleRate,
                                    cfg.outChannels, cfg.format, cfg.inputPreset, cfg.outputUsage,
                                    cfg.perfMode, cfg.sharingMode,
                                    &AAudioBackend::outCallback, this);
         if (!outStream_) {
+            std::lock_guard<std::mutex> lk(st.telMutex);
             st.tel.errorMsg = "AAudio output open failed: " + lastErr_;
             return false;
         }
@@ -42,7 +46,6 @@ public:
             AAudioStream_setBufferSizeInFrames(outStream_, reqBuf);
         }
 
-        // Open INPUT stream: in Mode A (full duplex) open WITHOUT callback; in Mode B WITH callback
         const int inRateReq = (cfg.sampleRate == 0 && cfg.topology == TOPO_FULL_DUPLEX) ? outRate : cfg.sampleRate;
         AAudioStream_dataCallback inCb = (cfg.topology == TOPO_FULL_DUPLEX) ? nullptr : &AAudioBackend::inCallback;
         inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, inRateReq,
@@ -50,13 +53,13 @@ public:
                                   cfg.perfMode, cfg.sharingMode,
                                   inCb, this);
         if (!inStream_) {
-            // Retry input with UNSPECIFIED rate/channels if strict match failed
             inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, AAUDIO_UNSPECIFIED,
                                       AAUDIO_UNSPECIFIED, cfg.format, cfg.inputPreset, cfg.outputUsage,
                                       cfg.perfMode, cfg.sharingMode,
                                       inCb, this);
         }
         if (!inStream_) {
+            std::lock_guard<std::mutex> lk(st.telMutex);
             st.tel.errorMsg = "AAudio input open failed: " + lastErr_;
             close();
             return false;
@@ -71,19 +74,29 @@ public:
         outBurst_ = outBurst;
         inBurst_ = AAudioStream_getFramesPerBurst(inStream_);
 
-        // Mode A requires matching sample rates; fallback cleanly to Mode B if mismatched
-        if (cfg_.topology == TOPO_FULL_DUPLEX && outRate_ != inRate_) {
-            KLOGW("AAudio Mode A rate mismatch (%d vs %d); switching to Mode B", inRate_, outRate_);
+        // P1-6: Mode A requires matching rate AND burst; fallback cleanly to Mode B otherwise!
+        if (cfg_.topology == TOPO_FULL_DUPLEX && (outRate_ != inRate_ || inBurst_ != outBurst_)) {
+            KLOGW("AAudio Mode A mismatch (rate %d/%d burst %d/%d) -> Mode B", inRate_, outRate_, inBurst_, outBurst_);
             AAudioStream_close(inStream_);
             inStream_ = nullptr;
             cfg_.topology = TOPO_DUAL_CALLBACK;
             st.cfg.topology = TOPO_DUAL_CALLBACK;
-            st.tel.backendName = "AAudio (Dual-CB, rate-mismatch)";
+            {
+                std::lock_guard<std::mutex> lk(st.telMutex);
+                st.tel.backendName = "AAudio (Dual-CB, auto-fallback)";
+            }
             inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, AAUDIO_UNSPECIFIED,
                                       cfg.inChannels, cfg.format, cfg.inputPreset, cfg.outputUsage,
                                       cfg.perfMode, cfg.sharingMode,
                                       &AAudioBackend::inCallback, this);
             if (!inStream_) {
+                inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, AAUDIO_UNSPECIFIED,
+                                          AAUDIO_UNSPECIFIED, cfg.format, cfg.inputPreset, cfg.outputUsage,
+                                          cfg.perfMode, cfg.sharingMode,
+                                          &AAudioBackend::inCallback, this);
+            }
+            if (!inStream_) {
+                std::lock_guard<std::mutex> lk(st.telMutex);
                 st.tel.errorMsg = "AAudio input reopen failed";
                 close();
                 return false;
@@ -94,67 +107,79 @@ public:
             inBurst_ = AAudioStream_getFramesPerBurst(inStream_);
         }
 
-        // Preallocate scratch buffers (no allocation in callbacks!)
         maxFrames_ = std::max({outBurst_ * 8, inBurst_ * 8, 4096});
+        inFloatInterleaved_.assign(size_t(maxFrames_ * std::max(inCh_, 2)), 0.f);
         inMonoScratch_.assign(size_t(maxFrames_), 0.f);
         outMonoScratch_.assign(size_t(maxFrames_), 0.f);
         inRawScratch_.assign(size_t(maxFrames_ * std::max(inCh_, 2) * 4), 0);
 
-        // Fill telemetry with ACTUAL negotiated properties
-        st.tel.open = true;
-        st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
-        st.tel.actualRateIn = inRate_;
-        st.tel.actualRateOut = outRate_;
-        st.tel.actualBurstIn = inBurst_;
-        st.tel.actualBurstOut = outBurst_;
-        st.tel.actualBufIn = AAudioStream_getBufferSizeInFrames(inStream_);
-        st.tel.actualBufOut = AAudioStream_getBufferSizeInFrames(outStream_);
-        st.tel.actualCapIn = AAudioStream_getBufferCapacityInFrames(inStream_);
-        st.tel.actualCapOut = outCap;
-        st.tel.actualPerfIn = AAudioStream_getPerformanceMode(inStream_);
-        st.tel.actualPerfOut = AAudioStream_getPerformanceMode(outStream_);
-        st.tel.actualSharingIn = AAudioStream_getSharingMode(inStream_);
-        st.tel.actualSharingOut = AAudioStream_getSharingMode(outStream_);
-        st.tel.actualFormatIn = inFmt_;
-        st.tel.actualFormatOut = outFmt_;
-        st.tel.actualChIn = inCh_;
-        st.tel.actualChOut = outCh_;
-        st.tel.actualDeviceIn = AAudioStream_getDeviceId(inStream_);
-        st.tel.actualDeviceOut = AAudioStream_getDeviceId(outStream_);
-        st.tel.actualPreset = AAudioStream_getInputPreset(inStream_);
-        st.tel.actualUsage = AAudioStream_getUsage(outStream_);
-        if (testApi.isMMapUsed) {
-            st.tel.mmapIn = testApi.isMMapUsed(inStream_);
-            st.tel.mmapOut = testApi.isMMapUsed(outStream_);
-        } else {
-            st.tel.mmapIn = (st.tel.actualSharingIn == AAUDIO_SHARING_MODE_EXCLUSIVE);
-            st.tel.mmapOut = (st.tel.actualSharingOut == AAUDIO_SHARING_MODE_EXCLUSIVE);
+        {
+            std::lock_guard<std::mutex> lk(st.telMutex);
+            st.tel.open = true;
+            st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
+            st.tel.actualRateIn = inRate_;
+            st.tel.actualRateOut = outRate_;
+            st.tel.actualBurstIn = inBurst_;
+            st.tel.actualBurstOut = outBurst_;
+            st.tel.actualBufIn = AAudioStream_getBufferSizeInFrames(inStream_);
+            st.tel.actualBufOut = AAudioStream_getBufferSizeInFrames(outStream_);
+            st.tel.actualCapIn = AAudioStream_getBufferCapacityInFrames(inStream_);
+            st.tel.actualCapOut = outCap;
+            st.tel.actualPerfIn = AAudioStream_getPerformanceMode(inStream_);
+            st.tel.actualPerfOut = AAudioStream_getPerformanceMode(outStream_);
+            st.tel.actualSharingIn = AAudioStream_getSharingMode(inStream_);
+            st.tel.actualSharingOut = AAudioStream_getSharingMode(outStream_);
+            st.tel.actualFormatIn = inFmt_;
+            st.tel.actualFormatOut = outFmt_;
+            st.tel.actualChIn = inCh_;
+            st.tel.actualChOut = outCh_;
+            st.tel.actualDeviceIn = AAudioStream_getDeviceId(inStream_);
+            st.tel.actualDeviceOut = AAudioStream_getDeviceId(outStream_);
+            st.tel.actualPreset = AAudioStream_getInputPreset(inStream_);
+            st.tel.actualUsage = AAudioStream_getUsage(outStream_);
+            if (testApi.isMMapUsed) {
+                st.tel.mmapIn = testApi.isMMapUsed(inStream_);
+                st.tel.mmapOut = testApi.isMMapUsed(outStream_);
+            } else {
+                st.tel.mmapIn = (st.tel.actualSharingIn == AAUDIO_SHARING_MODE_EXCLUSIVE);
+                st.tel.mmapOut = (st.tel.actualSharingOut == AAUDIO_SHARING_MODE_EXCLUSIVE);
+            }
         }
 
-        const double targetFill = std::max(double(inBurst_), double(outBurst_)) + 48.0;
-        st.resetRuntime(double(inRate_), double(outRate_), targetFill);
+        // P0-3: Min-fill servo uses a tight margin (~1 ms), NOT max(in,out)+48!
+        const double marginFrames = std::max(24.0, double(cfg.ringMarginMs) * 1e-3 * double(inRate_));
+        st.resetRuntime(double(inRate_), double(outRate_), marginFrames, double(inBurst_));
         fdDrained_ = false;
         fdWarmupCbs_ = 0;
         tunerK_ = std::max(1, cfg.bufferBursts);
         tunerLastXruns_ = 0;
+        tunerStableTicks_ = 0;
         return true;
     }
 
     bool start() override {
         if (!inStream_ || !outStream_ || !st_) return false;
+        adpfTidCaptured_.store(false, std::memory_order_relaxed);
+        outTid_.store(0, std::memory_order_relaxed);
+
         aaudio_result_t r1 = AAudioStream_requestStart(inStream_);
         if (r1 != AAUDIO_OK) {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
             st_->tel.errorMsg = std::string("AAudio in start failed: ") + AAudio_convertResultToText(r1);
             return false;
         }
         aaudio_result_t r2 = AAudioStream_requestStart(outStream_);
         if (r2 != AAUDIO_OK) {
             AAudioStream_requestStop(inStream_);
+            std::lock_guard<std::mutex> lk(st_->telMutex);
             st_->tel.errorMsg = std::string("AAudio out start failed: ") + AAudio_convertResultToText(r2);
             return false;
         }
         running_.store(true, std::memory_order_release);
-        st_->tel.running = true;
+        {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.running = true;
+        }
         telemStop_.store(false, std::memory_order_relaxed);
         telemThread_ = std::thread(&AAudioBackend::telemetryLoop, this);
         return true;
@@ -166,43 +191,52 @@ public:
         if (telemThread_.joinable()) telemThread_.join();
         if (outStream_) AAudioStream_requestStop(outStream_);
         if (inStream_) AAudioStream_requestStop(inStream_);
-        if (st_) st_->tel.running = false;
-        adpf_.close();
+        if (st_) {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.running = false;
+        }
     }
 
     void close() override {
         stop();
         if (outStream_) { AAudioStream_close(outStream_); outStream_ = nullptr; }
         if (inStream_) { AAudioStream_close(inStream_); inStream_ = nullptr; }
-        if (st_) st_->tel.open = false;
+        adpf_.close(); // Close ADPF only AFTER streams are closed so callback cannot race!
+        if (st_) {
+            std::lock_guard<std::mutex> lk(st_->telMutex);
+            st_->tel.open = false;
+        }
     }
 
     void pollTelemetry(SharedEngineState& st) override {
         if (!outStream_ || !inStream_ || !running_.load(std::memory_order_acquire)) return;
         const int64_t now = nowMonoNs();
         int64_t pos = 0, tNs = 0;
+        double repOut = -1.0, repIn = -1.0;
+        bool hasOutTs = false, hasInTs = false;
+
         if (AAudioStream_getTimestamp(outStream_, CLOCK_MONOTONIC, &pos, &tNs) == AAUDIO_OK && tNs > 0) {
             st.txHwLog.push({pos, tNs});
             double hwNow = double(pos) + double(now - tNs) * double(outRate_) * 1e-9;
             double rep = (double(AAudioStream_getFramesWritten(outStream_)) - hwNow) * 1000.0 / double(outRate_);
-            if (rep > 0.0 && rep < 500.0) {
-                st.tel.repOutMs = rep;
-                st.tel.tsSourceOut = "hal";
-            }
+            if (rep > 0.0 && rep < 500.0) { repOut = rep; hasOutTs = true; }
         }
         if (AAudioStream_getTimestamp(inStream_, CLOCK_MONOTONIC, &pos, &tNs) == AAUDIO_OK && tNs > 0) {
             st.rxHwLog.push({pos, tNs});
             double capNow = double(pos) + double(now - tNs) * double(inRate_) * 1e-9;
             double rep = (capNow - double(AAudioStream_getFramesRead(inStream_))) * 1000.0 / double(inRate_);
-            if (rep >= 0.0 && rep < 500.0) {
-                st.tel.repInMs = rep;
-                st.tel.tsSourceIn = "hal";
-            }
+            if (rep >= 0.0 && rep < 500.0) { repIn = rep; hasInTs = true; }
         }
+
+        std::lock_guard<std::mutex> lk(st.telMutex);
+        if (hasOutTs) { st.tel.repOutMs = repOut; st.tel.tsSourceOut = "hal"; }
+        if (hasInTs) { st.tel.repInMs = repIn; st.tel.tsSourceIn = "hal"; }
         st.tel.xrunsOut = AAudioStream_getXRunCount(outStream_);
         st.tel.xrunsIn = AAudioStream_getXRunCount(inStream_);
         st.tel.actualBufOut = AAudioStream_getBufferSizeInFrames(outStream_);
         st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, inRate_);
+        st.tel.ringMarginMs = 1000.0 * st.resampler.margin / std::max(1, inRate_);
+        st.tel.driftPpm = (st.resampler.lastRatio / std::max(1e-9, st.resampler.baseRatio) - 1.0) * 1e6;
         st.tel.cbMaxWorkMs = st.cbMaxWorkMs.load(std::memory_order_relaxed);
         st.tel.adpfActive = (adpf_.session != nullptr);
     }
@@ -245,30 +279,25 @@ private:
         return s;
     }
 
+    // P0-7 & P1-7: Lock-free atomic disconnect signal (never mutate std::string on error callback!)
     static void onError(AAudioStream* s, void* user, aaudio_result_t err) {
         auto* self = static_cast<AAudioBackend*>(user);
         KLOGW("AAudio error callback: %s (%d)", AAudio_convertResultToText(err), err);
         if (self && self->st_) {
-            self->st_->tel.errorMsg = std::string("Stream error: ") + AAudio_convertResultToText(err);
+            self->st_->rtErrorCode.store(int32_t(err), std::memory_order_release);
         }
     }
 
-    static inline void convertToMonoFloat(const void* src, int fmt, int ch, float* dst, int n) {
+    inline void convertInputToMono(const void* src, int fmt, int ch, float* dst, int n) {
+        const int mode = st_->inputChannelMode.load(std::memory_order_relaxed);
         if (fmt == AAUDIO_FORMAT_PCM_FLOAT) {
-            const float* f = static_cast<const float*>(src);
-            if (ch == 1) {
-                std::memcpy(dst, f, sizeof(float) * size_t(n));
-            } else {
-                for (int i = 0; i < n; ++i) dst[i] = f[i * ch];
-            }
+            st_->inputMixer.mixInterleavedFloat(static_cast<const float*>(src), n, ch, mode, dst);
         } else {
             const int16_t* s = static_cast<const int16_t*>(src);
             constexpr float inv = 1.0f / 32768.0f;
-            if (ch == 1) {
-                for (int i = 0; i < n; ++i) dst[i] = float(s[i]) * inv;
-            } else {
-                for (int i = 0; i < n; ++i) dst[i] = float(s[i * ch]) * inv;
-            }
+            const int total = n * ch;
+            for (int i = 0; i < total; ++i) inFloatInterleaved_[size_t(i)] = float(s[i]) * inv;
+            st_->inputMixer.mixInterleavedFloat(inFloatInterleaved_.data(), n, ch, mode, dst);
         }
     }
 
@@ -277,18 +306,14 @@ private:
             float* out = static_cast<float*>(dst);
             for (int i = 0; i < n; ++i) {
                 const float v = mono[i];
-                for (int c = 0; c < ch; ++c) {
-                    out[i * ch + c] = (chanMask & (1 << std::min(c, 1))) ? v : 0.f;
-                }
+                for (int c = 0; c < ch; ++c) out[i * ch + c] = (chanMask & (1 << std::min(c, 1))) ? v : 0.f;
             }
         } else {
             int16_t* out = static_cast<int16_t*>(dst);
             for (int i = 0; i < n; ++i) {
                 float v = std::clamp(mono[i], -1.f, 1.f);
                 int16_t s = int16_t(std::lrintf(v * 32767.f));
-                for (int c = 0; c < ch; ++c) {
-                    out[i * ch + c] = (chanMask & (1 << std::min(c, 1))) ? s : 0;
-                }
+                for (int c = 0; c < ch; ++c) out[i * ch + c] = (chanMask & (1 << std::min(c, 1))) ? s : 0;
             }
         }
     }
@@ -301,7 +326,7 @@ private:
         const int64_t N = st->rxFrames.load(std::memory_order_relaxed);
         st->rxCbLog.push({N, n, tEntry});
 
-        convertToMonoFloat(audioData, self->inFmt_, self->inCh_, self->inMonoScratch_.data(), n);
+        self->convertInputToMono(audioData, self->inFmt_, self->inCh_, self->inMonoScratch_.data(), n);
         st->captureRing.writeMono(self->inMonoScratch_.data(), n, N);
         st->liveRing.write(self->inMonoScratch_.data(), size_t(n));
         st->updateInMeters(self->inMonoScratch_.data(), n);
@@ -325,10 +350,8 @@ private:
         const bool testing = st->testActive.load(std::memory_order_acquire);
 
         if (self->cfg_.topology == TOPO_FULL_DUPLEX) {
-            // Mode A: single-callback full duplex (non-blocking read from input stream)
             const int64_t rxN = st->rxFrames.load(std::memory_order_relaxed);
             if (!self->fdDrained_) {
-                // Drain initial queued input backlog for 4 callbacks so cushion stays minimal
                 int loops = 0;
                 while (loops++ < 16) {
                     aaudio_result_t rd = AAudioStream_read(self->inStream_, self->inRawScratch_.data(), n, 0);
@@ -341,16 +364,16 @@ private:
                 return AAUDIO_CALLBACK_RESULT_CONTINUE;
             }
 
-            // Trim excess input backlog if > n + 2*burst
+            // Keep input backlog tight (<= n + inBurst)
             int64_t avail = AAudioStream_getFramesWritten(self->inStream_) - AAudioStream_getFramesRead(self->inStream_);
-            if (avail > int64_t(n) + int64_t(self->inBurst_) * 2) {
-                int drop = std::min(int(avail - n - self->inBurst_), self->maxFrames_);
+            if (avail > int64_t(n) + int64_t(self->inBurst_)) {
+                int drop = std::min(int(avail - n), self->maxFrames_);
                 if (drop > 0) AAudioStream_read(self->inStream_, self->inRawScratch_.data(), drop, 0);
             }
 
             aaudio_result_t rd = AAudioStream_read(self->inStream_, self->inRawScratch_.data(), n, 0);
             if (rd > 0) {
-                convertToMonoFloat(self->inRawScratch_.data(), self->inFmt_, self->inCh_, self->inMonoScratch_.data(), int(rd));
+                self->convertInputToMono(self->inRawScratch_.data(), self->inFmt_, self->inCh_, self->inMonoScratch_.data(), int(rd));
                 if (rd < n) {
                     std::memset(self->inMonoScratch_.data() + rd, 0, sizeof(float) * size_t(n - rd));
                     st->fullDuplexGlitch.store(true, std::memory_order_relaxed);
@@ -369,20 +392,15 @@ private:
                 st->renderChirpMono(monoOut, n, N, rxN);
             } else {
                 st->vocalChain.syncParams(st->vocalParams);
-                for (int i = 0; i < n; ++i) {
-                    monoOut[i] = st->vocalChain.process(self->inMonoScratch_[size_t(i)]);
-                }
+                for (int i = 0; i < n; ++i) monoOut[i] = st->vocalChain.process(self->inMonoScratch_[size_t(i)]);
             }
         } else {
-            // Mode B: dual callback + SPSC ring + drift resampler
             if (testing) {
                 st->renderChirpMono(monoOut, n, N, -1);
             } else {
                 st->resampler.process(st->liveRing, monoOut, n, double(self->outRate_));
                 st->vocalChain.syncParams(st->vocalParams);
-                for (int i = 0; i < n; ++i) {
-                    monoOut[i] = st->vocalChain.process(monoOut[i]);
-                }
+                for (int i = 0; i < n; ++i) monoOut[i] = st->vocalChain.process(monoOut[i]);
             }
         }
 
@@ -410,11 +428,16 @@ private:
                 pollTelemetry(*st_);
                 if (cfg_.autoTuneXruns && outStream_ && outBurst_ > 0) {
                     int32_t xr = AAudioStream_getXRunCount(outStream_);
+                    int kMax = std::max(1, AAudioStream_getBufferCapacityInFrames(outStream_) / outBurst_);
                     if (xr > tunerLastXruns_) {
-                        int kMax = std::max(1, AAudioStream_getBufferCapacityInFrames(outStream_) / outBurst_);
                         tunerK_ = std::min(tunerK_ + 1, kMax);
                         AAudioStream_setBufferSizeInFrames(outStream_, tunerK_ * outBurst_);
                         tunerLastXruns_ = xr;
+                        tunerStableTicks_ = 0;
+                    } else if (++tunerStableTicks_ >= 600 && tunerK_ > 1) { // 30s clean -> decay back -1 burst
+                        tunerK_--;
+                        AAudioStream_setBufferSizeInFrames(outStream_, tunerK_ * outBurst_);
+                        tunerStableTicks_ = 0;
                     }
                 }
             }
@@ -432,6 +455,7 @@ private:
     int inBurst_ = 192, outBurst_ = 192;
     int maxFrames_ = 4096;
     std::string lastErr_;
+    std::vector<float> inFloatInterleaved_;
     std::vector<float> inMonoScratch_;
     std::vector<float> outMonoScratch_;
     std::vector<uint8_t> inRawScratch_;
@@ -439,6 +463,7 @@ private:
     int fdWarmupCbs_ = 0;
     int tunerK_ = 2;
     int32_t tunerLastXruns_ = 0;
+    int tunerStableTicks_ = 0;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> telemStop_{false};
@@ -448,8 +473,8 @@ private:
     std::thread telemThread_;
 };
 
-std::unique_ptr<IAudioBackend> createAAudioBackend() {
-    return std::make_unique<AAudioBackend>();
+std::shared_ptr<IAudioBackend> createAAudioBackend() {
+    return std::make_shared<AAudioBackend>();
 }
 
 } // namespace kl

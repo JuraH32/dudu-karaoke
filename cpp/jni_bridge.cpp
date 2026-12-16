@@ -4,32 +4,33 @@
 #include <mutex>
 
 namespace kl {
-std::unique_ptr<IAudioBackend> createAAudioBackend();
-std::unique_ptr<IAudioBackend> createOpenSLBackend();
-std::unique_ptr<IAudioBackend> createUsbUacBackend();
+std::shared_ptr<IAudioBackend> createAAudioBackend();
+std::shared_ptr<IAudioBackend> createOpenSLBackend();
+std::shared_ptr<IAudioBackend> createUsbUacBackend();
 int reattachUsbKernelDriver(int fd, int ifaceNum);
 } // namespace kl
 
 namespace {
 std::mutex gMutex;
 kl::SharedEngineState gState;
-std::unique_ptr<kl::IAudioBackend> gBackend;
+std::shared_ptr<kl::IAudioBackend> gBackend;
 vox::VocalChain gJavaVocalChain;
-double gJavaVocalFs = 48000.0;
 } // namespace
 
 extern "C" {
 
 JNIEXPORT jboolean JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
-    JNIEnv* env, jclass,
+    JNIEnv*, jclass,
     jint backend, jint topology, jint perfMode, jint sharingMode, jint mmapPolicy,
-    jint inputPreset, jint outputUsage, jint sampleRate, jint format,
-    jint inChannels, jint outChannels, jint bufferBursts,
-    jint inDeviceId, jint outDeviceId, jboolean autoTuneXruns,
+    jint inputPreset, jint outputUsage, jint sampleRate,
+    jint nativeRate, jint nativeBurst, jint openSlStreamType,
+    jint format, jint inChannels, jint outChannels, jint inputChannelMode,
+    jint bufferBursts, jint inDeviceId, jint outDeviceId,
+    jfloat ringMarginMs, jboolean autoTuneXruns,
     jint usbFd, jint usbInEp, jint usbInMaxPkt, jint usbInCh, jint usbInSubframe,
-    jint usbInRate, jint usbInPktsPerUrb, jint usbInNumUrbs, jboolean usbReapInCb,
-    jint usbOutEp, jint usbOutMaxPkt, jint usbOutCh, jint usbOutSubframe, jint usbOutRate) {
+    jint usbInRate, jint usbInBInterval, jboolean usbIsUac2, jboolean usbReapInCb,
+    jint usbOutEp, jint usbOutMaxPkt, jint usbOutCh, jint usbOutSubframe, jint usbOutRate, jint usbOutBInterval) {
 
     std::lock_guard<std::mutex> lock(gMutex);
     if (gBackend) {
@@ -46,12 +47,17 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     cfg.inputPreset = inputPreset;
     cfg.outputUsage = outputUsage;
     cfg.sampleRate = sampleRate;
+    cfg.nativeRate = nativeRate;
+    cfg.nativeBurst = nativeBurst;
+    cfg.openSlStreamType = openSlStreamType;
     cfg.format = format;
     cfg.inChannels = inChannels;
     cfg.outChannels = outChannels;
+    cfg.inputChannelMode = inputChannelMode;
     cfg.bufferBursts = bufferBursts;
     cfg.inDeviceId = inDeviceId;
     cfg.outDeviceId = outDeviceId;
+    cfg.ringMarginMs = ringMarginMs;
     cfg.autoTuneXruns = (autoTuneXruns == JNI_TRUE);
     cfg.usbFd = usbFd;
     cfg.usbInEp = usbInEp;
@@ -59,14 +65,15 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     cfg.usbInChannels = usbInCh;
     cfg.usbInSubframeBytes = usbInSubframe;
     cfg.usbInSampleRate = usbInRate;
-    cfg.usbInPktsPerUrb = usbInPktsPerUrb;
-    cfg.usbInNumUrbs = usbInNumUrbs;
+    cfg.usbInBInterval = usbInBInterval;
+    cfg.usbIsUac2 = (usbIsUac2 == JNI_TRUE);
     cfg.usbReapInCallback = (usbReapInCb == JNI_TRUE);
     cfg.usbOutEp = usbOutEp;
     cfg.usbOutMaxPkt = usbOutMaxPkt;
     cfg.usbOutChannels = usbOutCh;
     cfg.usbOutSubframeBytes = usbOutSubframe;
     cfg.usbOutSampleRate = usbOutRate;
+    cfg.usbOutBInterval = usbOutBInterval;
     gState.cfg = cfg;
 
     if (backend == kl::BACKEND_OPENSL) {
@@ -79,6 +86,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
 
     bool ok = gBackend->open(cfg, gState);
     if (!ok) {
+        std::lock_guard<std::mutex> lk(gState.telMutex);
         KLOGE("nativeOpen failed: %s", gState.tel.errorMsg.c_str());
     }
     return ok ? JNI_TRUE : JNI_FALSE;
@@ -112,34 +120,49 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetKaraokeEnabled(JNIEnv*
 }
 
 JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetInputChannelMode(JNIEnv*, jclass, jint mode) {
+    gState.inputChannelMode.store(mode, std::memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetVocalParams(
     JNIEnv*, jclass,
-    jboolean bypassDsp, jfloat micGainDb, jfloat masterGainDb,
-    jfloat reverbWet, jfloat slapbackWet, jfloat hpfHz,
-    jfloat gateThrDb, jboolean gateEnabled,
+    jboolean bypassDsp, jfloat micGainDb, jfloat masterGainDb, jfloat dryGainDb,
+    jfloat reverbWet, jfloat reverbRoom,
+    jfloat slapbackWet, jfloat slapDelayMs, jfloat slapFeedback,
+    jfloat hpfHz, jfloat gateThrDb, jboolean gateEnabled,
     jfloat eqPresDb, jfloat eqAirDb,
+    jboolean compEnabled, jfloat compThrDb, jfloat compRatio, jfloat compMakeupDb,
     jboolean musicFriendly, jboolean howlGuardOn) {
     auto& p = gState.vocalParams;
     p.bypassDsp.store(bypassDsp == JNI_TRUE, std::memory_order_relaxed);
     p.micGainDb.store(micGainDb, std::memory_order_relaxed);
     p.masterGainDb.store(masterGainDb, std::memory_order_relaxed);
+    p.dryGainDb.store(dryGainDb, std::memory_order_relaxed);
     p.reverbWet.store(reverbWet, std::memory_order_relaxed);
+    p.reverbRoom.store(reverbRoom, std::memory_order_relaxed);
     p.slapbackWet.store(slapbackWet, std::memory_order_relaxed);
+    p.slapDelayMs.store(slapDelayMs, std::memory_order_relaxed);
+    p.slapFeedback.store(slapFeedback, std::memory_order_relaxed);
     p.hpfHz.store(hpfHz, std::memory_order_relaxed);
     p.gateThrDb.store(gateThrDb, std::memory_order_relaxed);
     p.gateEnabled.store(gateEnabled == JNI_TRUE, std::memory_order_relaxed);
     p.eqPresDb.store(eqPresDb, std::memory_order_relaxed);
     p.eqAirDb.store(eqAirDb, std::memory_order_relaxed);
+    p.compEnabled.store(compEnabled == JNI_TRUE, std::memory_order_relaxed);
+    p.compThrDb.store(compThrDb, std::memory_order_relaxed);
+    p.compRatio.store(compRatio, std::memory_order_relaxed);
+    p.compMakeupDb.store(compMakeupDb, std::memory_order_relaxed);
     p.musicFriendly.store(musicFriendly == JNI_TRUE, std::memory_order_relaxed);
     p.howlGuardOn.store(howlGuardOn == JNI_TRUE, std::memory_order_relaxed);
     p.dirtySeq.fetch_add(1, std::memory_order_release);
 }
 
+// P1-7: Lock-free, race-free panic mute (audio thread consumes panicPending & clears reverb safely!)
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativePanicMute(JNIEnv*, jclass) {
     gState.vocalParams.enabled.store(false, std::memory_order_release);
-    gState.vocalChain.panicMute();
-    gJavaVocalChain.panicMute();
+    gState.vocalParams.panicPending.store(true, std::memory_order_release);
 }
 
 JNIEXPORT void JNICALL
@@ -152,8 +175,13 @@ JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGetMeters(JNIEnv* env, jclass, jfloatArray outArr) {
     if (!outArr) return;
     jsize len = env->GetArrayLength(outArr);
-    if (len < 16) return;
-    float m[16]{};
+    if (len < 20) return;
+    float m[20]{};
+    kl::EngineTelemetry t;
+    {
+        std::lock_guard<std::mutex> lk(gState.telMutex);
+        t = gState.tel;
+    }
     m[0] = gState.inPeak.load(std::memory_order_relaxed);
     m[1] = gState.inRms.load(std::memory_order_relaxed);
     m[2] = gState.outPeak.load(std::memory_order_relaxed);
@@ -161,23 +189,36 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGetMeters(JNIEnv* env, jc
     m[4] = gState.vocalChain.isGateOpen() ? 1.f : 0.f;
     m[5] = gState.vocalChain.isHowling() ? 1.f : 0.f;
     m[6] = gState.vocalChain.isMuted() ? 1.f : 0.f;
-    m[7] = float(gState.tel.xrunsIn);
-    m[8] = float(gState.tel.xrunsOut);
-    m[9] = float(gState.tel.ringFillMs);
-    m[10] = float(gState.tel.driftPpm);
-    m[11] = float(gState.tel.repInMs);
-    m[12] = float(gState.tel.repOutMs);
-    m[13] = gState.tel.running ? 1.f : 0.f;
+    m[7] = float(t.xrunsIn);
+    m[8] = float(t.xrunsOut);
+    m[9] = float(t.ringFillMs);
+    m[10] = float(t.driftPpm);
+    m[11] = float(t.repInMs);
+    m[12] = float(t.repOutMs);
+    m[13] = t.running ? 1.f : 0.f;
     m[14] = float(gState.usbPktsOk.load(std::memory_order_relaxed));
     m[15] = float(gState.usbPktsErr.load(std::memory_order_relaxed));
-    env->SetFloatArrayRegion(outArr, 0, 16, m);
+    m[16] = gState.inputMixer.chRmsL.load(std::memory_order_relaxed);
+    m[17] = gState.inputMixer.chRmsR.load(std::memory_order_relaxed);
+    m[18] = float(gState.rtErrorCode.load(std::memory_order_relaxed));
+    m[19] = float(t.ringMarginMs);
+    env->SetFloatArrayRegion(outArr, 0, 20, m);
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGetTelemetryJson(JNIEnv* env, jclass) {
-    std::lock_guard<std::mutex> lock(gMutex);
-    if (gBackend) gBackend->pollTelemetry(gState);
-    std::string js = kl::telemetryToJson(gState.tel, gState.cfg);
+    std::shared_ptr<kl::IAudioBackend> b;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        b = gBackend;
+    }
+    if (b) b->pollTelemetry(gState);
+    kl::EngineTelemetry t;
+    {
+        std::lock_guard<std::mutex> lk(gState.telMutex);
+        t = gState.tel;
+    }
+    std::string js = kl::telemetryToJson(t, gState.cfg, gState.rtErrorCode.load(std::memory_order_relaxed));
     return env->NewStringUTF(js.c_str());
 }
 
@@ -186,18 +227,16 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeRunSingleLatencyTest(
     JNIEnv* env, jclass,
     jint signalType, jdouble distMeters, jdouble cabinTempC,
     jint chanMask, jfloat txGainDb, jdouble maxLagMs) {
-    // Runs on a Java worker thread; does NOT hold gMutex during sleep so meters/panic stay responsive
-    kl::IAudioBackend* b = nullptr;
+    std::shared_ptr<kl::IAudioBackend> b;
     {
         std::lock_guard<std::mutex> lock(gMutex);
-        b = gBackend.get();
+        b = gBackend;
     }
     std::string js = kl::runAcousticTrial(gState, b, signalType, distMeters, cabinTempC,
                                           chanMask, txGainDb, maxLagMs);
     return env->NewStringUTF(js.c_str());
 }
 
-// Helper for JavaAudioEngine: generate chirp signal at sample rate fs
 JNIEXPORT jfloatArray JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGenerateSignal(
     JNIEnv* env, jclass, jint signalType, jdouble fs) {
@@ -210,7 +249,6 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGenerateSignal(
     return out;
 }
 
-// Helper for JavaAudioEngine: analyze captured float[] using exact same FFT deconvolution analyzer!
 JNIEXPORT jstring JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeAnalyzeExternalCapture(
     JNIEnv* env, jclass,
@@ -261,10 +299,8 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeAnalyzeExternalCapture(
     return env->NewStringUTF(js.c_str());
 }
 
-// Helper for JavaAudioEngine: process mono audio block through exact same C++ VocalChain
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativePrepareJavaVocal(JNIEnv*, jclass, jdouble fs) {
-    gJavaVocalFs = fs;
     gJavaVocalChain.prepare(fs);
 }
 
@@ -276,9 +312,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeProcessJavaVocal(
     if (!ptr) return;
     gState.updateInMeters(ptr, count);
     gJavaVocalChain.syncParams(gState.vocalParams);
-    for (int i = 0; i < count; ++i) {
-        ptr[i] = gJavaVocalChain.process(ptr[i]);
-    }
+    for (int i = 0; i < count; ++i) ptr[i] = gJavaVocalChain.process(ptr[i]);
     gState.updateOutMeters(ptr, count);
     env->ReleaseFloatArrayElements(bufArr, ptr, 0);
 }

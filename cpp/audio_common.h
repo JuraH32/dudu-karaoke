@@ -116,26 +116,104 @@ private:
     alignas(64) std::atomic<uint64_t> r_{0};
 };
 
-// ---------- 4-point Hermite + PI Drift-Compensating Resampler ----------
+// ---------- Multi-Channel Auto / L / R / SUM Input Mixer ----------
+// Solves right-only mics AND dual-mic wireless karaoke receivers (Mic 1 = L, Mic 2 = R)
+struct ChannelMixer {
+    // mode: 0=AUTO (sum all channels within -20 dB of hottest), 1=L, 2=R, 3=SUM
+    float chMs[8] = {0.f};
+    std::atomic<float> chRmsL{0.f};
+    std::atomic<float> chRmsR{0.f};
+
+    void reset() {
+        for (float& v : chMs) v = 0.f;
+        chRmsL.store(0.f, std::memory_order_relaxed);
+        chRmsR.store(0.f, std::memory_order_relaxed);
+    }
+
+    inline void mixInterleavedFloat(const float* src, int n, int ch, int mode, float* dst) {
+        if (ch <= 1) {
+            std::memcpy(dst, src, sizeof(float) * size_t(n));
+            float s2 = 0.f;
+            for (int i = 0; i < n; ++i) s2 += src[i] * src[i];
+            chMs[0] = 0.85f * chMs[0] + 0.15f * (s2 / std::max(1, n));
+            chRmsL.store(std::sqrt(chMs[0]), std::memory_order_relaxed);
+            chRmsR.store(0.f, std::memory_order_relaxed);
+            return;
+        }
+        const int cCount = std::min(ch, 8);
+        float blkMs[8] = {0.f};
+        for (int i = 0; i < n; ++i) {
+            for (int c = 0; c < cCount; ++c) {
+                float v = src[i * ch + c];
+                blkMs[c] += v * v;
+            }
+        }
+        float hot = 1e-12f;
+        for (int c = 0; c < cCount; ++c) {
+            chMs[c] = 0.85f * chMs[c] + 0.15f * (blkMs[c] / std::max(1, n));
+            if (chMs[c] > hot) hot = chMs[c];
+        }
+        chRmsL.store(std::sqrt(chMs[0]), std::memory_order_relaxed);
+        chRmsR.store(cCount > 1 ? std::sqrt(chMs[1]) : 0.f, std::memory_order_relaxed);
+
+        bool use[8] = {false};
+        int active = 0;
+        for (int c = 0; c < cCount; ++c) {
+            if (mode == 3) use[c] = true;
+            else if (mode == 1) use[c] = (c == 0);
+            else if (mode == 2) use[c] = (c == 1);
+            else use[c] = (chMs[c] >= hot * 0.01f); // AUTO: within -20 dB of hottest channel
+            if (use[c]) active++;
+        }
+        if (active == 0) use[0] = true;
+
+        for (int i = 0; i < n; ++i) {
+            float s = 0.f;
+            for (int c = 0; c < cCount; ++c) {
+                if (use[c]) s += src[i * ch + c];
+            }
+            dst[i] = s;
+        }
+    }
+};
+
+// ---------- 4-point Hermite + Min-Fill Servo + Crossfaded Catch-Up Resampler ----------
 struct DriftResampler {
+    static constexpr int kXfadeLen = 96;
     float h[4] = {0.f, 0.f, 0.f, 0.f};
+    float xfadeOld[kXfadeLen] = {0.f};
+    int xfadeRem = 0;
+
     double phase = 0.0;
+    double fsIn_ = 48000.0;
+    double inBurst_ = 48.0;
+    double margin = 48.0;          // safety margin above empty point (~1 ms), grows on underrun
+    double minEma = -1.0;          // smoothed rolling minimum post-consumption fill
+    double winMin = 1e9;
+    int winCbs = 0;
+    int winLen = 200;              // ~1.0-1.5 s worth of callbacks
     double fillEma = 0.0;
     double integral = 0.0;
-    double targetFill = 192.0;
-    double baseRatio = 1.0;       // fs_in / fs_out
+    double baseRatio = 1.0;        // fs_in / fs_out
     double lastRatio = 1.0;
     bool primed = false;
     int64_t underruns = 0;
     int64_t trims = 0;
 
-    void reset(double fsIn, double fsOut, double targetFillFrames) {
+    void reset(double fsIn, double fsOut, double marginFrames, double inBurstFrames = 48.0) {
         h[0] = h[1] = h[2] = h[3] = 0.f;
+        xfadeRem = 0;
         phase = 0.0;
-        baseRatio = (fsOut > 0.0) ? (fsIn / fsOut) : 1.0;
+        fsIn_ = (fsIn > 0.0) ? fsIn : 48000.0;
+        inBurst_ = std::max(16.0, inBurstFrames);
+        baseRatio = (fsOut > 0.0) ? (fsIn_ / fsOut) : 1.0;
         lastRatio = baseRatio;
-        targetFill = std::max(32.0, targetFillFrames);
-        fillEma = targetFill;
+        margin = std::max(24.0, marginFrames);
+        minEma = -1.0;
+        winMin = 1e9;
+        winCbs = 0;
+        winLen = 150;
+        fillEma = margin;
         integral = 0.0;
         primed = false;
         underruns = 0;
@@ -150,19 +228,31 @@ struct DriftResampler {
         return ((c3 * t + c2) * t + c1) * t + c0;
     }
 
-    // Pulls n output frames from mono SPSC ring with drift control.
-    // Returns false on underrun (fills remaining with 0).
+    inline bool advanceOne(SpscRing<float>& ring) {
+        float s = 0.f;
+        if (ring.read(&s, 1) != 1) return false;
+        h[0] = h[1];
+        h[1] = h[2];
+        h[2] = h[3];
+        h[3] = s;
+        return true;
+    }
+
+    // Pulls n output frames from mono SPSC ring with min-fill servo & click-free catch-up skip.
     bool process(SpscRing<float>& ring, float* out, int n, double fsOut) {
-        const size_t avail = ring.availableToRead();
+        const double outRate = (fsOut > 0.0) ? fsOut : 48000.0;
+        winLen = std::clamp(int(std::lround(1.0 * outRate / std::max(1, n))), 20, 400);
+
+        size_t avail = ring.availableToRead();
+        const double primeNeed = margin + double(n) * baseRatio + 4.0;
         if (!primed) {
-            if (double(avail) < targetFill + double(n) * baseRatio) {
+            if (double(avail) < primeNeed) {
                 std::memset(out, 0, sizeof(float) * size_t(n));
                 return true;
             }
-            // Trim excess backlog if producer started early
-            const size_t maxPrime = size_t(targetFill + double(n) * baseRatio + 64.0);
-            if (avail > maxPrime) {
-                ring.skip(avail - size_t(targetFill + double(n) * baseRatio));
+            // Trim any startup backlog cleanly to margin + n
+            if (double(avail) > primeNeed + inBurst_ + 64.0) {
+                ring.skip(avail - size_t(primeNeed));
             }
             for (int i = 0; i < 4; ++i) {
                 float s = 0.f;
@@ -170,59 +260,97 @@ struct DriftResampler {
                 h[i] = s;
             }
             phase = 0.0;
+            minEma = margin;
+            winMin = 1e9;
+            winCbs = 0;
             fillEma = double(ring.availableToRead());
             primed = true;
         }
 
-        // Guard against runaway backlog (e.g. callback pause)
-        const size_t hardCap = size_t(targetFill * 4.0 + double(n) * 4.0 + 1024.0);
+        // Tight hardCap prevents stall backlogs from sitting at >100 ms
+        const size_t hardCap = size_t(margin + double(n) * baseRatio + 2.0 * inBurst_ + 256.0);
         if (avail > hardCap) {
-            ring.skip(avail - size_t(targetFill + double(n) * baseRatio));
-            trims++;
+            size_t drop = avail - size_t(margin + double(n) * baseRatio + inBurst_ * 0.5);
+            startCrossfadeSkip(ring, drop);
         }
 
         const double rho = lastRatio;
-        bool ok = true;
         for (int i = 0; i < n; ++i) {
             while (phase >= 1.0) {
-                float s = 0.f;
-                if (ring.read(&s, 1) != 1) {
+                if (!advanceOne(ring)) {
                     for (int j = i; j < n; ++j) out[j] = 0.f;
                     underruns++;
+                    // Adaptively grow safety margin on underrun (capped at 12 ms)
+                    margin = std::min(margin + std::max(24.0, inBurst_ * 0.25), 0.012 * fsIn_);
                     primed = false;
-                    ok = false;
-                    return ok;
+                    return false;
                 }
-                h[0] = h[1];
-                h[1] = h[2];
-                h[2] = h[3];
-                h[3] = s;
                 phase -= 1.0;
             }
-            out[i] = hermite4(h[0], h[1], h[2], h[3], float(phase));
+            float y = hermite4(h[0], h[1], h[2], h[3], float(phase));
+            if (xfadeRem > 0) {
+                int idx = kXfadeLen - xfadeRem;
+                float a = float(xfadeRem) / float(kXfadeLen);
+                y = a * xfadeOld[idx] + (1.f - a) * y;
+                xfadeRem--;
+            }
+            out[i] = y;
             phase += rho;
         }
 
-        // Measure fill AFTER consumption (fixed phase)
+        // Measure post-consumption fill (fixed phase) and update rolling minimum servo
         const double postFill = double(ring.availableToRead());
-        fillEma += 0.03 * (postFill - fillEma);
-        const double err = fillEma - targetFill;
-        const double dt = (fsOut > 0.0) ? (double(n) / fsOut) : 0.005;
-        // PI tuned for ~1 s time constant, critically damped
+        fillEma += 0.04 * (postFill - fillEma);
+        if (postFill < winMin) winMin = postFill;
+
+        if (++winCbs >= winLen) {
+            minEma = (minEma < 0.0) ? winMin : (0.65 * minEma + 0.35 * winMin);
+            // If standing excess > 2.5 ms for an entire window, crossfade-skip it immediately!
+            const double excessThresh = margin + 2.5e-3 * fsIn_;
+            if (winMin > excessThresh && postFill > excessThresh) {
+                size_t drop = size_t(winMin - margin);
+                if (drop > 32 && ring.availableToRead() > drop + kXfadeLen + 8) {
+                    startCrossfadeSkip(ring, drop);
+                    minEma = margin;
+                }
+            }
+            winMin = 1e9;
+            winCbs = 0;
+        }
+
+        const double ctrlRef = (minEma >= 0.0) ? minEma : fillEma;
+        const double err = ctrlRef - margin;
+        const double dt = double(n) / outRate;
         const double kp = 2.1e-5;
         const double ki = 5.2e-6;
-        integral = std::clamp(integral + err * dt, -200.0, 200.0);
-        const double corr = std::clamp(kp * err + ki * integral, -2e-3, 2e-3);
+        integral = std::clamp(integral + err * dt, -300.0, 300.0);
+        const double maxCorr = (std::fabs(err) > 0.001 * fsIn_) ? 4e-3 : 1.5e-3;
+        const double corr = std::clamp(kp * err + ki * integral, -maxCorr, maxCorr);
         lastRatio = baseRatio * (1.0 + corr);
-        return ok;
+        return true;
+    }
+
+private:
+    void startCrossfadeSkip(SpscRing<float>& ring, size_t drop) {
+        // Save kXfadeLen samples from old position, then skip forward for click-free catch-up
+        for (int k = 0; k < kXfadeLen; ++k) {
+            float s = 0.f;
+            if (ring.read(&s, 1) == 1) xfadeOld[k] = s;
+            else xfadeOld[k] = h[3];
+        }
+        if (drop > size_t(kXfadeLen)) {
+            ring.skip(drop - size_t(kXfadeLen));
+        }
+        xfadeRem = kXfadeLen;
+        trims++;
     }
 };
 
 // ---------- Callback & Hardware Timestamp Anchors ----------
 struct CbStamp {
-    int64_t frame;     // first frame index (TX) or first frame index (RX)
-    int32_t count;     // nFrames in callback
-    int64_t tEntryNs;  // CLOCK_MONOTONIC at callback entry
+    int64_t frame;
+    int32_t count;
+    int64_t tEntryNs;
 };
 
 struct HwStamp {
@@ -257,7 +385,7 @@ private:
 
 struct AnchorFit {
     bool valid = false;
-    double anchorNs = 0.0;        // t(frame) = anchorNs + frame * 1e9 / fs
+    double anchorNs = 0.0;
     double residStdMs = 0.0;
     double driftPpm = 0.0;
     double meanPeriodMs = 0.0;
@@ -265,7 +393,6 @@ struct AnchorFit {
     int count = 0;
 };
 
-// Lower-envelope anchor for TX (demand time of frame N_k) or RX (ready time of frame N_k + B_k)
 inline AnchorFit fitCallbackAnchor(const std::vector<CbStamp>& stamps, double fs, bool isRx,
                                    int64_t minTimeNs, int64_t maxTimeNs) {
     AnchorFit f;
@@ -293,26 +420,16 @@ inline AnchorFit fitCallbackAnchor(const std::vector<CbStamp>& stamps, double fs
     if (offsets.size() < 4) return f;
     f.count = int(offsets.size());
     f.meanPeriodMs = periodN > 0 ? (sumPeriod / periodN) : 0.0;
-    // Lower envelope (min filter): callbacks can be late, never early
-    // Use 5th percentile to resist any rare single anomalous stamp while staying unbiased
     std::vector<double> sorted = offsets;
     std::sort(sorted.begin(), sorted.end());
     size_t idx = std::min(sorted.size() - 1, size_t(std::floor(0.02 * double(sorted.size()))));
     f.anchorNs = sorted[idx];
-    // Estimate drift ppm comparing first-half min vs second-half min
     if (pts.size() >= 16) {
         size_t mid = pts.size() / 2;
         double minA = 1e30, tA = 0.0, minB = 1e30, tB = 0.0;
-        for (size_t i = 0; i < mid; ++i) {
-            if (pts[i].second < minA) { minA = pts[i].second; tA = pts[i].first; }
-        }
-        for (size_t i = mid; i < pts.size(); ++i) {
-            if (pts[i].second < minB) { minB = pts[i].second; tB = pts[i].first; }
-        }
-        if (tB - tA > 0.25) {
-            // ns drift per sec -> ppm = (ns/s) / 1e3
-            f.driftPpm = -((minB - minA) / (tB - tA)) / 1000.0;
-        }
+        for (size_t i = 0; i < mid; ++i) if (pts[i].second < minA) { minA = pts[i].second; tA = pts[i].first; }
+        for (size_t i = mid; i < pts.size(); ++i) if (pts[i].second < minB) { minB = pts[i].second; tB = pts[i].first; }
+        if (tB - tA > 0.25) f.driftPpm = -((minB - minA) / (tB - tA)) / 1000.0;
     }
     f.valid = true;
     return f;
@@ -346,21 +463,11 @@ class TaggedCaptureRing {
 public:
     explicit TaggedCaptureRing(size_t cap = 262144) : buf_(cap, 0.f), cap_(cap) {}
 
-    void reset() {
-        headFrame_.store(0, std::memory_order_relaxed);
-    }
+    void reset() { headFrame_.store(0, std::memory_order_relaxed); }
 
     void writeMono(const float* src, int n, int64_t firstAbsFrame) {
         for (int i = 0; i < n; ++i) {
             buf_[size_t((firstAbsFrame + i) % int64_t(cap_))] = src[i];
-        }
-        headFrame_.store(firstAbsFrame + n, std::memory_order_release);
-    }
-
-    void writeInterleaved(const float* src, int n, int ch, int useCh, int64_t firstAbsFrame) {
-        const int c = std::clamp(useCh, 0, std::max(0, ch - 1));
-        for (int i = 0; i < n; ++i) {
-            buf_[size_t((firstAbsFrame + i) % int64_t(cap_))] = src[i * ch + c];
         }
         headFrame_.store(firstAbsFrame + n, std::memory_order_release);
     }
@@ -412,35 +519,38 @@ struct EngineConfig {
     int sharingMode = 0;        // 0=EXCLUSIVE, 1=SHARED
     int mmapPolicy = 2;         // 1=NEVER, 2=AUTO, 3=ALWAYS
     int inputPreset = 10;       // 10=VOICE_PERFORMANCE, 9=UNPROCESSED, 6=VOICE_RECOGNITION, 1=GENERIC, 5=CAMCORDER, 7=VOICE_COMM
-    int outputUsage = 14;       // 14=GAME, 1=MEDIA, 12=NAV, 13=SONIFICATION
+    int outputUsage = 14;       // 14=GAME, 1=MEDIA, 4=ALARM, 5=NOTIFICATION, 12=NAV, 13=SONIFICATION
     int sampleRate = 0;         // 0=UNSPECIFIED (native), 48000, 44100
+    int nativeRate = 48000;     // PROPERTY_OUTPUT_SAMPLE_RATE (for OpenSL)
+    int nativeBurst = 192;      // PROPERTY_OUTPUT_FRAMES_PER_BUFFER (for OpenSL)
+    int openSlStreamType = 3;   // SL_ANDROID_STREAM_MEDIA=3 (0=VOICE,1=SYS,2=RING,3=MEDIA,4=ALARM,5=NOTIF)
     int format = 2;             // 2=PCM_FLOAT, 1=PCM_I16
     int inChannels = 1;
     int outChannels = 2;
+    int inputChannelMode = 0;   // 0=AUTO, 1=L, 2=R, 3=SUM
     int bufferBursts = 2;       // 1, 2, 4
-    int inDeviceId = 0;         // AudioDeviceInfo.getId(), 0=default
-    int outDeviceId = 0;        // AudioDeviceInfo.getId(), 0=default
+    int inDeviceId = 0;
+    int outDeviceId = 0;
+    float ringMarginMs = 1.0f;  // Min-fill servo safety margin in ms
     bool autoTuneXruns = false;
 
-    // Direct USB UAC parameters (used when backend == USB_UAC_*)
+    // Direct USB UAC parameters
     int usbFd = -1;
     int usbInEp = 0;
     int usbInMaxPkt = 0;
     int usbInChannels = 1;
-    int usbInSubframeBytes = 2; // 2=S16_LE, 3=S24_3LE, 4=S32_LE
+    int usbInSubframeBytes = 2;
     int usbInSampleRate = 48000;
-    int usbInPktsPerUrb = 1;
-    int usbInNumUrbs = 12;
+    int usbInBInterval = 1;
+    bool usbIsUac2 = false;
     bool usbReapInCallback = true;
 
-    // Optional Direct USB OUT (for BACKEND_USB_UAC_DUPLEX)
     int usbOutEp = 0;
     int usbOutMaxPkt = 0;
     int usbOutChannels = 2;
     int usbOutSubframeBytes = 2;
     int usbOutSampleRate = 48000;
-    int usbOutPktsPerUrb = 1;
-    int usbOutNumUrbs = 3;
+    int usbOutBInterval = 1;
 };
 
 struct EngineTelemetry {
@@ -475,6 +585,12 @@ struct EngineTelemetry {
     bool mmapApiAvailable = false;
     bool adpfActive = false;
 
+    int usbSpeed = 0;            // 2=FS, 3=HS, 5=SS
+    int usbServicePeriodUs = 0;  // 125, 250, 500, 1000...
+    int usbPktsPerUrb = 0;
+    int usbNumUrbs = 0;
+    bool usbReapInCbActual = false;
+
     int32_t xrunsIn = 0;
     int32_t xrunsOut = 0;
     int64_t usbPacketsOk = 0;
@@ -482,6 +598,7 @@ struct EngineTelemetry {
     double repInMs = -1.0;
     double repOutMs = -1.0;
     double ringFillMs = 0.0;
+    double ringMarginMs = 1.0;
     double driftPpm = 0.0;
     double cbMeanPeriodMs = 0.0;
     double cbMaxPeriodMs = 0.0;
@@ -490,7 +607,6 @@ struct EngineTelemetry {
     std::string tsSourceOut = "none";
 };
 
-// ---------- AAudio hidden testing API (dlsym on libaaudio.so) ----------
 #ifdef __ANDROID__
 struct AAudioTestingApi {
     typedef int32_t aaudio_policy_t;
@@ -508,15 +624,12 @@ struct AAudioTestingApi {
                 inst.setMMapPolicy = reinterpret_cast<int32_t(*)(aaudio_policy_t)>(dlsym(h, "AAudio_setMMapPolicy"));
                 inst.getMMapPolicy = reinterpret_cast<aaudio_policy_t(*)()>(dlsym(h, "AAudio_getMMapPolicy"));
                 inst.isMMapUsed = reinterpret_cast<bool(*)(AAudioStream*)>(dlsym(h, "AAudioStream_isMMapUsed"));
-                KLOGI("AAudioTestingApi: setMMap=%p getMMap=%p isMMapUsed=%p",
-                      (void*)inst.setMMapPolicy, (void*)inst.getMMapPolicy, (void*)inst.isMMapUsed);
             }
         }
         return inst;
     }
 };
 
-// ---------- ADPF Performance Hint Helper (API 33) ----------
 struct AdpfHelper {
     APerformanceHintManager* mgr = nullptr;
     APerformanceHintSession* session = nullptr;
@@ -536,7 +649,6 @@ struct AdpfHelper {
         if (!mgr || targetNs <= 0) return false;
         int32_t tids[1] = {tid};
         session = APerformanceHint_createSession(mgr, tids, 1, targetNs);
-        KLOGI("ADPF session=%p targetNs=%lld", (void*)session, (long long)targetNs);
         return session != nullptr;
     }
 

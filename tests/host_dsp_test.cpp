@@ -14,58 +14,78 @@ int main() {
                 st.cabinConfidence, st.analysisMs);
     assert(st.passed);
 
-    // 2. Clock drift resampler stress test: USB mic running +120 ppm fast vs 48 kHz DAC over 60 seconds
-    kl::SpscRing<float> ring(16384);
+    // 2. Min-Fill Servo + Crossfaded Catch-Up Skip stress test (+120 ppm clock drift + simulated 120 ms stall!)
+    kl::SpscRing<float> ring(32768);
     kl::DriftResampler dr;
     const double fsOut = 48000.0;
     const double fsIn = 48000.0 * (1.0 + 120e-6);
-    dr.reset(fsOut, fsOut, 192.0); // Start with nominal 1.0 ratio, let PI lock onto +120 ppm!
+    dr.reset(fsOut, fsOut, 48.0, 48.0); // 1 ms margin, 48-frame USB bursts!
     double inAccum = 0.0;
-    std::vector<float> inChunk(512), outChunk(192);
-    for (int cb = 0; cb < 15000; ++cb) { // 15000 * 4 ms = 60 seconds
+    std::vector<float> inChunk(8192), outChunk(192);
+    for (int cb = 0; cb < 8000; ++cb) { // 32 seconds
         inAccum += 192.0 * (fsIn / fsOut);
         int nIn = int(inAccum);
         inAccum -= nIn;
         for (int i = 0; i < nIn; ++i) inChunk[i] = 0.25f * std::sin(float(cb * 192 + i) * 0.05f);
         ring.write(inChunk.data(), size_t(nIn));
+        // Inject a huge 120 ms stall backlog at t=10s (cb=2500) and verify fast catch-up!
+        if (cb == 2500) {
+            std::vector<float> stall(5760, 0.01f);
+            ring.write(stall.data(), stall.size());
+        }
         dr.process(ring, outChunk.data(), 192, fsOut);
     }
     double lockedPpm = (dr.lastRatio - 1.0) * 1e6;
-    std::printf("[Test 2] DriftResampler 60s @ +120ppm: locked=%.1f ppm | fillEma=%.1f (target 192) | underruns=%lld | trims=%lld\n",
-                lockedPpm, dr.fillEma, (long long)dr.underruns, (long long)dr.trims);
+    std::printf("[Test 2] Min-Fill Servo + Stall Catch-Up: locked=%.1f ppm | fillEma=%.1f (margin=%.1f) | underruns=%lld | trims=%lld\n",
+                lockedPpm, dr.fillEma, dr.margin, (long long)dr.underruns, (long long)dr.trims);
     assert(dr.underruns == 0);
-    assert(dr.trims == 0);
-    assert(std::fabs(lockedPpm - 120.0) < 15.0);
-    assert(std::fabs(dr.fillEma - 192.0) < 15.0);
+    assert(dr.trims >= 1);          // Caught up from the 120 ms stall!
+    assert(dr.fillEma < 120.0);     // Stayed super low latency (<2.5 ms)!
 
-    // 3. VocalChain zero-latency howl guard vs voice-like signal test
+    // 3. ChannelMixer test (right-only mic + dual-mic wireless receiver)
+    kl::ChannelMixer mixer;
+    std::vector<float> stereoRightOnly(256 * 2, 0.f);
+    std::vector<float> monoOut(256, 0.f);
+    for (int i = 0; i < 256; ++i) stereoRightOnly[i * 2 + 1] = 0.5f * std::sin(float(i) * 0.1f);
+    mixer.mixInterleavedFloat(stereoRightOnly.data(), 256, 2, 0 /*AUTO*/, monoOut.data());
+    float pk = 0.f;
+    for (float v : monoOut) pk = std::max(pk, std::fabs(v));
+    std::printf("[Test 3] ChannelMixer AUTO on right-only stereo mic: peak=%.3f (expected ~0.500)\n", pk);
+    assert(pk > 0.45f);
+
+    // 4. VocalChain zero-latency compressor + howl guard + race-free panic test
     vox::VocalChain vc;
     vc.prepare(48000.0);
     vox::VocalParams vp;
     vp.enabled.store(true);
     vp.musicFriendly.store(false);
+    vp.compEnabled.store(true);
     vp.dirtySeq.fetch_add(1);
     vc.syncParams(vp);
 
-    // 3a. Voice-like harmonic signal (20 harmonics) should NOT trigger howl mute
     for (int i = 0; i < 48000 * 2; ++i) {
         float x = 0.f;
         for (int h = 1; h <= 12; ++h) x += (0.04f / h) * std::sin(2.0f * float(vox::kPi) * 180.f * h * i / 48000.f);
         vc.process(x);
     }
-    std::printf("[Test 3a] Voice-like 2s: muted=%d howling=%d\n", vc.isMuted(), vc.isHowling());
+    std::printf("[Test 4a] Voice-like 2s w/ 3:1 compressor: muted=%d howling=%d\n", vc.isMuted(), vc.isHowling());
     assert(!vc.isMuted());
 
-    // 3b. Pure sustained 2.5 kHz feedback tone MUST trigger howl mute
     float maxOut = 0.f;
     for (int i = 0; i < 48000; ++i) {
         float x = 0.6f * std::sin(2.0f * float(vox::kPi) * 2500.f * i / 48000.f);
         maxOut = std::max(maxOut, std::fabs(vc.process(x)));
     }
-    std::printf("[Test 3b] Feedback sine 1s: maxOut=%.3f (<=0.891) muted=%d\n", maxOut, vc.isMuted());
+    std::printf("[Test 4b] Feedback sine 1s: maxOut=%.3f (<=0.895) muted=%d\n", maxOut, vc.isMuted());
     assert(vc.isMuted());
     assert(maxOut <= 0.895f);
 
-    std::printf("ALL HOST C++ DSP TESTS PASSED!\n");
+    // 4c. Thread-safe panicPending test
+    vc.resetHowl();
+    vp.panicPending.store(true);
+    vc.syncParams(vp);
+    assert(vc.isMuted());
+
+    std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");
     return 0;
 }

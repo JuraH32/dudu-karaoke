@@ -1,50 +1,50 @@
-# DUDU7 Car Testing Guide — Karaoke Lab (`com.dudu.karaokelab`)
+# DUDU7 Car Testing Guide — Karaoke Lab v1.1 (`com.dudu.karaokelab`)
+
+## Why WaveEditor Saw Your USB Mic (and OboeTester / Kmic Didn't)
+- **WaveEditor ships its own userspace `usbdevfs` UAC driver** (`"WaveEditor USB Input"`), completely bypassing Android's audio stack.
+- **OboeTester and Kmic rely on Android's `AudioPolicyManager`**, so **your 250 ms OboeTester measurement was the built-in mic, NOT the USB mic!**
+- **Good news:** WaveEditor working proves the DUDU7 kernel, USB host controller, and isochronous scheduling **already work** for your USB mic. Our **`USB→AA` (Direct USB UAC)** backend uses the exact same unrooted `usbdevfs` bypass — now upgraded with High-Speed `bInterval` support, 128-URB anti-starvation queue, Feature Unit hardware PGA gain/unmute/AGC-off, smart DVR-cam avoidance, and AUTO/L+R stereo mic mixing!
+
+---
 
 ## 1. Connect & Install on DUDU7
-Once your Mac and DUDU7 are on the same hotspot/Wi-Fi:
 ```bash
 cd /Users/jura_hostic/Documents/repos/dudu-karaoke
-adb connect 172.20.10.2:5555          # or your DUDU7's Wireless ADB IP:port
-./scripts/dudu_adb_diag.sh install    # installs APK + grants RECORD_AUDIO
+adb connect 172.20.10.2:5555
+./scripts/dudu_adb_diag.sh install       # installs APK v1.1, grants mic + notif + background whitelist
+./scripts/dudu_adb_diag.sh levers on     # optional: enables fixed CPU perf mode for fewer xruns
 ```
 
-## 2. Before Testing in the Car
-1. Put the DUDU7 audio source on **Android Player** (e.g., pause Spotify/YouTube so the AK7739 DSP is on `IN3`, not FM radio or BT).
-   - Because the package is `com.dudu.karaokelab`, `com.syu.ms`'s `ignore_audio_app.txt` (`%com\.dudu\..`) will **never** interrupt or duck your music when singing later!
-2. Set car speaker volume to roughly **45–55%** (loud enough for the mic to clearly hear the 250 ms chirp without clipping).
-3. Keep the cabin reasonably quiet (AC fan low) during latency tests.
+## 2. Capture Full HAL + USB Triage (2 min — Most Important Step!)
+Plug your USB mic into the DUDU7, open **Karaoke Lab** (so an engine is running or ready), and run:
+```bash
+./scripts/dudu_adb_diag.sh harvest
+```
+This captures:
+1. Why Android hides the USB mic (`usb_audio_automatic_routing_disabled`, `/proc/asound/cards`, `dumpsys usb`, DVR single-mode conflict).
+   - If `usb_audio_automatic_routing_disabled = 1`, you can also test enabling Android's USB Audio HAL via:
+     `./scripts/dudu_adb_diag.sh usb-enable` *(then unplug & replug the USB mic!)*
+2. Whether Unisoc UIS7870 has a **FastMixer / FastCapture** (`dumpsys media.audio_flinger`, `hw_params`), and whether `_nosec` allows root/permissive SELinux (`ro.debuggable`, `getenforce`).
+3. Pulls `/vendor/lib64/hw/audio.*.so` and `/vendor/etc/audio_policy_configuration.xml` so we can mine vendor HAL keys & periods offline.
 
-## 3. Recommended 5-Minute Car Test Procedure
-1. **Sanity Check (5 s):** Open **Karaoke Lab → TESTER** tab and tap **Self-Test** to confirm the native FFT analyzer runs cleanly on the UIS7870 (`PASS`).
-2. **Built-in Mic Full Sweep (~75 s):**
-   - With **no USB mic plugged in** (or with Built-in Mic selected), tap **`▶▶▶ Full Sweep (~80s)`**.
-   - It automatically tests:
-     - **Stage A (Backends):** AAudio Low-Latency Shared, AAudio Exclusive, AAudio MMAP=NEVER (legacy), AAudio Perf=NONE baseline, OpenSL ES Fast (2-buf), Java `AudioTrack` LL + `AudioRecord`
-     - **Stage B (Input Presets):** `VOICE_PERFORMANCE` (Android karaoke preset), `UNPROCESSED`, `VOICE_RECOGNITION`, `GENERIC (MIC)`, `CAMCORDER`, `VOICE_COMMUNICATION` (negative control)
-     - **Stage C (Output Usage):** `GAME`, `MEDIA`, `NAV_GUIDANCE`, `SONIFICATION`
-     - **Stage D (Format/Rate/Buffer):** `1× burst`, `PCM_I16`, stereo input (HAL channel-mask match), 48 kHz vs 44.1 kHz
-     - **Stage F (Topology):** Mode A single-callback Full-Duplex
-     - **Stage G (DUDU7 AK7739 DSP):** Snapshots your Time Alignment & EQ, temporarily zeroes TA/Surround/EQ/Loudness, re-measures, and **automatically restores** your exact DSP profile!
-3. **USB Mic + Direct UAC Bypass Sweep (~60 s):**
-   - Plug in your **USB microphone** (or USB audio interface/dongle) to a DUDU7 USB port.
-   - Go to **LAB** (or **DIAG**) and tap **Grant USB Perm** so the app can claim the USB device directly via Linux `usbdevfs`.
-   - Back on **TESTER**, tap **`▶▶ Quick Sweep (~30s)`** (or Full Sweep) — Stage E automatically compares:
-     - `E1`: USB Mic through Android's USB Audio HAL → Car Speakers
-     - `E2`: **Direct USB UAC Isochronous (`usbdevfs`, ~2–4 ms mic capture, bypassing Android USB HAL completely!)** → AAudio Car Speakers (both in-callback reaping & dedicated thread)
-     - `E3` *(if USB audio interface/combo dongle)*: **Direct USB UAC IN → Direct USB UAC OUT** (~4–8 ms total — you can even patch its line-out into DUDU7 AUX-in to test AUX latency!)
-4. **Capture Unisoc HAL Dumps (while streaming):**
-   - Go to **LIVE** or **LAB**, make sure an engine is running, and run on your Mac:
-     ```bash
-     ./scripts/dudu_adb_diag.sh dump
-     ./scripts/dudu_adb_diag.sh pull
-     ```
-   - Send/share the `car-captures/<timestamp>/` folder (especially `dudu_karaoke_summary_*.txt`, `dudu_karaoke_results_*.json`, `audio_flinger.txt`, `audio_policy_configuration.xml`, `hw_params.txt`, `props_audio.txt`) back in chat!
+## 3. Run the Adaptive Latency Sweep (~75 s)
+1. Ensure DUDU7 audio source is **Android Player** (music paused), volume ~45–55%.
+2. Open **Karaoke Lab → TESTER** tab and tap **Self-Test** (`PASS`).
+3. With your **USB mic plugged in**, tap **`▶▶▶ Full Sweep (~80s)`**.
+   - If USB permission isn't granted yet, the app will prompt you automatically and wait up to 15 s (tick **"Always open"** so ACC sleep/wake never asks again!).
+   - It runs **Direct USB UAC (`E2`) early right after `A1`**, adaptively propagates Stage A → B → C → D winners, tests OpenSL stream types (`MEDIA`/`SYSTEM`/`ALARM`) & extra AAudio usages, compares **Built-in Mic vs Android USB HAL vs Direct USB UAC**, and runs **Stage G (AK7739 TA=0 Neutral)** with guaranteed auto-restore!
+4. Pull results back to your Mac:
+   ```bash
+   ./scripts/dudu_adb_diag.sh pull
+   ```
 
-## 4. How to Read the Verdict Immediately on Screen
-The **Decomposition Bar** splits Total Round-Trip Latency into `Out (HAL) + In (HAL) + Air (~2.9 ms) + Unaccounted (U)`:
-- **`< 25 ms` total:** Software karaoke works great! Tap **Use** on the winning row and sing on the **LIVE** tab over Spotify/YouTube.
-- **`25–45 ms` total:** Borderline usable — try enabling **Reverb** + **Slapback Echo** on the LIVE tab to mask the slight delay.
-- **`U >= 40 ms` across BOTH built-in AND Direct USB UAC:** Proves the delay is trapped below Android's HAL (Unisoc output HAL / I2S / MCU / AK7739 path) and no Android software API can remove it → hardware options are:
-  1. **Wireless FM-transmitter mic into DUDU7's built-in FM tuner** (FYT firmware's own `BusKtv` design — zero Android latency),
-  2. **External mic preamp/mixer into AUX-in** (verify AUX latency with `E3` USB-out → AUX-in), or
-  3. **External analog mixer after the head unit**.
+## 4. Singing Live (YouTube Karaoke / Spotify Lyrics Split-Screen or Full-Screen!)
+- On **TESTER**, tap **Use** on the winning row → jumps to **LIVE**.
+- Pick one of the 4 one-tap vocal presets (**Clean Vocal**, **Car Karaoke**, **Hall Echo**, or **Echo Mask** which auto-sets slapback delay to `latency + 10 ms` if latency is 30–60 ms!).
+- Tap **MIC MONITOR ON**: our `KaraokeService` foreground service keeps mic capture alive even when you dock **YouTube Karaoke / Spotify / KaraFun** in split-screen OR switch to it full-screen (with Mute/PANIC controls in the notification).
+
+## 5. If Android Output Latency Is Still ≥ 40 ms (Hardware Fallback Ranking)
+If `U_ms >= 40 ms` even with Direct USB UAC mic input (meaning Unisoc output HAL has no FastMixer), software cannot fix the speaker side. Ranked hardware solutions from our Round-2 research:
+1. **#1 Best Overall (~0 ms mic + Spotify keeps playing!):** A **USB audio interface with hardware direct monitoring** (e.g., Behringer UMC22 / UMC202HD / Focusrite Scarlett Solo, €40–100) connected to DUDU7 USB + line-out into DUDU7 **AUX-in (`IN5`)**. Android routes Spotify/YouTube to the USB interface DAC; the interface mixes your mic in analog at **~0 ms** and feeds AUX-in (~1–2 ms through AK7739 with TA=0). *(Requires `usb_audio_automatic_routing_disabled = 0` + AUX-in on harness.)*
+2. **#2 Cheapest Built-in Firmware Route (~1–5 ms mic):** A €15–40 **wireless FM-transmitter karaoke mic** tuned into DUDU7's FM tuner via the **FM-KTV (`ACTION_OPEN_RADIO`)** button on Tab 4 (**DIAG**) — AK7739 switches to FM (`IN1`) and enables **TwII2s (second I2S)** to mix Android backing audio over it!
+3. **#3 Inline Analog Mixer** after the head unit pre-outs (or feeding AUX-in with music from phone).
