@@ -77,9 +77,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean syncingSliders = false;
     private double lastMeasuredRtMs = -1.0;
 
-    // Vocal DSP state (defaults = "Car Karaoke" preset)
+    // Vocal DSP state (defaults = "Car Karaoke" preset, tuned for close-mic USB condenser over car music)
     private boolean bypassVocalDsp = false;
-    private float micGainDb = 6f;
+    private float micGainDb = 0f;
     private float masterGainDb = 0f;
     private float dryGainDb = 0f;
     private float reverbWet = 0.18f;
@@ -87,8 +87,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private float slapbackWet = 0.0f;
     private float slapDelayMs = 95.0f;
     private float slapFeedback = 0.18f;
-    private float hpfHz = 140f;
-    private float gateThrDb = -40f;
+    private float hpfHz = 160f;
+    private float gateThrDb = -26f;
     private boolean gateEnabled = true;
     private float eqPresDb = 4f;
     private float eqAirDb = 2f;
@@ -793,7 +793,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         slapDelaySb = (SeekBar) sdRow.getTag(); col3.addView(sdRow);
         LinearLayout hpRow = UiKit.sliderRow(this, "High-Pass Filter", 60f, 180f, 10f, hpfHz, "Hz", v -> { if (!syncingSliders) { hpfHz = v; pushVocalParams(); } });
         hpfSb = (SeekBar) hpRow.getTag(); col3.addView(hpRow);
-        LinearLayout gtRow = UiKit.sliderRow(this, "Noise Gate", -66f, -18f, 3f, gateThrDb, "dB", v -> { if (!syncingSliders) { gateThrDb = v; pushVocalParams(); } });
+        LinearLayout gtRow = UiKit.sliderRow(this, "Noise Gate (Music Reject)", -54f, -6f, 2f, gateThrDb, "dB", v -> { if (!syncingSliders) { gateThrDb = v; pushVocalParams(); } });
         gateSb = (SeekBar) gtRow.getTag(); col3.addView(gtRow);
         LinearLayout epRow = UiKit.sliderRow(this, "EQ Presence", -6f, 9f, 1f, eqPresDb, "dB", v -> { if (!syncingSliders) { eqPresDb = v; pushVocalParams(); } });
         eqPresSb = (SeekBar) epRow.getTag(); col3.addView(epRow);
@@ -808,23 +808,23 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void applyVocalPreset(int idx, boolean showToast) {
         activePresetIdx = idx;
         if (idx == 0) { // Clean Vocal
-            hpfHz = 100f; eqPresDb = 2f; eqAirDb = 1f; gateThrDb = -45f;
+            hpfHz = 140f; eqPresDb = 2f; eqAirDb = 1f; gateThrDb = -28f;
             compThrDb = -20f; compRatio = 2.5f; compMakeupDb = 3f;
             reverbWet = 0.08f; reverbRoom = 0.40f; slapbackWet = 0f; dryGainDb = 0f;
-        } else if (idx == 1) { // Car Karaoke (default)
-            hpfHz = 140f; eqPresDb = 4f; eqAirDb = 2f; gateThrDb = -40f;
-            compThrDb = -24f; compRatio = 3.0f; compMakeupDb = 5f;
+        } else if (idx == 1) { // Car Karaoke (default, tuned for car speakers + USB mic)
+            hpfHz = 160f; eqPresDb = 4f; eqAirDb = 2f; gateThrDb = -26f;
+            compThrDb = -22f; compRatio = 3.0f; compMakeupDb = 4f;
             reverbWet = 0.18f; reverbRoom = 0.50f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 2) { // Hall Echo
-            hpfHz = 120f; eqPresDb = 3f; eqAirDb = 2f; gateThrDb = -42f;
-            compThrDb = -24f; compRatio = 3.0f; compMakeupDb = 4f;
-            reverbWet = 0.34f; reverbRoom = 0.80f; slapbackWet = 0.16f; slapDelayMs = 110f; slapFeedback = 0.25f; dryGainDb = 0f;
-        } else { // Echo Mask (30-60 ms latency!)
-            hpfHz = 140f; eqPresDb = 2f; eqAirDb = 0f; gateThrDb = -40f;
+            hpfHz = 150f; eqPresDb = 3f; eqAirDb = 2f; gateThrDb = -26f;
             compThrDb = -22f; compRatio = 3.0f; compMakeupDb = 4f;
-            reverbWet = 0.15f; reverbRoom = 0.55f; slapbackWet = 0.35f; slapFeedback = 0.20f; dryGainDb = -6f;
+            reverbWet = 0.34f; reverbRoom = 0.80f; slapbackWet = 0.16f; slapDelayMs = 110f; slapFeedback = 0.25f; dryGainDb = 0f;
+        } else { // Echo Mask (30-65 ms latency!)
+            hpfHz = 160f; eqPresDb = 2f; eqAirDb = 0f; gateThrDb = -24f;
+            compThrDb = -20f; compRatio = 3.0f; compMakeupDb = 3f;
+            reverbWet = 0.16f; reverbRoom = 0.55f; slapbackWet = 0.30f; slapFeedback = 0.18f; dryGainDb = -6f;
             slapDelayMs = (lastMeasuredRtMs > 20.0 && lastMeasuredRtMs < 150.0)
-                ? (float) Math.max(35.0, Math.min(160.0, lastMeasuredRtMs + 10.0)) : 45f;
+                ? (float) Math.max(35.0, Math.min(160.0, lastMeasuredRtMs + 10.0)) : 65f;
         }
         for (int i = 0; i < presetBtns.length; i++) {
             boolean a = (i == idx);
@@ -846,7 +846,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             setSliderVal(slapWetSb, 0f, 0.05f, slapbackWet);
             setSliderVal(slapDelaySb, 25f, 5f, slapDelayMs);
             setSliderVal(hpfSb, 60f, 10f, hpfHz);
-            setSliderVal(gateSb, -66f, 3f, gateThrDb);
+            setSliderVal(gateSb, -54f, 2f, gateThrDb);
             setSliderVal(eqPresSb, -6f, 1f, eqPresDb);
             setSliderVal(eqAirSb, -6f, 1f, eqAirDb);
         } finally {

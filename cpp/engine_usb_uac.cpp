@@ -195,16 +195,18 @@ public:
         outCh_ = AAudioStream_getChannelCount(outStream_);
         outBurst_ = AAudioStream_getFramesPerBurst(outStream_);
         int outCap = AAudioStream_getBufferCapacityInFrames(outStream_);
+        const double outBurstMs = 1000.0 * double(outBurst_) / std::max(1, outRate_);
         if (cfg.bufferBursts > 0 && outBurst_ > 0) {
-            AAudioStream_setBufferSizeInFrames(outStream_, std::min(outCap, cfg.bufferBursts * outBurst_));
+            // On 5 ms FastMixer (<= 8 ms burst), 1x burst leaves 0 ms jitter slack and underruns!
+            // Clamp FastMixer to >= 2x burst (10 ms -> 0 xruns!), while NormalMixer (20 ms burst) stays 1x!
+            int minBursts = (outBurstMs <= 8.0) ? std::max(2, cfg.bufferBursts) : cfg.bufferBursts;
+            AAudioStream_setBufferSizeInFrames(outStream_, std::min(outCap, minBursts * outBurst_));
         }
 
-        // P0-1: Size URB queue safely without blowing xHCI/dwc3 ISO window!
-        // When reapInCallback_=false, the dedicated reaper thread wakes every 0.5-1 ms, so 16-32 URBs is plenty.
-        const double outBurstMs = 1000.0 * double(outBurst_) / std::max(1, outRate_);
-        reapInCallback_ = cfg.usbReapInCallback && (outBurstMs <= 8.0);
-        const double coverMs = reapInCallback_ ? (3.0 * outBurstMs + 10.0) : 16.0;
-        const int maxUrbs = reapInCallback_ ? 48 : 32;
+        // Dedicated SCHED_FIFO / nice(-19) reaper thread wakes every 1 ms without stalling FastMixer's 5 ms callback!
+        reapInCallback_ = false;
+        const double coverMs = 16.0;
+        const int maxUrbs = 32;
         inNumUrbs_ = std::clamp(int(std::ceil(coverMs / std::max(0.25, inUrbMs_))), 8, maxUrbs);
         reapGuard_ = inNumUrbs_;
 

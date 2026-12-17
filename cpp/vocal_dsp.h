@@ -88,24 +88,29 @@ struct DcBlocker {
     }
 };
 
+// Vocal-band sidechain noise gate (300-3500 Hz detector, full-band audio, -60 dB floor)
+// Rejects Spotify bass/kick/hi-hats & car rumble so cabin music bleed never opens the gate!
 struct NoiseGate {
-    float openThr = dbToLin(-42.0);
-    float closeThr = dbToLin(-48.0);
-    float floorGain = dbToLin(-30.0);
+    float openThr = dbToLin(-26.0);
+    float closeThr = dbToLin(-32.0);
+    float floorGain = dbToLin(-60.0);
     float atk = 0.f, rel = 0.f, gOpen = 0.f, gClose = 0.f;
-    float env = 0.f, g = 1.f;
+    float env = 0.f, g = 0.f;
     int holdSamples = 0, holdLeft = 0;
     bool open = false;
     bool enabled = true;
+    Biquad scHp, scLp;
 
     void prepare(double fs) {
-        atk = coefForMs(1.0, fs);
-        rel = coefForMs(60.0, fs);
-        gOpen = coefForMs(2.0, fs);
-        gClose = coefForMs(80.0, fs);
-        holdSamples = int(0.12 * fs);
+        atk = coefForMs(2.0, fs);
+        rel = coefForMs(70.0, fs);
+        gOpen = coefForMs(4.0, fs);
+        gClose = coefForMs(110.0, fs);
+        holdSamples = int(0.16 * fs);
+        scHp.highpass(fs, 300.0);
+        scLp.lowpass(fs, 3500.0);
         env = 0.f;
-        g = 1.f;
+        g = floorGain;
         holdLeft = 0;
         open = false;
     }
@@ -117,7 +122,9 @@ struct NoiseGate {
 
     inline float process(float x) {
         if (!enabled) { open = true; g = 1.f; return x; }
-        const float a = std::fabs(x);
+        // Band-limit detector ONLY (300-3500 Hz vocal formants) so kick/bass/hi-hats don't trigger gate!
+        const float sc = scLp.process(scHp.process(x));
+        const float a = std::fabs(sc);
         env = a > env ? (atk * env + (1.f - atk) * a) : (rel * env + (1.f - rel) * a);
         if (env > openThr) {
             open = true;
