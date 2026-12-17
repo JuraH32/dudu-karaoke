@@ -1,0 +1,304 @@
+package com.dudu.karaokelab.mode;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.media.AudioManager;
+import android.media.AudioRecordingConfiguration;
+import android.os.Build;
+import android.os.PowerManager;
+import android.util.Log;
+import com.dudu.karaokelab.dsp.SyuDspClient;
+import org.json.JSONObject;
+import java.util.List;
+
+/**
+ * Reversible, crash-safe "Car Karaoke Mode" manager for DUDU7.
+ *
+ * When Live Karaoke starts (with Auto Car Mode ON), this snapshots and temporarily
+ * disables latency-adding car/system features, then cleanly restores everything when
+ * Live Karaoke stops, panics, exits, or recovers after a crash / ACC power cut:
+ *
+ *  1. AK7739 Time Alignment (C=32, 6 channels only -> 0 ms, ~4 ms saved; NEVER touches C=68/C=69/EQ)
+ *  2. AK7739 Hardware Mic Preamp gain (C=93 -> restored to original on exit)
+ *  3. Sustained Performance CPU mode (Window.setSustainedPerformanceMode)
+ *  4. DuduOS Session-0 Visualizer / Ambient-Light audio-rhythm hook (~13-15 ms FastMixer unlock)
+ *     - Pluggable hook ready for the exact com.dudu.autoui setting/broadcast verified on-car
+ *     - Broadcasts ACTION_KARAOKE_MODE_CHANGED so companion scripts/Tasker/DuduOS hooks can react
+ *  5. Smart preset & USB-mic preferences (auto-prefer Direct USB UAC, auto Echo Mask at 30-75 ms)
+ *  6. Background mic listener check (detects "Hey Google" HOTWORD locking built-in mic to 16 kHz)
+ */
+public class CarKaraokeModeManager {
+    private static final String TAG = "CarKaraokeMode";
+    private static final String PREFS = "dudu_car_karaoke_mode";
+
+    public static final String ACTION_KARAOKE_MODE_CHANGED = "com.dudu.karaokelab.ACTION_KARAOKE_MODE_CHANGED";
+    public static final String EXTRA_ACTIVE = "active";
+    public static final String EXTRA_PAUSE_VISUALIZER = "pause_visualizer";
+
+    private static final String KEY_DIRTY = "mode_active_dirty";
+    private static final String KEY_AUTO = "auto_car_mode";
+    private static final String KEY_ZERO_TA = "opt_zero_ta";
+    private static final String KEY_PAUSE_VIS = "opt_pause_visualizer";
+    private static final String KEY_SUSTAINED = "opt_sustained_perf";
+    private static final String KEY_AUTO_ECHO_MASK = "opt_auto_echo_mask";
+    private static final String KEY_PREFER_USB = "opt_prefer_usb_mic";
+    private static final String KEY_RESTORE_MIC_GAIN = "opt_restore_mic_gain";
+    private static final String KEY_SAVED_PRESET = "saved_vocal_preset";
+
+    public interface Listener {
+        void onCarModeStateChanged(boolean active, String statusSummary);
+    }
+
+    private final Context appContext;
+    private final SharedPreferences prefs;
+    private final SyuDspClient dspClient;
+    private final Listener listener;
+
+    private volatile boolean active = false;
+    private boolean taZeroedByMode = false;
+    private boolean sustainedApplied = false;
+    private boolean visualizerHookPaused = false;
+    private int savedPresetBeforeMode = -1;
+
+    public CarKaraokeModeManager(Context ctx, SyuDspClient dspClient, Listener listener) {
+        this.appContext = ctx.getApplicationContext();
+        this.prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        this.dspClient = dspClient;
+        this.listener = listener;
+    }
+
+    // ---- User-configurable toggles (persisted) ----
+
+    public boolean isAutoCarMode() { return prefs.getBoolean(KEY_AUTO, true); }
+    public void setAutoCarMode(boolean v) { prefs.edit().putBoolean(KEY_AUTO, v).apply(); }
+
+    public boolean isZeroTaEnabled() { return prefs.getBoolean(KEY_ZERO_TA, true); }
+    public void setZeroTaEnabled(boolean v) { prefs.edit().putBoolean(KEY_ZERO_TA, v).apply(); }
+
+    public boolean isPauseVisualizerEnabled() { return prefs.getBoolean(KEY_PAUSE_VIS, true); }
+    public void setPauseVisualizerEnabled(boolean v) { prefs.edit().putBoolean(KEY_PAUSE_VIS, v).apply(); }
+
+    public boolean isSustainedPerfEnabled() { return prefs.getBoolean(KEY_SUSTAINED, true); }
+    public void setSustainedPerfEnabled(boolean v) { prefs.edit().putBoolean(KEY_SUSTAINED, v).apply(); }
+
+    public boolean isAutoEchoMaskEnabled() { return prefs.getBoolean(KEY_AUTO_ECHO_MASK, true); }
+    public void setAutoEchoMaskEnabled(boolean v) { prefs.edit().putBoolean(KEY_AUTO_ECHO_MASK, v).apply(); }
+
+    public boolean isPreferUsbMicEnabled() { return prefs.getBoolean(KEY_PREFER_USB, true); }
+    public void setPreferUsbMicEnabled(boolean v) { prefs.edit().putBoolean(KEY_PREFER_USB, v).apply(); }
+
+    public boolean isRestoreMicGainEnabled() { return prefs.getBoolean(KEY_RESTORE_MIC_GAIN, true); }
+    public void setRestoreMicGainEnabled(boolean v) { prefs.edit().putBoolean(KEY_RESTORE_MIC_GAIN, v).apply(); }
+
+    public boolean isActive() { return active; }
+    public boolean isTaZeroedByMode() { return taZeroedByMode; }
+    public boolean isVisualizerHookPaused() { return visualizerHookPaused; }
+
+    /**
+     * Crash/ACC-power-cut recovery: call once SyuDspClient connects on app startup.
+     * Restores any car state left active if the previous session was killed unexpectedly.
+     */
+    public void recoverIfNeeded() {
+        if (!prefs.getBoolean(KEY_DIRTY, false)) return;
+        Log.w(TAG, "Recovering Car Karaoke Mode state after unclean previous exit...");
+        if (dspClient != null && dspClient.isConnected()) {
+            if (dspClient.isNeutralActive()) dspClient.restoreBackup(null);
+            dspClient.restoreMicPreampGain();
+        }
+        applyDuduVisualizerHook(false);
+        broadcastModeChanged(false, false);
+        prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
+        notifyListener();
+    }
+
+    /**
+     * Enters Car Karaoke Mode: snapshots state, zeroes AK7739 TA (safe 6-channel only),
+     * engages Sustained Performance Mode, and fires the Visualizer/Ambient-Light pause hook.
+     */
+    public void enter(Activity activity, int currentVocalPreset, Runnable onReady) {
+        if (active) {
+            if (onReady != null) onReady.run();
+            return;
+        }
+        active = true;
+        savedPresetBeforeMode = currentVocalPreset;
+        prefs.edit()
+            .putBoolean(KEY_DIRTY, true)
+            .putInt(KEY_SAVED_PRESET, currentVocalPreset)
+            .commit();
+
+        // 1. Sustained Performance Mode (prevents UIS7870 thermal downclocking / xruns)
+        if (activity != null && isSustainedPerfEnabled()) {
+            applySustainedPerformance(activity, true);
+        }
+
+        // 2. DuduOS Session-0 Visualizer / Ambient-Light audio-rhythm hook
+        if (isPauseVisualizerEnabled()) {
+            applyDuduVisualizerHook(true);
+        }
+
+        // 3. Notify listeners / companion automations
+        broadcastModeChanged(true, visualizerHookPaused);
+
+        // 4. AK7739 Time Alignment -> 0 ms (6 channels only; safe & reversible!)
+        if (isZeroTaEnabled() && dspClient != null && dspClient.isConnected() && !dspClient.isNeutralActive()) {
+            taZeroedByMode = true;
+            dspClient.applyNeutralMinLatency(() -> {
+                Log.i(TAG, "Car Karaoke Mode ACTIVE (AK7739 TA=0 applied)");
+                notifyListener();
+                if (onReady != null) onReady.run();
+            });
+        } else {
+            taZeroedByMode = false;
+            Log.i(TAG, "Car Karaoke Mode ACTIVE");
+            notifyListener();
+            if (onReady != null) onReady.run();
+        }
+    }
+
+    /**
+     * Exits Car Karaoke Mode and restores every modified car/system setting cleanly.
+     * Returns the saved vocal preset index (>=0) if one should be restored, or -1.
+     */
+    public int exit(Activity activity, Runnable onRestored) {
+        int presetToRestore = savedPresetBeforeMode;
+        savedPresetBeforeMode = -1;
+
+        if (!active && !prefs.getBoolean(KEY_DIRTY, false)) {
+            if (onRestored != null) onRestored.run();
+            return -1;
+        }
+        active = false;
+
+        // 1. Restore Sustained Performance Mode
+        if (activity != null && sustainedApplied) {
+            applySustainedPerformance(activity, false);
+        }
+
+        // 2. Restore DuduOS Visualizer / Ambient-Light audio-rhythm hook
+        if (visualizerHookPaused) {
+            applyDuduVisualizerHook(false);
+        }
+
+        // 3. Broadcast clean exit
+        broadcastModeChanged(false, false);
+
+        // 4. Restore AK7739 HW Mic Preamp & Time Alignment
+        if (dspClient != null && dspClient.isConnected()) {
+            if (isRestoreMicGainEnabled()) {
+                dspClient.restoreMicPreampGain();
+            }
+            if (taZeroedByMode || dspClient.isNeutralActive()) {
+                taZeroedByMode = false;
+                dspClient.restoreBackup(() -> {
+                    prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
+                    Log.i(TAG, "Car Karaoke Mode EXITED (AK7739 TA restored)");
+                    notifyListener();
+                    if (onRestored != null) onRestored.run();
+                });
+                return presetToRestore;
+            }
+        }
+
+        taZeroedByMode = false;
+        prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
+        Log.i(TAG, "Car Karaoke Mode EXITED");
+        notifyListener();
+        if (onRestored != null) onRestored.run();
+        return presetToRestore;
+    }
+
+    private void applySustainedPerformance(Activity activity, boolean enable) {
+        try {
+            PowerManager pm = (PowerManager) appContext.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && pm.isSustainedPerformanceModeSupported() && activity.getWindow() != null) {
+                activity.getWindow().setSustainedPerformanceMode(enable);
+                sustainedApplied = enable;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "SustainedPerformanceMode toggle failed: " + t.getMessage());
+        }
+    }
+
+    /**
+     * Pluggable DuduOS Session-0 Visualizer / Ambient-Light rhythm suspend/restore hook.
+     *
+     * On the DUDU7, pid 2333 (com.dudu.autoui) holds Effect ID 11 (Visualizer) on Session 0,
+     * which causes AudioFlinger to deny FastMixer (~13-15 ms extra MonoPipe latency).
+     * Once we inspect com.dudu.autoui's exact exported broadcast/setting on the next drive,
+     * its reversible toggle plugs in right here so ambient lights pause only during karaoke
+     * and resume automatically when karaoke ends.
+     */
+    private void applyDuduVisualizerHook(boolean pause) {
+        visualizerHookPaused = pause;
+        Log.i(TAG, "DuduOS Visualizer/Ambient-Light hook -> " + (pause ? "PAUSE requested" : "RESUME requested"));
+    }
+
+    private void broadcastModeChanged(boolean isActive, boolean visPaused) {
+        try {
+            Intent i = new Intent(ACTION_KARAOKE_MODE_CHANGED);
+            i.putExtra(EXTRA_ACTIVE, isActive);
+            i.putExtra(EXTRA_PAUSE_VISUALIZER, visPaused);
+            appContext.sendBroadcast(i);
+        } catch (Throwable ignored) {}
+    }
+
+    // ---- Live Car Bottleneck Introspection ----
+
+    /** Counts active background recorders (e.g. Hey Google HOTWORD) via sanctioned AudioManager API. */
+    public static int countBackgroundRecorders(Context ctx, boolean ownEngineRunning) {
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return 0;
+            List<AudioRecordingConfiguration> list = am.getActiveRecordingConfigurations();
+            if (list == null) return 0;
+            int total = list.size();
+            return ownEngineRunning ? Math.max(0, total - 1) : total;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** Returns true if AAudio output was downgraded from LOW_LATENCY(12) to NONE(10), e.g. by Session-0 Visualizer. */
+    public static Boolean isFastMixerGranted(String telemetryJsonRaw) {
+        if (telemetryJsonRaw == null || telemetryJsonRaw.isEmpty()) return null;
+        try {
+            JSONObject j = new JSONObject(telemetryJsonRaw);
+            if (!j.optBoolean("open", false)) return null;
+            JSONObject a = j.optJSONObject("actual");
+            if (a == null) return null;
+            int perfOut = a.optInt("perf_out", 0);
+            if (perfOut == 0) return null;
+            return perfOut == 12;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public String buildStatusSummary(boolean usbDirectActive, boolean engineRunning, String telemetryJsonRaw) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(active ? "CAR MODE: ON" : "CAR MODE: STANDBY");
+        sb.append("  |  TA: ").append(taZeroedByMode ? "0ms" : "Normal");
+        Boolean fast = isFastMixerGranted(telemetryJsonRaw);
+        if (fast != null) {
+            sb.append("  |  FastMixer: ").append(fast ? "ACTIVE" : "BLOCKED (Visualizer)");
+        }
+        int bgRec = countBackgroundRecorders(appContext, engineRunning && !usbDirectActive);
+        if (usbDirectActive) {
+            sb.append("  |  Mic: Direct USB (bypassed)");
+        } else if (bgRec > 0) {
+            sb.append("  |  BG Mic: ").append(bgRec).append(" active (Hey Google?)");
+        } else {
+            sb.append("  |  BG Mic: Clear");
+        }
+        return sb.toString();
+    }
+
+    private void notifyListener() {
+        if (listener != null) {
+            listener.onCarModeStateChanged(active, active ? "Car Karaoke Mode ACTIVE" : "Car settings restored");
+        }
+    }
+}

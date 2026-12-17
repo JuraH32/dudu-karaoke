@@ -132,6 +132,15 @@ public class KaraokeService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        ActionListener l = actionListener;
+        if (l != null) l.onServiceStop();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public IBinder onBind(Intent intent) {
         return null;
     }

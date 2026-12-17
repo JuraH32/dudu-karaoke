@@ -42,6 +42,7 @@ import com.dudu.karaokelab.audio.SweepRunner;
 import com.dudu.karaokelab.diag.AudioDiagnostics;
 import com.dudu.karaokelab.dsp.DspSnapshot;
 import com.dudu.karaokelab.dsp.SyuDspClient;
+import com.dudu.karaokelab.mode.CarKaraokeModeManager;
 import com.dudu.karaokelab.ui.CorrelogramView;
 import com.dudu.karaokelab.ui.DecompositionBarView;
 import com.dudu.karaokelab.ui.UiKit;
@@ -60,6 +61,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private PowerManager.WakeLock wakeLock;
     private UsbAudioHelper usbHelper;
     private SyuDspClient dspClient;
+    private CarKaraokeModeManager carMode;
     private JavaAudioEngine javaEngine;
     private SweepRunner sweepRunner;
 
@@ -118,6 +120,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private Button bigKaraokeBtn;
     private TextView liveLastTestTv;
     private TextView liveDoctorTv;
+    private TextView carModeStatusTv;
+    private Button carModeToggleBtn;
     private VuMeterView vuMeterView;
     private TextView liveGateHowlTv;
     private Button musicFriendlyBtn;
@@ -229,6 +233,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
         usbHelper = new UsbAudioHelper(this);
         dspClient = new SyuDspClient(this, this);
+        carMode = new CarKaraokeModeManager(this, dspClient, (active, summary) ->
+            mainHandler.post(this::refreshCarModeUi));
         javaEngine = new JavaAudioEngine(this);
         sweepRunner = new SweepRunner(this, usbHelper, dspClient, javaEngine);
         KaraokeService.setActionListener(this);
@@ -362,6 +368,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         KaraokeService.stop(this);
         if (sweepRunner != null) sweepRunner.cancel();
         stopAndCloseAllEngines();
+        if (carMode != null) {
+            carMode.exit(this, null);
+        }
         if (dspClient != null) {
             dspClient.restoreMicPreampGain();
             if (dspClient.isNeutralActive()) dspClient.restoreBackup(null);
@@ -378,6 +387,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         mainHandler.post(() -> {
             karaokeOn = false;
             stopAndCloseAllEngines();
+            if (carMode != null) {
+                int prevPreset = carMode.exit(this, this::refreshCarModeUi);
+                if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);
+            }
             updateKaraokeUi();
         });
     }
@@ -525,6 +538,44 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         liveDoctorTv = UiKit.mono(this, "USB Mic Doctor: scanning...", 11, UiKit.AMBER);
         liveDoctorTv.setPadding(0, UiKit.dp(this, 6), 0, UiKit.dp(this, 4));
         col1.addView(liveDoctorTv);
+
+        // Car Karaoke Mode: reversible auto-tuner (zeroes TA, pauses visualizer/ambient hook, restores on exit!)
+        LinearLayout cmRow = new LinearLayout(this);
+        cmRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams cmlp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cmlp.topMargin = UiKit.dp(this, 4);
+        cmRow.setLayoutParams(cmlp);
+
+        carModeToggleBtn = UiKit.pillButton(this, "Car Mode: AUTO", UiKit.GREEN, UiKit.BG);
+        carModeToggleBtn.setTextSize(12);
+        carModeToggleBtn.setLayoutParams(new LinearLayout.LayoutParams(0, UiKit.dp(this, 40), 1.15f));
+        carModeToggleBtn.setOnClickListener(v -> {
+            boolean next = !carMode.isAutoCarMode();
+            carMode.setAutoCarMode(next);
+            if (!next && carMode.isActive()) {
+                int prev = carMode.exit(this, this::refreshCarModeUi);
+                if (prev >= 0 && prev != activePresetIdx) applyVocalPreset(prev, false);
+            } else if (next && karaokeOn && !carMode.isActive()) {
+                carMode.enter(this, activePresetIdx, this::refreshCarModeUi);
+            }
+            refreshCarModeUi();
+            toast(next ? "Auto Car Karaoke Mode ON (restores car settings on exit)" : "Auto Car Karaoke Mode OFF");
+        });
+
+        Button cmOptBtn = UiKit.pillButton(this, "Options", UiKit.PANEL_ALT, UiKit.TEXT);
+        cmOptBtn.setTextSize(12);
+        LinearLayout.LayoutParams colp = new LinearLayout.LayoutParams(0, UiKit.dp(this, 40), 0.85f);
+        colp.leftMargin = UiKit.dp(this, 6);
+        cmOptBtn.setLayoutParams(colp);
+        cmOptBtn.setOnClickListener(v -> showCarModeOptionsDialog());
+        cmRow.addView(carModeToggleBtn);
+        cmRow.addView(cmOptBtn);
+        col1.addView(cmRow);
+
+        carModeStatusTv = UiKit.mono(this, "CAR MODE: STANDBY", 10, UiKit.SUBTEXT);
+        carModeStatusTv.setPadding(0, UiKit.dp(this, 4), 0, UiKit.dp(this, 2));
+        col1.addView(carModeStatusTv);
 
         Button quickRetestBtn = UiKit.pillButton(this, "Quick Latency Test (2s)", UiKit.PANEL_ALT, UiKit.CYAN);
         LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
@@ -1199,6 +1250,24 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         karaokeOn = on;
         if (on) {
             if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(60 * 60 * 1000L);
+            boolean autoMode = (carMode != null && carMode.isAutoCarMode());
+            if (autoMode) {
+                // Auto-prefer Direct USB UAC (1x burst) when a permitted USB mic is attached!
+                if (carMode.isPreferUsbMicEnabled()
+                    && activeConfig.backend != EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
+                    && activeConfig.backend != EngineConfig.BACKEND_USB_UAC_DUPLEX) {
+                    UsbDevice u = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
+                    if (u != null && usbHelper.hasPermission(u)) {
+                        activeConfig.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
+                        activeConfig.bufferBursts = 1;
+                        engineOpen = false; // reopen on Direct USB UAC
+                    }
+                }
+                carMode.enter(this, activePresetIdx, this::refreshCarModeUi);
+                if (carMode.isAutoEchoMaskEnabled() && lastMeasuredRtMs >= 30.0 && lastMeasuredRtMs <= 75.0 && activePresetIdx != 3) {
+                    applyVocalPreset(3, false);
+                }
+            }
             KaraokeService.startOrUpdate(this, activeConfig.shortSummary(), true);
             if (!engineOpen) {
                 applyActiveEngineAsync(true);
@@ -1210,6 +1279,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         } else {
             if (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST) javaEngine.setKaraokeEnabled(false);
             else NativeAudioEngine.nativeSetKaraokeEnabled(false);
+            if (carMode != null && carMode.isActive()) {
+                int prevPreset = carMode.exit(this, this::refreshCarModeUi);
+                if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);
+            }
             KaraokeService.stop(this);
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         }
@@ -1220,9 +1293,82 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         karaokeOn = false;
         NativeAudioEngine.nativePanicMute();
         javaEngine.setKaraokeEnabled(false);
+        if (carMode != null && carMode.isActive()) {
+            int prevPreset = carMode.exit(this, this::refreshCarModeUi);
+            if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);
+        }
         KaraokeService.stop(this);
         updateKaraokeUi();
-        toast("PANIC MUTE ENGAGED");
+        toast("PANIC MUTE ENGAGED — Car settings restored");
+    }
+
+    private void showCarModeOptionsDialog() {
+        if (carMode == null) return;
+        final String[] items = new String[] {
+            "Zero AK7739 Time Alignment (~4 ms saved, auto-restored)",
+            "Pause DuduOS Visualizer / Ambient Rhythm (FastMixer ~15 ms, auto-restored)",
+            "Sustained Performance CPU mode (prevents thermal jitter)",
+            "Auto-switch to Echo Mask at 30-75 ms latency (restores preset)",
+            "Auto-prefer Direct USB UAC mic when attached & permitted",
+            "Auto-restore AK7739 HW Mic Preamp (C=93) on exit"
+        };
+        final boolean[] checked = new boolean[] {
+            carMode.isZeroTaEnabled(),
+            carMode.isPauseVisualizerEnabled(),
+            carMode.isSustainedPerfEnabled(),
+            carMode.isAutoEchoMaskEnabled(),
+            carMode.isPreferUsbMicEnabled(),
+            carMode.isRestoreMicGainEnabled()
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("Car Karaoke Mode (Auto-Restores on Exit)")
+            .setMultiChoiceItems(items, checked, (dialog, which, isChecked) -> {
+                switch (which) {
+                    case 0: carMode.setZeroTaEnabled(isChecked); break;
+                    case 1: carMode.setPauseVisualizerEnabled(isChecked); break;
+                    case 2: carMode.setSustainedPerfEnabled(isChecked); break;
+                    case 3: carMode.setAutoEchoMaskEnabled(isChecked); break;
+                    case 4: carMode.setPreferUsbMicEnabled(isChecked); break;
+                    case 5: carMode.setRestoreMicGainEnabled(isChecked); break;
+                }
+                refreshCarModeUi();
+            })
+            .setNeutralButton("Voice / Assistant Settings", (d, w) -> {
+                try {
+                    startActivity(new Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS));
+                } catch (Throwable t) {
+                    toast("Open Android Settings -> Google -> Voice Match to toggle Hey Google");
+                }
+            })
+            .setPositiveButton("Done", null)
+            .show();
+    }
+
+    private void refreshCarModeUi() {
+        if (carMode == null) return;
+        if (carModeToggleBtn != null) {
+            boolean auto = carMode.isAutoCarMode();
+            boolean act = carMode.isActive();
+            carModeToggleBtn.setText(act ? "Car Mode: ACTIVE" : (auto ? "Car Mode: AUTO" : "Car Mode: OFF"));
+            int bg = act ? UiKit.AMBER : (auto ? UiKit.GREEN : UiKit.PANEL_ALT);
+            int fg = (act || auto) ? UiKit.BG : UiKit.TEXT;
+            carModeToggleBtn.setBackground(UiKit.roundedBg(this, bg, 0, 10));
+            carModeToggleBtn.setTextColor(fg);
+        }
+        if (carModeStatusTv != null) {
+            boolean isUsb = (activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
+                || activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
+            String rawTel = (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST)
+                ? javaEngine.getTelemetryJson() : NativeAudioEngine.nativeGetTelemetryJson();
+            carModeStatusTv.setText(carMode.buildStatusSummary(isUsb, engineOpen, rawTel));
+            carModeStatusTv.setTextColor(carMode.isActive() ? UiKit.AMBER : UiKit.SUBTEXT);
+        }
+        if (akBypassBtn != null && dspClient != null) {
+            boolean n = dspClient.isNeutralActive();
+            akBypassBtn.setText(n ? "AK7739: TA=0" : "AK7739: Normal");
+            akBypassBtn.setBackground(UiKit.roundedBg(this, n ? UiKit.AMBER : UiKit.PANEL_ALT, 0, 10));
+            akBypassBtn.setTextColor(n ? UiKit.BG : UiKit.TEXT);
+        }
     }
 
     private void updateKaraokeUi() {
@@ -1233,6 +1379,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         headerStatusTv.setText(karaokeOn ? "KARAOKE LAB  ●  LIVE (FGS ACTIVE)" : (engineOpen ? "KARAOKE LAB  ●  ENGINE READY" : "KARAOKE LAB  ●  IDLE"));
         headerEngineTv.setText(activeConfig.shortSummary());
         if (usbHwGainLabel != null) usbHwGainLabel.setText(usbHelper.getHwGainSummary());
+        refreshCarModeUi();
     }
 
     private void pushVocalParams() {
@@ -1295,6 +1442,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     toast("Engine active: " + activeConfig.shortSummary());
                 } else {
                     karaokeOn = false;
+                    if (carMode != null && carMode.isActive()) {
+                        int prev = carMode.exit(this, this::refreshCarModeUi);
+                        if (prev >= 0 && prev != activePresetIdx) applyVocalPreset(prev, false);
+                    }
                     KaraokeService.stop(this);
                     toast("Engine open failed" + (finalErr.isEmpty() ? "" : ": " + finalErr));
                 }
@@ -1839,6 +1990,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     public void onDspConnectionChanged(boolean connected) {
         if (diagDspTv != null) {
             diagDspTv.setText(connected ? "AK7739 / com.syu.ms: CONNECTED" : "AK7739 / com.syu.ms: not available");
+        }
+        if (connected && carMode != null) {
+            carMode.recoverIfNeeded();
+            refreshCarModeUi();
         }
     }
 

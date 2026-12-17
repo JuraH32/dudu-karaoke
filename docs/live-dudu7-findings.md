@@ -86,6 +86,8 @@ Every millisecond of the **159.9 ms** is now accounted for from `/odm/etc/audio_
 1. **Install updated APK & repair all 4 speakers first** (`--es autorun repair_speakers`), verify all 4 speakers play balanced stereo music.
 2. **Plug in USB mic** → check `dumpsys usb`, `/proc/asound/cards`, and `AudioManager.getDevices()` (find out why OboeTester/Kmic didn't see it vs WaveEditor — likely `alsa_manager cards_parser=-1` or UAC descriptor quirk).
 3. **Run `E2` (Direct `usbfs` UAC `1× burst` → Car Speakers)** and measure actual RT (predicted `~63 ms`) + listen live with **Echo Mask** preset.
-4. **Test unlocking `FastMixer`** by identifying/disabling `pid 2333`'s Session-0 `Visualizer` in DuduOS settings → re-measure `E2` (predicted `~48–52 ms`).
+4. **Inspect `pid 2333` (`com.dudu.autoui` Session-0 Visualizer / Ambient-Light rhythm) & wire reversible Car Karaoke Mode hook:**
+   - Check `adb shell ps -A | grep 2333`, `dumpsys package com.dudu.autoui` (exported receivers/settings/providers), and `settings list system/global/secure` to find the exact reversible DuduOS switch that turns off `Effect ID 11` during karaoke and turns it back on afterwards (so ambient lights still work normally outside karaoke!).
+   - Wire that verified toggle into `CarKaraokeModeManager.applyDuduVisualizerHook(boolean pause)` and re-measure `E2` (predicted `~48–52 ms` with `FastMixer` unlocked!).
 5. **Test `Hey Google` off** (optional check on built-in mic if curious).
 6. **Decide:** Is `~50–63 ms` with **Echo Mask** good enough for car karaoke, or move to **USB Interface w/ Direct Monitor → AUX-in** / **FM Wireless Mic (BusKtv)**?
