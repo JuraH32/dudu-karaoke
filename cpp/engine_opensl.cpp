@@ -22,9 +22,12 @@ public:
             st.tel.backendName = "OpenSL ES (Fast)";
         }
 
-        // P1-1: Use device native rate & PROPERTY_OUTPUT_FRAMES_PER_BUFFER so FastMixer matches!
-        rate_ = (cfg.sampleRate > 0) ? cfg.sampleRate : (cfg.nativeRate > 0 ? cfg.nativeRate : 48000);
-        burstFrames_ = (cfg.nativeBurst > 0) ? cfg.nativeBurst : 192;
+        // P1-1: Use device native rate & PROPERTY_OUTPUT_FRAMES_PER_BUFFER for output (e.g. 96k/480 FastMixer!),
+        // while capping recorder at 48 kHz (HAL max capture rate on Unisoc!)
+        outRate_ = (cfg.sampleRate > 0) ? cfg.sampleRate : (cfg.nativeRate > 0 ? cfg.nativeRate : 48000);
+        inRate_ = (cfg.sampleRate < 0) ? (-cfg.sampleRate) : std::min(outRate_, 48000);
+        outBurst_ = (cfg.nativeBurst > 0) ? cfg.nativeBurst : 192;
+        inBurst_ = std::max(64, int(std::lround(double(outBurst_) * double(inRate_) / double(outRate_))));
         queueDepth_ = std::clamp(cfg.bufferBursts, 2, 4);
         inCh_ = (cfg.inChannels == 2) ? 2 : 1;
         outCh_ = 2;
@@ -48,7 +51,7 @@ public:
         SLAndroidDataFormat_PCM_EX outPcm = {
             SL_ANDROID_DATAFORMAT_PCM_EX,
             SLuint32(outCh_),
-            SLuint32(rate_ * 1000),
+            SLuint32(outRate_ * 1000),
             32, 32,
             SL_SPEAKER_FRONT_LEFT | SL_SPEAKER_FRONT_RIGHT,
             SL_BYTEORDER_LITTLEENDIAN,
@@ -95,7 +98,7 @@ public:
         SLAndroidDataFormat_PCM_EX recPcm = {
             SL_ANDROID_DATAFORMAT_PCM_EX,
             SLuint32(inCh_),
-            SLuint32(rate_ * 1000),
+            SLuint32(inRate_ * 1000),
             16, 16,
             (inCh_ == 2) ? (SL_SPEAKER_FRONT_LEFT | SL_SPEAKER_FRONT_RIGHT) : SL_SPEAKER_FRONT_CENTER,
             SL_BYTEORDER_LITTLEENDIAN,
@@ -127,24 +130,24 @@ public:
         (*recObj_)->GetInterface(recObj_, SL_IID_ANDROIDSIMPLEBUFFERQUEUE, &inBqItf_);
         (*inBqItf_)->RegisterCallback(inBqItf_, &OpenSLBackend::inCallback, this);
 
-        for (int i = 0; i < 2; ++i) inBufs_[i].assign(size_t(burstFrames_ * inCh_), 0);
-        for (int i = 0; i < queueDepth_; ++i) outBufs_[i].assign(size_t(burstFrames_ * outCh_), 0.f);
-        inFloatInterleaved_.assign(size_t(burstFrames_ * inCh_), 0.f);
-        inMonoScratch_.assign(size_t(burstFrames_), 0.f);
-        outMonoScratch_.assign(size_t(burstFrames_), 0.f);
+        for (int i = 0; i < 2; ++i) inBufs_[i].assign(size_t(inBurst_ * inCh_), 0);
+        for (int i = 0; i < queueDepth_; ++i) outBufs_[i].assign(size_t(outBurst_ * outCh_), 0.f);
+        inFloatInterleaved_.assign(size_t(inBurst_ * inCh_), 0.f);
+        inMonoScratch_.assign(size_t(inBurst_), 0.f);
+        outMonoScratch_.assign(size_t(outBurst_), 0.f);
 
         {
             std::lock_guard<std::mutex> lk(st.telMutex);
             st.tel.open = true;
             st.tel.openMs = double(nowMonoNs() - t0) * 1e-6;
-            st.tel.actualRateIn = rate_;
-            st.tel.actualRateOut = rate_;
-            st.tel.actualBurstIn = burstFrames_;
-            st.tel.actualBurstOut = burstFrames_;
-            st.tel.actualBufIn = burstFrames_ * 2;
-            st.tel.actualBufOut = burstFrames_ * queueDepth_;
-            st.tel.actualCapIn = burstFrames_ * 2;
-            st.tel.actualCapOut = burstFrames_ * queueDepth_;
+            st.tel.actualRateIn = inRate_;
+            st.tel.actualRateOut = outRate_;
+            st.tel.actualBurstIn = inBurst_;
+            st.tel.actualBurstOut = outBurst_;
+            st.tel.actualBufIn = inBurst_ * 2;
+            st.tel.actualBufOut = outBurst_ * queueDepth_;
+            st.tel.actualCapIn = inBurst_ * 2;
+            st.tel.actualCapOut = outBurst_ * queueDepth_;
             st.tel.actualPerfIn = (actualInPerf == SL_ANDROID_PERFORMANCE_LATENCY) ? 12 : 10;
             st.tel.actualPerfOut = (actualOutPerf == SL_ANDROID_PERFORMANCE_LATENCY) ? 12 : 10;
             st.tel.actualSharingIn = 1;
@@ -159,8 +162,8 @@ public:
             st.tel.tsSourceOut = "none";
         }
 
-        const double marginFrames = std::max(24.0, double(cfg.ringMarginMs) * 1e-3 * double(rate_));
-        st.resetRuntime(double(rate_), double(rate_), marginFrames, double(burstFrames_));
+        const double marginFrames = std::max(24.0, double(cfg.ringMarginMs) * 1e-3 * double(inRate_));
+        st.resetRuntime(double(inRate_), double(outRate_), marginFrames, double(inBurst_));
         return true;
     }
 
@@ -213,8 +216,8 @@ public:
 
     void pollTelemetry(SharedEngineState& st) override {
         std::lock_guard<std::mutex> lk(st.telMutex);
-        st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, rate_);
-        st.tel.ringMarginMs = 1000.0 * st.resampler.margin / std::max(1, rate_);
+        st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, inRate_);
+        st.tel.ringMarginMs = 1000.0 * st.resampler.margin / std::max(1, inRate_);
         st.tel.cbMaxWorkMs = st.cbMaxWorkMs.load(std::memory_order_relaxed);
     }
 
@@ -240,7 +243,7 @@ private:
         if (!self->running_.load(std::memory_order_acquire)) return;
         const int64_t tEntry = nowMonoNs();
         auto* st = self->st_;
-        const int n = self->burstFrames_;
+        const int n = self->inBurst_;
         const int idx = self->inIdx_;
         self->inIdx_ ^= 1;
 
@@ -267,7 +270,7 @@ private:
         if (!self->running_.load(std::memory_order_acquire)) return;
         const int64_t tEntry = nowMonoNs();
         auto* st = self->st_;
-        const int n = self->burstFrames_;
+        const int n = self->outBurst_;
         const int idx = self->outIdx_;
         self->outIdx_ = (self->outIdx_ + 1) % self->queueDepth_;
 
@@ -279,7 +282,7 @@ private:
         if (testing) {
             st->renderChirpMono(mono, n, N, -1);
         } else {
-            st->resampler.process(st->liveRing, mono, n, double(self->rate_));
+            st->resampler.process(st->liveRing, mono, n, double(self->outRate_));
             st->vocalChain.syncParams(st->vocalParams);
             for (int i = 0; i < n; ++i) mono[i] = st->vocalChain.process(mono[i]);
         }
@@ -311,8 +314,8 @@ private:
     SLRecordItf recItf_ = nullptr;
     SLAndroidSimpleBufferQueueItf inBqItf_ = nullptr;
 
-    int rate_ = 48000;
-    int burstFrames_ = 192;
+    int inRate_ = 48000, outRate_ = 48000;
+    int inBurst_ = 192, outBurst_ = 192;
     int queueDepth_ = 2;
     int inCh_ = 1, outCh_ = 2;
     int inIdx_ = 0, outIdx_ = 0;

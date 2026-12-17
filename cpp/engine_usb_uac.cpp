@@ -139,8 +139,12 @@ public:
 
         // --- Mode 1: Direct USB UAC IN -> AAudio Low-Latency OUT ---
         auto& testApi = AAudioTestingApi::get();
-        if (testApi.setMMapPolicy && cfg.mmapPolicy >= 1 && cfg.mmapPolicy <= 3) {
-            testApi.setMMapPolicy(cfg.mmapPolicy);
+        int effectiveMmap = cfg.mmapPolicy;
+        if (testApi.mmapServiceDead.load(std::memory_order_relaxed) && effectiveMmap == 2) {
+            effectiveMmap = 1;
+        }
+        if (testApi.setMMapPolicy && effectiveMmap >= 1 && effectiveMmap <= 3) {
+            testApi.setMMapPolicy(effectiveMmap);
         }
 
         AAudioStreamBuilder* b = nullptr;
@@ -164,6 +168,21 @@ public:
         AAudioStreamBuilder_setErrorCallback(b, &UsbUacBackend::onAAudioError, this);
 
         r = AAudioStreamBuilder_openStream(b, &outStream_);
+        if (r == AAUDIO_OK && outStream_ && cfg.perfMode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+            && AAudioStream_getPerformanceMode(outStream_) != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
+            // Retry with SESSION_ID_ALLOCATE (drops RAW flag so Unisoc AudioOut_D 0x006 grants FastMixer!)
+            AAudioStreamBuilder_setSessionId(b, AAUDIO_SESSION_ID_ALLOCATE);
+            AAudioStream* fastOut = nullptr;
+            if (AAudioStreamBuilder_openStream(b, &fastOut) == AAUDIO_OK && fastOut) {
+                if (AAudioStream_getPerformanceMode(fastOut) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+                    || AAudioStream_getFramesPerBurst(fastOut) < AAudioStream_getFramesPerBurst(outStream_)) {
+                    AAudioStream_close(outStream_);
+                    outStream_ = fastOut;
+                } else {
+                    AAudioStream_close(fastOut);
+                }
+            }
+        }
         AAudioStreamBuilder_delete(b);
         if (r != AAUDIO_OK || !outStream_) {
             std::lock_guard<std::mutex> lk(st.telMutex);

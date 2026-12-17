@@ -24,14 +24,47 @@ public:
             st.tel.mmapApiAvailable = (testApi.isMMapUsed != nullptr);
         }
 
-        if (testApi.setMMapPolicy && cfg.mmapPolicy >= 1 && cfg.mmapPolicy <= 3) {
-            testApi.setMMapPolicy(cfg.mmapPolicy);
+        int effectiveMmap = cfg.mmapPolicy;
+        if (testApi.mmapServiceDead.load(std::memory_order_relaxed) && effectiveMmap == 2) {
+            effectiveMmap = 1; // NEVER — avoid 25s media.aaudio binder timeout!
+        }
+        if (testApi.setMMapPolicy && effectiveMmap >= 1 && effectiveMmap <= 3) {
+            testApi.setMMapPolicy(effectiveMmap);
         }
 
+        const int64_t tOut0 = nowMonoNs();
         outStream_ = openOneStream(AAUDIO_DIRECTION_OUTPUT, cfg.outDeviceId, cfg.sampleRate,
                                    cfg.outChannels, cfg.format, cfg.inputPreset, cfg.outputUsage,
-                                   cfg.perfMode, cfg.sharingMode,
+                                   cfg.perfMode, cfg.sharingMode, false,
                                    &AAudioBackend::outCallback, this);
+        if (outStream_ && effectiveMmap == 2 && (nowMonoNs() - tOut0) > 3000000000LL) {
+            if (!testApi.isMMapUsed || !testApi.isMMapUsed(outStream_)) {
+                KLOGW("media.aaudio binder timed out -> latching MMAP_NEVER for instant opens!");
+                testApi.mmapServiceDead.store(true, std::memory_order_relaxed);
+                if (testApi.setMMapPolicy) testApi.setMMapPolicy(1);
+            }
+        }
+        // DUDU7 / Unisoc FAST unlock: if LOW_LATENCY was downgraded to NONE because HAL lacks RAW (0x100),
+        // retry with AAUDIO_SESSION_ID_ALLOCATE so AAudio drops RAW and requests pure AUDIO_OUTPUT_FLAG_FAST (0x4)!
+        if (outStream_ && cfg.perfMode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+            && AAudioStream_getPerformanceMode(outStream_) != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
+            KLOGI("AAudio OUT denied FAST (likely RAW mismatch) -> retrying with SESSION_ID_ALLOCATE (pure FAST)...");
+            AAudioStream* fastOut = openOneStream(AAUDIO_DIRECTION_OUTPUT, cfg.outDeviceId, cfg.sampleRate,
+                                                  cfg.outChannels, cfg.format, cfg.inputPreset, cfg.outputUsage,
+                                                  cfg.perfMode, cfg.sharingMode, true,
+                                                  &AAudioBackend::outCallback, this);
+            if (fastOut) {
+                if (AAudioStream_getPerformanceMode(fastOut) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+                    || AAudioStream_getFramesPerBurst(fastOut) < AAudioStream_getFramesPerBurst(outStream_)) {
+                    KLOGI("AAudio OUT pure-FAST succeeded! perf=%d burst=%d",
+                          AAudioStream_getPerformanceMode(fastOut), AAudioStream_getFramesPerBurst(fastOut));
+                    AAudioStream_close(outStream_);
+                    outStream_ = fastOut;
+                } else {
+                    AAudioStream_close(fastOut);
+                }
+            }
+        }
         if (!outStream_) {
             std::lock_guard<std::mutex> lk(st.telMutex);
             st.tel.errorMsg = "AAudio output open failed: " + lastErr_;
@@ -46,17 +79,43 @@ public:
             AAudioStream_setBufferSizeInFrames(outStream_, reqBuf);
         }
 
-        const int inRateReq = (cfg.sampleRate == 0 && cfg.topology == TOPO_FULL_DUPLEX) ? outRate : cfg.sampleRate;
+        // Allow explicit input-only rate via negative sampleRate (e.g. -32000 => native output + 32k input to test Unisoc NR off!)
+        const int reqOutRate = (cfg.sampleRate > 0) ? cfg.sampleRate : 0;
+        const int inRateReq = (cfg.sampleRate < 0) ? (-cfg.sampleRate)
+            : ((cfg.sampleRate == 0 && cfg.topology == TOPO_FULL_DUPLEX) ? outRate : reqOutRate);
         AAudioStream_dataCallback inCb = (cfg.topology == TOPO_FULL_DUPLEX) ? nullptr : &AAudioBackend::inCallback;
         inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, inRateReq,
                                   cfg.inChannels, cfg.format, cfg.inputPreset, cfg.outputUsage,
-                                  cfg.perfMode, cfg.sharingMode,
+                                  cfg.perfMode, cfg.sharingMode, false,
                                   inCb, this);
         if (!inStream_) {
             inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, AAUDIO_UNSPECIFIED,
                                       AAUDIO_UNSPECIFIED, cfg.format, cfg.inputPreset, cfg.outputUsage,
-                                      cfg.perfMode, cfg.sharingMode,
+                                      cfg.perfMode, cfg.sharingMode, false,
                                       inCb, this);
+        }
+        // DUDU7 / Unisoc FAST-IN unlock: if LOW_LATENCY was denied because HAL recognition input has FAST (0x1)
+        // without RAW (0x4) and PCM_16_BIT only, retry with SESSION_ID_ALLOCATE + PCM_I16 + 48kHz (or inRateReq)!
+        if (inStream_ && cfg.perfMode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+            && AAudioStream_getPerformanceMode(inStream_) != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
+            int tryInRate = (inRateReq > 0) ? inRateReq : 48000;
+            KLOGI("AAudio IN denied FAST (likely RAW mismatch) -> retrying with SESSION_ID_ALLOCATE + I16 @ %d Hz...", tryInRate);
+            AAudioStream* fastIn = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, tryInRate,
+                                                 cfg.inChannels, AAUDIO_FORMAT_PCM_I16, cfg.inputPreset, cfg.outputUsage,
+                                                 cfg.perfMode, cfg.sharingMode, true,
+                                                 inCb, this);
+            if (fastIn) {
+                if (AAudioStream_getPerformanceMode(fastIn) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+                    || AAudioStream_getSampleRate(fastIn) > AAudioStream_getSampleRate(inStream_)) {
+                    KLOGI("AAudio IN pure-FAST succeeded! perf=%d rate=%d burst=%d",
+                          AAudioStream_getPerformanceMode(fastIn), AAudioStream_getSampleRate(fastIn),
+                          AAudioStream_getFramesPerBurst(fastIn));
+                    AAudioStream_close(inStream_);
+                    inStream_ = fastIn;
+                } else {
+                    AAudioStream_close(fastIn);
+                }
+            }
         }
         if (!inStream_) {
             std::lock_guard<std::mutex> lk(st.telMutex);
@@ -85,14 +144,14 @@ public:
                 std::lock_guard<std::mutex> lk(st.telMutex);
                 st.tel.backendName = "AAudio (Dual-CB, auto-fallback)";
             }
-            inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, AAUDIO_UNSPECIFIED,
-                                      cfg.inChannels, cfg.format, cfg.inputPreset, cfg.outputUsage,
-                                      cfg.perfMode, cfg.sharingMode,
+            inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, (inRateReq > 0 ? inRateReq : 48000),
+                                      cfg.inChannels, AAUDIO_FORMAT_PCM_I16, cfg.inputPreset, cfg.outputUsage,
+                                      cfg.perfMode, cfg.sharingMode, true,
                                       &AAudioBackend::inCallback, this);
             if (!inStream_) {
                 inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, AAUDIO_UNSPECIFIED,
                                           AAUDIO_UNSPECIFIED, cfg.format, cfg.inputPreset, cfg.outputUsage,
-                                          cfg.perfMode, cfg.sharingMode,
+                                          cfg.perfMode, cfg.sharingMode, false,
                                           &AAudioBackend::inCallback, this);
             }
             if (!inStream_) {
@@ -244,7 +303,7 @@ public:
 private:
     AAudioStream* openOneStream(aaudio_direction_t dir, int deviceId, int rate, int ch,
                                 int fmt, int preset, int usage, int perfMode, int sharingMode,
-                                AAudioStream_dataCallback cb, void* user) {
+                                bool allocSessionId, AAudioStream_dataCallback cb, void* user) {
         AAudioStreamBuilder* b = nullptr;
         aaudio_result_t r = AAudio_createStreamBuilder(&b);
         if (r != AAUDIO_OK || !b) {
@@ -258,7 +317,10 @@ private:
         AAudioStreamBuilder_setFormat(b, fmt);
         if (ch > 0) AAudioStreamBuilder_setChannelCount(b, ch);
         if (rate > 0) AAudioStreamBuilder_setSampleRate(b, rate);
-        // CRITICAL: DO NOT set sessionId (keeps RAW flag!) and DO NOT set framesPerDataCallback!
+        // When HAL declares FAST without RAW (like DUDU7/Unisoc!), SESSION_ID_ALLOCATE drops RAW so FAST is granted!
+        if (allocSessionId) {
+            AAudioStreamBuilder_setSessionId(b, AAUDIO_SESSION_ID_ALLOCATE);
+        }
         if (dir == AAUDIO_DIRECTION_OUTPUT) {
             AAudioStreamBuilder_setUsage(b, usage);
             AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MUSIC);

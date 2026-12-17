@@ -239,6 +239,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             activeConfig.nativeRate = parseIntProp(am, AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE, 48000);
             activeConfig.nativeBurst = parseIntProp(am, AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER, 192);
         }
+        if (!AudioDiagnostics.hasMediaAAudioService()) {
+            activeConfig.mmapPolicy = EngineConfig.MMAP_NEVER;
+        }
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
@@ -253,6 +256,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         refreshDevicesAndUsb();
         refreshDiagnostics();
         handleUsbIntent(getIntent());
+        handleAutorunIntent(getIntent());
     }
 
     @Override
@@ -260,6 +264,21 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         super.onNewIntent(intent);
         setIntent(intent);
         handleUsbIntent(intent);
+        handleAutorunIntent(intent);
+    }
+
+    private void handleAutorunIntent(Intent intent) {
+        if (intent == null) return;
+        String mode = intent.getStringExtra("autorun");
+        if (mode == null || mode.isEmpty()) return;
+        intent.removeExtra("autorun");
+        if ("sweep_full".equals(mode)) {
+            mainHandler.postDelayed(() -> { selectTab(2); startSweep(true); }, 600);
+        } else if ("sweep_quick".equals(mode)) {
+            mainHandler.postDelayed(() -> { selectTab(2); startSweep(false); }, 600);
+        } else if ("single".equals(mode)) {
+            mainHandler.postDelayed(() -> { selectTab(2); runSingleTestAsync(); }, 600);
+        }
     }
 
     private void handleUsbIntent(Intent intent) {

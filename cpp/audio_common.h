@@ -614,6 +614,7 @@ struct AAudioTestingApi {
     aaudio_policy_t (*getMMapPolicy)() = nullptr;
     bool (*isMMapUsed)(AAudioStream*) = nullptr;
     bool loaded = false;
+    std::atomic<bool> mmapServiceDead{false};
 
     static AAudioTestingApi& get() {
         static AAudioTestingApi inst;

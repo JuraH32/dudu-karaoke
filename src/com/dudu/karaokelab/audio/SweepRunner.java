@@ -112,6 +112,8 @@ public class SweepRunner {
         AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
         int nativeRate = parseIntProp(am, AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE, 48000);
         int nativeBurst = parseIntProp(am, AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER, 192);
+        boolean hasMmapSvc = AudioDiagnostics.hasMediaAAudioService();
+        Log.i(TAG, "Sweep init: nativeRate=" + nativeRate + " nativeBurst=" + nativeBurst + " hasMediaAAudio=" + hasMmapSvc);
 
         int builtinMicId = 0, usbMicId = 0, usbOutId = 0;
         for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
@@ -155,7 +157,7 @@ public class SweepRunner {
         base.topology = EngineConfig.TOPO_DUAL_CALLBACK;
         base.perfMode = EngineConfig.PERF_LOW_LATENCY;
         base.sharingMode = EngineConfig.SHARING_SHARED;
-        base.mmapPolicy = EngineConfig.MMAP_AUTO;
+        base.mmapPolicy = hasMmapSvc ? EngineConfig.MMAP_AUTO : EngineConfig.MMAP_NEVER;
         base.inputPreset = EngineConfig.PRESET_VOICE_RECOGNITION;
         base.outputUsage = EngineConfig.USAGE_GAME;
         base.sampleRate = 0;
@@ -170,9 +172,9 @@ public class SweepRunner {
 
         boolean dspNeutralApplied = false;
         try {
-            // ===== STAGE A: Backends (plus EARLY Direct USB UAC E2 right after A1!) =====
+            // ===== STAGE A: Backends (plus EARLY Direct USB UAC E2 & PCM_I16 FAST input check!) =====
             List<SweepSpec> stageA = new ArrayList<>();
-            stageA.add(new SweepSpec("A1", "A", "AAudio LL Shared (MMAP auto)", base.copy(), false, false, false));
+            stageA.add(new SweepSpec("A1", "A", "AAudio LL Shared FLOAT", base.copy(), false, false, false));
 
             if (hasUsbPerm) {
                 EngineConfig e2 = base.copy();
@@ -183,17 +185,23 @@ public class SweepRunner {
                 stageA.add(new SweepSpec("E2", "E", "Direct USB UAC (usbfs) → Car Spk", e2, true, false, false));
             }
 
-            EngineConfig a2 = base.copy(); a2.sharingMode = EngineConfig.SHARING_EXCLUSIVE;
-            stageA.add(new SweepSpec("A2", "A", "AAudio LL Exclusive (MMAP auto)", a2, false, false, false));
+            EngineConfig a1b = base.copy(); a1b.bufferBursts = 1;
+            stageA.add(new SweepSpec("A1b", "A", "AAudio LL 1x burst (min buf)", a1b, false, false, false));
 
-            EngineConfig a3 = base.copy(); a3.mmapPolicy = EngineConfig.MMAP_NEVER;
-            stageA.add(new SweepSpec("A3", "A", "AAudio LL Legacy (MMAP NEVER)", a3, false, false, false));
+            EngineConfig a2 = base.copy(); a2.format = EngineConfig.FORMAT_I16; a2.sampleRate = -48000; a2.inputPreset = EngineConfig.PRESET_VOICE_RECOGNITION;
+            stageA.add(new SweepSpec("A2", "A", "AAudio 96k/48k I16 (FAST-in)", a2, false, false, false));
 
-            EngineConfig a5 = base.copy(); a5.backend = EngineConfig.BACKEND_OPENSL;
-            stageA.add(new SweepSpec("A5", "A", "OpenSL ES Fast (native burst)", a5, false, false, false));
+            EngineConfig a3 = base.copy(); a3.format = EngineConfig.FORMAT_I16; a3.sampleRate = -48000; a3.inputPreset = EngineConfig.PRESET_UNPROCESSED;
+            stageA.add(new SweepSpec("A3", "A", "AAudio 96k/48k I16 UNPROC", a3, false, false, false));
 
-            EngineConfig a6 = base.copy(); a6.backend = EngineConfig.BACKEND_JAVA_FAST;
-            stageA.add(new SweepSpec("A6", "A", "Java AudioTrack LL + AudioRecord", a6, false, false, false));
+            EngineConfig a3b = base.copy(); a3b.format = EngineConfig.FORMAT_I16; a3b.sampleRate = -32000; a3b.inputPreset = EngineConfig.PRESET_UNPROCESSED;
+            stageA.add(new SweepSpec("A3b", "A", "AAudio 96k/32k I16 (NR=off)", a3b, false, false, false));
+
+            EngineConfig a5 = base.copy(); a5.backend = EngineConfig.BACKEND_OPENSL; a5.inputPreset = EngineConfig.PRESET_VOICE_RECOGNITION;
+            stageA.add(new SweepSpec("A5", "A", "OpenSL Fast (96k/48k I16)", a5, false, false, false));
+
+            EngineConfig a6 = base.copy(); a6.backend = EngineConfig.BACKEND_JAVA_FAST; a6.inputPreset = EngineConfig.PRESET_VOICE_RECOGNITION;
+            stageA.add(new SweepSpec("A6", "A", "Java LL 96k/48k (no RAW!)", a6, false, false, false));
 
             if (full) {
                 EngineConfig a4 = base.copy(); a4.perfMode = EngineConfig.PERF_NONE; a4.mmapPolicy = EngineConfig.MMAP_NEVER;
@@ -289,8 +297,10 @@ public class SweepRunner {
                 stageD.add(new SweepSpec("D3", "D", "Stereo Input (HAL mask match)", d3, false, false, false));
                 EngineConfig d4 = bestSoFar.copy(); d4.sampleRate = 48000;
                 stageD.add(new SweepSpec("D4", "D", "Forced 48000 Hz", d4, false, false, false));
-                EngineConfig d5 = bestSoFar.copy(); d5.sampleRate = 44100;
-                stageD.add(new SweepSpec("D5", "D", "Forced 44100 Hz (resampler check)", d5, false, false, false));
+                EngineConfig d5 = bestSoFar.copy(); d5.sampleRate = -32000; d5.format = EngineConfig.FORMAT_I16;
+                stageD.add(new SweepSpec("D5", "D", "32kHz In / Native Out (NR=off)", d5, false, false, false));
+                EngineConfig d6 = bestSoFar.copy(); d6.sampleRate = -16000; d6.format = EngineConfig.FORMAT_I16;
+                stageD.add(new SweepSpec("D6", "D", "16kHz In / Native Out (NR=off)", d6, false, false, false));
 
                 List<SweepRow> rowsD = new ArrayList<>();
                 for (SweepSpec sp : stageD) {

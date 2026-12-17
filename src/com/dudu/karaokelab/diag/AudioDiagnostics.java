@@ -26,6 +26,26 @@ import java.util.List;
 
 public class AudioDiagnostics {
 
+    /** Non-blocking check for media.aaudio binder service (avoids 25s hang on devices without MMAP!). */
+    public static boolean hasMediaAAudioService() {
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            Object b = sm.getMethod("checkService", String.class).invoke(null, "media.aaudio");
+            return b != null;
+        } catch (Throwable t) {
+            // Fallback: check aaudio.mmap_policy property
+            try {
+                Process p = Runtime.getRuntime().exec(new String[] { "getprop", "aaudio.mmap_policy" });
+                BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                String v = br.readLine();
+                br.close();
+                return "2".equals(v) || "3".equals(v);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
     public static final String ADB_COMMANDS =
         "# Run on Mac while Karaoke Lab is streaming (captures Unisoc HAL + AudioFlinger + AK7739):\n" +
         "adb shell dumpsys media.audio_flinger > af.txt\n" +
