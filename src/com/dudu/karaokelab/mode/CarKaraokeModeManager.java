@@ -86,7 +86,7 @@ public class CarKaraokeModeManager {
     public boolean isPauseVisualizerEnabled() { return prefs.getBoolean(KEY_PAUSE_VIS, true); }
     public void setPauseVisualizerEnabled(boolean v) { prefs.edit().putBoolean(KEY_PAUSE_VIS, v).apply(); }
 
-    public boolean isPauseHotwordEnabled() { return prefs.getBoolean(KEY_PAUSE_HOTWORD, true); }
+    public boolean isPauseHotwordEnabled() { return prefs.getBoolean(KEY_PAUSE_HOTWORD, false); }
     public void setPauseHotwordEnabled(boolean v) { prefs.edit().putBoolean(KEY_PAUSE_HOTWORD, v).apply(); }
 
     public boolean hasWriteSecureSettings() {
