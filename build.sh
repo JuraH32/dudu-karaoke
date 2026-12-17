@@ -14,7 +14,7 @@ mkdir -p "$BUILD"/{gen,classes,dex,res_flat,out,jniLibs/arm64-v8a,jniLibs/armeab
 
 echo "[1/6] Compiling native C++17 libkaraokelab.so (arm64-v8a)..."
 "$TOOLCHAIN/aarch64-linux-android33-clang++" \
-  -std=c++17 -O3 -fPIC -shared -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
+  -std=c++17 -O3 -fPIC -shared -static-libstdc++ -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
   "$ROOT/cpp/engine_aaudio.cpp" \
   "$ROOT/cpp/engine_opensl.cpp" \
   "$ROOT/cpp/engine_usb_uac.cpp" \
@@ -24,7 +24,7 @@ echo "[1/6] Compiling native C++17 libkaraokelab.so (arm64-v8a)..."
 
 echo "[2/6] Compiling native C++17 libkaraokelab.so (armeabi-v7a)..."
 "$TOOLCHAIN/armv7a-linux-androideabi33-clang++" \
-  -std=c++17 -O3 -fPIC -shared -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
+  -std=c++17 -O3 -fPIC -shared -static-libstdc++ -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
   "$ROOT/cpp/engine_aaudio.cpp" \
   "$ROOT/cpp/engine_opensl.cpp" \
   "$ROOT/cpp/engine_usb_uac.cpp" \
