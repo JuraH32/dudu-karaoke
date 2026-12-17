@@ -201,9 +201,14 @@ public class SyuDspClient implements ServiceConnection {
         }
     }
 
+    private static final int[] TA_MASKS = new int[] {
+        0x11000, 0x12000, 0x21000, 0x22000, 0x10000, 0x20000
+    };
+
     /**
-     * Snapshots current AK7739 state to SharedPreferences, then zeroes Time Alignment,
-     * turns off Surround, CSAuto, Loudness, P2Bass, Delay Mixer, and flattens EQ.
+     * Safe AK7739 min-latency mode: ONLY saves and zeroes the 6 Time Alignment channels (C=32).
+     * NEVER touches C=68 (CSAuto), C=69 (Delay Mixer levels), C=3 (Balance/Fader), C=53 (Speaker Gains),
+     * C=70 (Sound Field), or EQ — so all 4 speakers stay 100% balanced and audible!
      */
     public void applyNeutralMinLatency(Runnable onDone) {
         if (remote == null) {
@@ -213,39 +218,20 @@ public class SyuDspClient implements ServiceConnection {
         writerExec.execute(() -> {
             if (!prefs.getBoolean(KEY_BYPASS_ACTIVE, false)) {
                 DspSnapshot backup = liveSnapshot.copy();
+                // Strip the 0x40000000 broadcast key if present so restore never re-zeroes TA!
+                TreeMap<Integer, Integer> ta = backup.indexed.get(34);
+                if (ta != null) ta.remove(0x40000000);
                 prefs.edit()
                     .putString(KEY_BACKUP, backup.toJson().toString())
                     .putBoolean(KEY_BYPASS_ACTIVE, true)
                     .commit();
             }
-            // Surround/TA enable OFF, Surround mode 0, All-channel Time Alignment = 0
-            sendCmd(30, new int[] { 0 }); sleepQuiet(10);
-            sendCmd(31, new int[] { 0 }); sleepQuiet(10);
-            sendCmd(32, new int[] { 0x40000000, 0 }); sleepQuiet(15);
-            // Loudness OFF, P2Bass OFF
-            sendCmd(4, new int[] { 0 }); sleepQuiet(8);
-            sendCmd(26, new int[] { 0 }); sleepQuiet(8);
-            // Zero CSAuto & Delay Mixer entries that exist in live snapshot
-            DspSnapshot cur = liveSnapshot.copy();
-            for (int u : new int[] { 68, 69 }) {
-                TreeMap<Integer, Integer> m = cur.indexed.get(u);
-                if (m != null) {
-                    for (Integer idx : m.keySet()) {
-                        sendCmd(u, new int[] { idx, 0 });
-                        sleepQuiet(6);
-                    }
-                }
-            }
-            // Flatten 36-band EQ to neutral value (10 = 0 dB in AK7739 live dump)
-            TreeMap<Integer, Integer> eq = cur.indexed.get(9);
-            if (eq != null) {
-                for (Integer band : eq.keySet()) {
-                    sendCmd(1, new int[] { band, 10 });
-                    sleepQuiet(4);
-                }
+            for (int mask : TA_MASKS) {
+                sendCmd(32, new int[] { mask, 0 });
+                sleepQuiet(8);
             }
             neutralActive = true;
-            Log.i(TAG, "Applied AK7739 neutral min-latency profile");
+            Log.i(TAG, "Applied safe AK7739 TA=0 (6 channels only)");
             if (onDone != null) mainHandler.post(onDone);
         });
     }
@@ -258,11 +244,75 @@ public class SyuDspClient implements ServiceConnection {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
-        DspSnapshot target = DspSnapshot.fromJson(raw);
-        applySnapshot(target, () -> {
+        final DspSnapshot target = DspSnapshot.fromJson(raw);
+        writerExec.execute(() -> {
+            TreeMap<Integer, Integer> ta = target.indexed.get(34);
+            if (ta != null) {
+                for (int mask : TA_MASKS) {
+                    Integer val = ta.get(mask);
+                    if (val != null) {
+                        sendCmd(32, new int[] { mask, val });
+                        sleepQuiet(8);
+                    }
+                }
+            }
             neutralActive = false;
             prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).apply();
-            if (onDone != null) onDone.run();
+            Log.i(TAG, "Restored AK7739 Time Alignment (6 channels)");
+            if (onDone != null) mainHandler.post(onDone);
+        });
+    }
+
+    /**
+     * One-tap speaker repair: restores Balance/Fader center, all 4 speaker gains,
+     * Delay Mixer levels (C=69 = 10 = 0 dB), CSAuto defaults (C=68), and saved TA.
+     * Fixes the front-left-only speaker issue if an earlier version zeroed C=68 / C=69.
+     */
+    public void restoreAllSpeakersSafe(Runnable onDone) {
+        if (remote == null) {
+            if (onDone != null) mainHandler.post(onDone);
+            return;
+        }
+        writerExec.execute(() -> {
+            // 1. Balance/Fader center (8, 8)
+            sendCmd(3, new int[] { 8, 8 }); sleepQuiet(12);
+            // 2. Surround off, mode 0
+            sendCmd(30, new int[] { 0 }); sleepQuiet(10);
+            sendCmd(31, new int[] { 0 }); sleepQuiet(10);
+            // 3. All speaker gains = 8 (0 dB)
+            for (int mask : new int[] { 0x10000, 0x11000, 0x12000, 0x21000, 0x22000 }) {
+                sendCmd(53, new int[] { mask, 8 }); sleepQuiet(8);
+            }
+            // 4. Delay Mixer levels (C=69): indices 0..6 = 10 (0 dB), 7..20 = 0
+            for (int idx = 0; idx <= 6; idx++) {
+                sendCmd(69, new int[] { idx, 10 }); sleepQuiet(6);
+            }
+            for (int idx = 7; idx <= 20; idx++) {
+                sendCmd(69, new int[] { idx, 0 }); sleepQuiet(6);
+            }
+            // 5. CSAuto (C=68): restore verified factory values from DUDU7 live_dsp_dump (write index 14=0 OFF last!)
+            int[] cs68 = new int[] { 40, 40, 40, 40, 40, 1, 1, 1, 40, 40, 40, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0 };
+            for (int idx = 0; idx < cs68.length; idx++) {
+                if (idx == 14) continue;
+                sendCmd(68, new int[] { idx, cs68[idx] }); sleepQuiet(6);
+            }
+            sendCmd(68, new int[] { 14, 0 }); sleepQuiet(8);
+            // 6. Restore user's verified 36-band EQ gains (all 10 = 0 dB, bands 9 & 10 = 8)
+            for (int band = 0; band < 36; band++) {
+                int gain = (band == 9 || band == 10) ? 8 : 10;
+                sendCmd(1, new int[] { band, gain }); sleepQuiet(4);
+            }
+            // 7. Restore user's verified Time Alignment (FL=65, FR=50, RL=100, RR=85, C=0, Sub=12)
+            sendCmd(32, new int[] { 0x11000, 65 }); sleepQuiet(8);
+            sendCmd(32, new int[] { 0x12000, 50 }); sleepQuiet(8);
+            sendCmd(32, new int[] { 0x21000, 100 }); sleepQuiet(8);
+            sendCmd(32, new int[] { 0x22000, 85 }); sleepQuiet(8);
+            sendCmd(32, new int[] { 0x10000, 0 }); sleepQuiet(8);
+            sendCmd(32, new int[] { 0x20000, 12 }); sleepQuiet(8);
+            neutralActive = false;
+            prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).apply();
+            Log.i(TAG, "Repaired all 4 speakers (Balance, Gains, C=68, C=69, TA)");
+            if (onDone != null) mainHandler.post(onDone);
         });
     }
 

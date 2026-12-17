@@ -107,6 +107,7 @@ public class AudioDiagnostics {
             feats.put("usb_host", pm.hasSystemFeature(PackageManager.FEATURE_USB_HOST));
             feats.put("automotive", pm.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE));
             feats.put("aaudio_mmap_dlsym", NativeAudioEngine.nativeHasMMapApi());
+            feats.put("aaudio_mmap_service", hasMediaAAudioService());
             root.put("features", feats);
 
             JSONObject props = new JSONObject();
@@ -254,11 +255,17 @@ public class AudioDiagnostics {
                   .append("LOW_LATENCY=").append(f.optBoolean("low_latency"))
                   .append("  PRO_AUDIO=").append(f.optBoolean("pro_audio"))
                   .append("  USB_HOST=").append(f.optBoolean("usb_host"))
-                  .append("  MMAP_DLSYM=").append(f.optBoolean("aaudio_mmap_dlsym")).append("\n")
+                  .append("  MMAP_SVC=").append(f.optBoolean("aaudio_mmap_service")).append("\n")
                   .append("Native Rate=").append(am.optString("output_sample_rate"))
                   .append(" Hz   FramesPerBurst=").append(am.optString("output_frames_per_buffer"))
                   .append("   UNPROCESSED=").append(am.optString("support_unprocessed"))
-                  .append("   Mode=").append(am.optInt("mode")).append("\n\n");
+                  .append("   Mode=").append(am.optInt("mode")).append("\n");
+                JSONArray actRec = j.optJSONArray("active_recordings");
+                if (actRec != null && actRec.length() > 0) {
+                    sb.append("ACTIVE BG RECORDERS (").append(actRec.length()).append("): ").append(actRec.toString())
+                      .append("\n  -> WARNING: Background mic client (e.g. Hey Google hotword) can lock Built-In Mic to 16 kHz / ~95 ms! Use USB mic or disable Hey Google.\n");
+                }
+                sb.append("\n");
             }
             JSONArray ins = j.optJSONArray("input_devices");
             if (ins != null) {

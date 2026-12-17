@@ -278,6 +278,16 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             mainHandler.postDelayed(() -> { selectTab(2); startSweep(false); }, 600);
         } else if ("single".equals(mode)) {
             mainHandler.postDelayed(() -> { selectTab(2); runSingleTestAsync(); }, 600);
+        } else if ("repair_speakers".equals(mode)) {
+            mainHandler.postDelayed(() -> {
+                selectTab(3);
+                if (dspClient != null && dspClient.isConnected()) {
+                    dspClient.restoreAllSpeakersSafe(() -> {
+                        toast("All 4 speakers repaired (Balance, Gains, C=68, C=69, TA)!");
+                        refreshDiagnostics();
+                    });
+                }
+            }, 900);
         }
     }
 
@@ -801,7 +811,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         left.addView(UiKit.segmentedRow(this, "OUTPUT BUFFER BURSTS / MIN-FILL RING MARGIN",
             new String[] { "1×b / 0.5ms", "2×b / 1ms", "2×b / 2ms", "4×b / 4ms" },
             new int[] { 10, 21, 22, 44 },
-            21, v -> {
+            10, v -> {
                 activeConfig.bufferBursts = v / 10;
                 activeConfig.ringMarginMs = (v % 10 == 0) ? 0.5f : (float) (v % 10);
             }));
@@ -1067,9 +1077,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             else toast("com.syu.ms not connected");
         });
 
-        Button restBtn = UiKit.pillButton(this, "AK7739 Restore", UiKit.PANEL_ALT, UiKit.GREEN);
+        Button restBtn = UiKit.pillButton(this, "Repair 4 Speakers", UiKit.GREEN, UiKit.BG);
         restBtn.setOnClickListener(v -> {
-            if (dspClient.isConnected()) dspClient.restoreBackup(() -> { toast("AK7739 DSP restored"); refreshDiagnostics(); });
+            if (dspClient.isConnected()) dspClient.restoreAllSpeakersSafe(() -> { toast("All 4 speakers repaired!"); refreshDiagnostics(); });
             else toast("com.syu.ms not connected");
         });
 
@@ -1731,13 +1741,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 JSONObject f = j.optJSONObject("features");
                 JSONObject am = j.optJSONObject("audio_manager");
                 if (f != null && am != null) {
+                    org.json.JSONArray actRec = j.optJSONArray("active_recordings");
+                    int bgRec = actRec != null ? actRec.length() : 0;
                     diagChipsTv.setText(String.format(Locale.US,
-                        "LOW_LATENCY:%s  PRO:%s  UNPROC:%s  USB_HOST:%s  MMAP_API:%s  |  Native: %s Hz / %s frames",
+                        "LOW_LATENCY:%s  MMAP_SVC:%s  BG_MIC:%d  USB_HOST:%s  |  Native: %s Hz / %s fr",
                         f.optBoolean("low_latency") ? "YES" : "NO",
-                        f.optBoolean("pro_audio") ? "YES" : "NO",
-                        am.optString("support_unprocessed", "?"),
+                        f.optBoolean("aaudio_mmap_service") ? "YES" : "NO",
+                        bgRec,
                         f.optBoolean("usb_host") ? "YES" : "NO",
-                        f.optBoolean("aaudio_mmap_dlsym") ? "YES" : "NO",
                         am.optString("output_sample_rate", "?"),
                         am.optString("output_frames_per_buffer", "?")));
                 }

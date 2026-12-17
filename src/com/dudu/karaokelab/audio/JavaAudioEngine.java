@@ -112,7 +112,9 @@ public class JavaAudioEngine {
                 .build();
 
             if (c.bufferBursts > 0) {
-                int reqFrames = Math.min(track.getBufferCapacityInFrames(), c.bufferBursts * outBurst);
+                // Never shrink below NormalMixer's natural tick (e.g. 1920 frames on DUDU7) or AudioTrack underruns!
+                int minSafe = Math.max(outBurst * 2, track.getBufferCapacityInFrames() / 4);
+                int reqFrames = Math.min(track.getBufferCapacityInFrames(), Math.max(minSafe, c.bufferBursts * outBurst));
                 if (reqFrames > 0) track.setBufferSizeInFrames(reqFrames);
             }
             if (c.outDeviceId > 0) {

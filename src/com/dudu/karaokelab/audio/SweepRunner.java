@@ -180,9 +180,10 @@ public class SweepRunner {
                 EngineConfig e2 = base.copy();
                 e2.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
                 e2.sharingMode = EngineConfig.SHARING_EXCLUSIVE;
+                e2.bufferBursts = 1; // 57 ms output + ~3 ms USB UAC input = ~63 ms!
                 e2.usbReapInCallback = true;
                 e2.inDeviceLabel = "Direct USB UAC";
-                stageA.add(new SweepSpec("E2", "E", "Direct USB UAC (usbfs) → Car Spk", e2, true, false, false));
+                stageA.add(new SweepSpec("E2", "E", "Direct USB UAC (1×b) → Car Spk", e2, true, false, false));
             }
 
             EngineConfig a1b = base.copy(); a1b.bufferBursts = 1;
