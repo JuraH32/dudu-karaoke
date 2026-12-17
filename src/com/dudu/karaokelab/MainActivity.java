@@ -122,6 +122,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private TextView liveDoctorTv;
     private TextView carModeStatusTv;
     private Button carModeToggleBtn;
+    private Button fastMixerBtn;
+    private volatile boolean fastMixerWatcherActive = false;
     private VuMeterView vuMeterView;
     private TextView liveGateHowlTv;
     private Button musicFriendlyBtn;
@@ -411,6 +413,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         KaraokeService.setActionListener(null);
         KaraokeService.stop(this);
         if (sweepRunner != null) sweepRunner.cancel();
+        fastMixerWatcherActive = false;
         stopAndCloseAllEngines();
         if (carMode != null) {
             carMode.exit(this, null);
@@ -622,6 +625,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         carModeStatusTv = UiKit.mono(this, "CAR MODE: STANDBY", 10, UiKit.SUBTEXT);
         carModeStatusTv.setPadding(0, UiKit.dp(this, 4), 0, UiKit.dp(this, 2));
         col1.addView(carModeStatusTv);
+
+        fastMixerBtn = UiKit.pillButton(this, "Unlock FastMixer (~59ms)", UiKit.AMBER, UiKit.BG);
+        fastMixerBtn.setTextSize(13);
+        LinearLayout.LayoutParams fmlp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(this, 42));
+        fmlp.topMargin = UiKit.dp(this, 4);
+        fastMixerBtn.setLayoutParams(fmlp);
+        fastMixerBtn.setOnClickListener(v -> onUnlockFastMixerClicked());
+        col1.addView(fastMixerBtn);
 
         Button quickRetestBtn = UiKit.pillButton(this, "Quick Latency Test (2s)", UiKit.PANEL_ALT, UiKit.CYAN);
         LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
@@ -1420,6 +1432,135 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             akBypassBtn.setBackground(UiKit.roundedBg(this, n ? UiKit.AMBER : UiKit.PANEL_ALT, 0, 10));
             akBypassBtn.setTextColor(n ? UiKit.BG : UiKit.TEXT);
         }
+        if (fastMixerBtn != null) {
+            String rawTel = (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST)
+                ? javaEngine.getTelemetryJson() : NativeAudioEngine.nativeGetTelemetryJson();
+            Boolean fast = CarKaraokeModeManager.isFastMixerGranted(rawTel);
+            if (Boolean.TRUE.equals(fast)) {
+                fastMixerBtn.setText("FastMixer: LOCKED ON (~59ms)");
+                fastMixerBtn.setBackground(UiKit.roundedBg(this, UiKit.GREEN, 0, 10));
+                fastMixerBtn.setTextColor(UiKit.BG);
+            } else if (fastMixerWatcherActive) {
+                fastMixerBtn.setText("Watching for FastMixer...");
+                fastMixerBtn.setBackground(UiKit.roundedBg(this, UiKit.CYAN, 0, 10));
+                fastMixerBtn.setTextColor(UiKit.BG);
+            } else {
+                fastMixerBtn.setText("Unlock FastMixer (~59ms)");
+                fastMixerBtn.setBackground(UiKit.roundedBg(this, UiKit.AMBER, 0, 10));
+                fastMixerBtn.setTextColor(UiKit.BG);
+            }
+        }
+    }
+
+    private void onUnlockFastMixerClicked() {
+        if (sweepActive) { toast("Wait for sweep to finish"); return; }
+        String rawTel = (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST)
+            ? javaEngine.getTelemetryJson() : NativeAudioEngine.nativeGetTelemetryJson();
+        if (engineOpen && Boolean.TRUE.equals(CarKaraokeModeManager.isFastMixerGranted(rawTel))) {
+            toast("FastMixer (F1) is already locked ON (~59 ms)!");
+            refreshCarModeUi();
+            return;
+        }
+        // Prefer Direct USB UAC if a permitted USB mic is attached so the caught FastMixer stream is immediately ready!
+        UsbDevice u = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
+        if (u != null && usbHelper.hasPermission(u)) {
+            activeConfig.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
+            activeConfig.bufferBursts = 1; // auto-clamps to 2x (10ms, 0 xruns) on 5ms FastMixer
+        }
+
+        new AlertDialog.Builder(this)
+            .setTitle("Unlock FastMixer (~107 ms → ~59 ms)")
+            .setMessage("DuduOS Launcher's Session-0 Visualizer blocks FastMixer when a stream first opens.\n\n"
+                + "1. Tap 'Open DuduOS App Info' below\n"
+                + "2. Tap 'Force stop' → OK\n"
+                + "3. Karaoke Lab will automatically catch FastMixer (F1) within 0.3s before DuduOS restarts, "
+                + "and keep it locked ON while DuduOS & ambient lights continue working!\n\n"
+                + "(Also broadcasts com.dudu.karaokelab.ACTION_UNLOCK_FASTMIXER for MacroDroid.)")
+            .setPositiveButton("Open DuduOS App Info", (d, w) -> {
+                startFastMixerCatchWatcher();
+                try {
+                    sendBroadcast(new Intent("com.dudu.karaokelab.ACTION_UNLOCK_FASTMIXER"));
+                } catch (Throwable ignored) {}
+                try {
+                    Intent i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    i.setData(android.net.Uri.parse("package:com.dudu.autoui"));
+                    startActivity(i);
+                } catch (Throwable t) {
+                    toast("Could not open App Info — force stop DuduOS Launcher manually");
+                }
+            })
+            .setNeutralButton("Retry Now", (d, w) -> applyActiveEngineAsync(karaokeOn))
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    /**
+     * Polls every 250 ms for up to 25 seconds after user opens DuduOS App Info.
+     * The instant com.dudu.autoui stops (Session-0 Visualizer clears), grabs FastTrack F1
+     * BEFORE DuduOS auto-restarts (~1.5s later), locks it ON, and returns to Karaoke Lab!
+     */
+    private void startFastMixerCatchWatcher() {
+        fastMixerWatcherActive = true;
+        refreshCarModeUi();
+        new Thread(() -> {
+            long deadline = System.currentTimeMillis() + 25_000L;
+            boolean locked = false;
+            try {
+                // Close any slow NormalMixer stream first, then claim USB ONCE outside the poll loop
+                // so each FastMixer probe takes only ~15 ms (catches the ~1.5s DuduOS restart window reliably!).
+                stopAndCloseAllEngines();
+                EngineConfig c = activeConfig.copy();
+                boolean isUsb = (c.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO || c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
+                boolean usbClaimed = false;
+                if (isUsb) {
+                    UsbDevice dev = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
+                    if (dev != null && usbHelper.hasPermission(dev)) {
+                        usbClaimed = (usbHelper.claimAndConfigure(dev, c, c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) == null);
+                    }
+                }
+                while (fastMixerWatcherActive && System.currentTimeMillis() < deadline && !isFinishing()) {
+                    boolean opened = false;
+                    if (isUsb) {
+                        if (usbClaimed) opened = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
+                    } else if (c.backend != EngineConfig.BACKEND_JAVA_FAST) {
+                        opened = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
+                    }
+
+                    if (opened) {
+                        String tel = NativeAudioEngine.nativeGetTelemetryJson();
+                        if (Boolean.TRUE.equals(CarKaraokeModeManager.isFastMixerGranted(tel))) {
+                            locked = true;
+                            engineOpen = true;
+                            break;
+                        }
+                        // Still blocked by Session-0 Visualizer -> close AAudio stream only (keep USB claimed) and retry!
+                        NativeAudioEngine.nativeClose();
+                    }
+                    try { Thread.sleep(200); } catch (InterruptedException ignored) { break; }
+                }
+                if (!locked && usbClaimed) {
+                    usbHelper.releaseClaimed(true);
+                }
+            } finally {
+                fastMixerWatcherActive = false;
+            }
+            final boolean ok = locked;
+            mainHandler.post(() -> {
+                if (ok) {
+                    pushVocalParams();
+                    updateKaraokeUi();
+                    refreshTelemetryUi();
+                    toast("FastMixer LOCKED ON (~59 ms)! Ready to sing!");
+                    try {
+                        Intent back = new Intent(MainActivity.this, MainActivity.class);
+                        back.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                        startActivity(back);
+                    } catch (Throwable ignored) {}
+                } else {
+                    refreshCarModeUi();
+                }
+            });
+        }, "FastMixerCatcher").start();
     }
 
     private void updateKaraokeUi() {
