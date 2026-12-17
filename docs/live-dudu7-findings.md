@@ -40,9 +40,10 @@ Captured on user's DUDU7 (`uis7870sc_2h10_nosec`, Unisoc UIS7870, Android 13 / A
 | `G1` `1× burst` + AK7739 `TA=0` | **159.9 ms** | 57.8 ms | 5.8 ms | 93.4 ms | 0 |
 | **Drive 2: `1× burst` + `UNPROCESSED` 48k I16 + Hey Google auto-paused** | **148.7 ms** (`~144.7 ms` w/ `TA=0`) | 20.0 ms | 40.0 ms | 85.8 ms | 0 |
 | **Drive 2 USB Mic (`Razer Seiren V3 Mini` Direct `usbfs` UAC1 `E2`, `1×b`)** | **107.4 ms** (`108.4` app, `conf=1.00`) | **96.5 ms** | **2.0 ms** | **7.0 ms** (`SOFTWARE_FIXABLE`!) | **0** |
+| **Drive 2 USB Mic + `FastMixer` UNLOCKED (`F1`, `480 fr` = `5 ms`, `1×b`)** | **59.2 ms** (`60.2` app, **`~54 ms` w/ `TA=0`**, `conf=1.00`) | **48.3 ms** | **2.0 ms** | **7.0 ms** | — |
 
-**142.6 ms shaved off** the 250 ms baseline — and `conf = 1.00`, `0` underruns, with **Hey Google still 100% active** and **Spotify still mixed**!
-Most importantly, `U = 7.0 ms` (with `5.2 ms` of that being AK7739 FL Time Alignment!) **proves the entire AK7739 DSP + car amp adds only ~2–3 ms** — **96.5 ms out of 107.4 ms is purely Android `AudioOut_D`** (`40 ms` ALSA ring + **`56.5 ms` NormalMixer/MonoPipe penalty caused by DuduOS Dock Visualizer `Effect ID 11` blocking `FastMixer`**!). Turning off "Show Music Visualizer in Dock" + `TA=0` should drop live latency straight to **`~50–52 ms`**!
+**191–196 ms shaved off** the 250 ms baseline (`250 ms → 59.2 ms`, **`~54 ms` with AK7739 `TA=0`**) with `conf = 1.00`, **Hey Google 100% active**, and **Spotify still mixed**!
+**Breakthrough discovery:** Once `Track 61` acquires `FastMixer` slot **`F1`** (`480 frames = 5.0 ms`, `44.9 ms` AudioFlinger latency) while Session 0 has no Visualizer, **`F1` stays permanently locked onto `FastMixer` even AFTER `com.dudu.autoui` restarts and recreates its Session-0 Visualizer!** (Because `AudioFlinger` only checks Session-0 effects during `createTrack_l()`!) So `FastMixer` karaoke AND DuduOS's Visualizer / ambient lights CAN coexist once `F1` is created first!
 
 ---
 
