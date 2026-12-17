@@ -312,6 +312,32 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     });
                 }
             }, 900);
+        } else if ("usb_perm".equals(mode)) {
+            mainHandler.postDelayed(() -> {
+                selectTab(1);
+                refreshDevicesAndUsb();
+                UsbDevice d = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
+                if (d == null) {
+                    Log.w("DUDU_USB", "No USB audio device found");
+                } else if (usbHelper.hasPermission(d)) {
+                    Log.i("DUDU_USB", "ALREADY HAS PERM for " + d.getProductName() + " (" + UsbAudioHelper.deviceKey(d) + ")");
+                    Log.i("DUDU_USB", usbHelper.buildDiagnosticSummary());
+                } else {
+                    Log.i("DUDU_USB", "Requesting USB permission for " + d.getProductName() + " (" + UsbAudioHelper.deviceKey(d) + ")");
+                    usbHelper.requestPermission(d);
+                }
+            }, 500);
+        } else if ("usb_e2".equals(mode)) {
+            mainHandler.postDelayed(() -> {
+                selectTab(2);
+                refreshDevicesAndUsb();
+                stopAndCloseAllEngines();
+                activeConfig.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
+                activeConfig.bufferBursts = 1;
+                activeConfig.usbReapInCallback = true;
+                activeConfig.sharingMode = EngineConfig.SHARING_SHARED;
+                runSingleTestAsync();
+            }, 500);
         }
     }
 
