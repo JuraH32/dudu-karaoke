@@ -15,6 +15,7 @@ std::mutex gMutex;
 kl::SharedEngineState gState;
 std::shared_ptr<kl::IAudioBackend> gBackend;
 vox::VocalChain gJavaVocalChain;
+std::atomic<bool> gUsingJavaVocal{false};
 } // namespace
 
 extern "C" {
@@ -76,6 +77,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     cfg.usbOutBInterval = usbOutBInterval;
     gState.cfg = cfg;
 
+    gUsingJavaVocal.store(false, std::memory_order_relaxed);
     if (backend == kl::BACKEND_OPENSL) {
         gBackend = kl::createOpenSLBackend();
     } else if (backend == kl::BACKEND_USB_UAC_TO_AAUDIO || backend == kl::BACKEND_USB_UAC_DUPLEX) {
@@ -167,8 +169,10 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativePanicMute(JNIEnv*, jclass
 
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeResetHowl(JNIEnv*, jclass) {
-    gState.vocalChain.resetHowl();
-    gJavaVocalChain.resetHowl();
+    gState.vocalParams.panicPending.store(false, std::memory_order_relaxed);
+    gState.vocalParams.resetHowlPending.store(true, std::memory_order_release);
+    gState.vocalChain.howl.muteLatched.store(false, std::memory_order_relaxed);
+    gJavaVocalChain.howl.muteLatched.store(false, std::memory_order_relaxed);
 }
 
 JNIEXPORT void JNICALL
@@ -186,9 +190,10 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGetMeters(JNIEnv* env, jc
     m[1] = gState.inRms.load(std::memory_order_relaxed);
     m[2] = gState.outPeak.load(std::memory_order_relaxed);
     m[3] = gState.outRms.load(std::memory_order_relaxed);
-    m[4] = gState.vocalChain.isGateOpen() ? 1.f : 0.f;
-    m[5] = gState.vocalChain.isHowling() ? 1.f : 0.f;
-    m[6] = gState.vocalChain.isMuted() ? 1.f : 0.f;
+    const auto& vc = gUsingJavaVocal.load(std::memory_order_relaxed) ? gJavaVocalChain : gState.vocalChain;
+    m[4] = vc.isGateOpen() ? 1.f : 0.f;
+    m[5] = vc.isHowling() ? 1.f : 0.f;
+    m[6] = vc.isMuted() ? 1.f : 0.f;
     m[7] = float(t.xrunsIn);
     m[8] = float(t.xrunsOut);
     m[9] = float(t.ringFillMs);
@@ -301,6 +306,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeAnalyzeExternalCapture(
 
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativePrepareJavaVocal(JNIEnv*, jclass, jdouble fs) {
+    gUsingJavaVocal.store(true, std::memory_order_relaxed);
     gJavaVocalChain.prepare(fs);
 }
 

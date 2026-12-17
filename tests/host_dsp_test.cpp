@@ -42,6 +42,17 @@ int main() {
     assert(dr.trims >= 1);          // Caught up from the 120 ms stall!
     assert(dr.fillEma < 120.0);     // Stayed super low latency (<2.5 ms)!
 
+    // 2b. Regression test: huge startup backlog before first primed callback must NOT underrun!
+    kl::SpscRing<float> ring2(32768);
+    kl::DriftResampler dr2;
+    dr2.reset(48000.0, 48000.0, 48.0, 48.0);
+    std::vector<float> startupBacklog(4000, 0.1f);
+    ring2.write(startupBacklog.data(), startupBacklog.size());
+    bool okFirst = dr2.process(ring2, outChunk.data(), 192, 48000.0);
+    std::printf("[Test 2b] Startup backlog prime: ok=%d underruns=%lld trims=%lld rem=%zu\n",
+                okFirst, (long long)dr2.underruns, (long long)dr2.trims, ring2.availableToRead());
+    assert(okFirst && dr2.underruns == 0 && dr2.trims == 0);
+
     // 3. ChannelMixer test (right-only mic + dual-mic wireless receiver)
     kl::ChannelMixer mixer;
     std::vector<float> stereoRightOnly(256 * 2, 0.f);
@@ -80,11 +91,16 @@ int main() {
     assert(vc.isMuted());
     assert(maxOut <= 0.895f);
 
-    // 4c. Thread-safe panicPending test
-    vc.resetHowl();
+    // 4c. Thread-safe panicPending & resetHowlPending test
+    vp.resetHowlPending.store(true);
+    vc.syncParams(vp);
+    assert(!vc.isMuted());
     vp.panicPending.store(true);
     vc.syncParams(vp);
     assert(vc.isMuted());
+    vp.resetHowlPending.store(true);
+    vc.syncParams(vp);
+    assert(!vc.isMuted());
 
     std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");
     return 0;

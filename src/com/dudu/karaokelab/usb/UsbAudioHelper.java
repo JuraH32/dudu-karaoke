@@ -378,6 +378,7 @@ public class UsbAudioHelper {
 
     public String claimAndConfigure(UsbDevice dev, EngineConfig cfg, boolean needOutput) {
         releaseClaimed(true);
+        claimedInterfaces.clear();
         if (usbManager == null || dev == null) return "No USB device";
         if (!usbManager.hasPermission(dev)) return "USB permission not granted yet";
 
@@ -409,12 +410,11 @@ public class UsbAudioHelper {
         UsbInterface inZero = findInterface(dev, inAlt.ifaceNum, 0);
         UsbInterface inTarget = findInterface(dev, inAlt.ifaceNum, inAlt.altSetting);
         if (inTarget == null) {
-            conn.close();
+            cleanupFailedClaim(conn);
             return "Android UsbInterface not found for IN if=" + inAlt.ifaceNum + " alt=" + inAlt.altSetting;
         }
         if (!conn.claimInterface(inZero != null ? inZero : inTarget, true)) {
-            releaseClaimed(false);
-            conn.close();
+            cleanupFailedClaim(conn);
             return "Failed to claim IN streaming interface";
         }
         claimedInterfaces.add(inZero != null ? inZero : inTarget);
@@ -423,10 +423,11 @@ public class UsbAudioHelper {
         if (outAlt != null) {
             UsbInterface outZero = findInterface(dev, outAlt.ifaceNum, 0);
             outTarget = findInterface(dev, outAlt.ifaceNum, outAlt.altSetting);
-            if (outTarget != null) {
-                conn.claimInterface(outZero != null ? outZero : outTarget, true);
-                claimedInterfaces.add(outZero != null ? outZero : outTarget);
+            if (outTarget == null || !conn.claimInterface(outZero != null ? outZero : outTarget, true)) {
+                cleanupFailedClaim(conn);
+                return "Failed to claim OUT streaming interface";
             }
+            claimedInterfaces.add(outZero != null ? outZero : outTarget);
         }
 
         int chosenInRate = inAlt.chooseRate(prefRate);
@@ -441,8 +442,7 @@ public class UsbAudioHelper {
 
         // Activate IN alt-setting
         if (!conn.setInterface(inTarget)) {
-            releaseClaimed(false);
-            conn.close();
+            cleanupFailedClaim(conn);
             return "setInterface(IN alt=" + inAlt.altSetting + ") failed";
         }
 
@@ -534,14 +534,16 @@ public class UsbAudioHelper {
             }
         } else {
             byte[] hdr = new byte[2];
-            if (conn.controlTransfer(0xA1, 0x02, (0x02 << 8) | 0, wIndex, hdr, 2, 150) >= 2) {
-                int numSub = (hdr[0] & 0xFF) | ((hdr[1] & 0xFF) << 8);
-                if (numSub >= 1 && numSub <= 16) {
-                    byte[] rng = new byte[2 + numSub * 6];
-                    if (conn.controlTransfer(0xA1, 0x02, (0x02 << 8) | 0, wIndex, rng, rng.length, 150) >= 8) {
-                        minQ8 = (short) ((rng[2] & 0xFF) | ((rng[3] & 0xFF) << 8));
-                        maxQ8 = (short) ((rng[4] & 0xFF) | ((rng[5] & 0xFF) << 8));
-                        gotRange = true;
+            for (int ch = 0; ch <= 1 && !gotRange; ch++) {
+                if (conn.controlTransfer(0xA1, 0x02, (0x02 << 8) | ch, wIndex, hdr, 2, 150) >= 2) {
+                    int numSub = (hdr[0] & 0xFF) | ((hdr[1] & 0xFF) << 8);
+                    if (numSub >= 1 && numSub <= 16) {
+                        byte[] rng = new byte[2 + numSub * 6];
+                        if (conn.controlTransfer(0xA1, 0x02, (0x02 << 8) | ch, wIndex, rng, rng.length, 150) >= 8) {
+                            minQ8 = (short) ((rng[2] & 0xFF) | ((rng[3] & 0xFF) << 8));
+                            maxQ8 = (short) ((rng[4] & 0xFF) | ((rng[5] & 0xFF) << 8));
+                            gotRange = true;
+                        }
                     }
                 }
             }
@@ -576,6 +578,14 @@ public class UsbAudioHelper {
     public String getHwGainSummary() {
         if (!hwGainSupported) return "USB HW PGA: n/a";
         return String.format(Locale.US, "USB HW PGA: %.1f dB (range %.0f..%.0f dB)", hwGainCurDb, hwGainMinDb, hwGainMaxDb);
+    }
+
+    private void cleanupFailedClaim(UsbDeviceConnection conn) {
+        for (UsbInterface iface : claimedInterfaces) {
+            try { conn.releaseInterface(iface); } catch (Exception ignored) {}
+        }
+        claimedInterfaces.clear();
+        try { conn.close(); } catch (Exception ignored) {}
     }
 
     /** P1-3: Release ALL interfaces FIRST, then re-attach kernel driver on AudioControl LAST! */

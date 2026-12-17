@@ -67,12 +67,12 @@ case "$CMD" in
     "$ADB" shell 'logcat -d -t 1500 | grep -iE "KaraokeLab|DUDU_RESULT|C7739|dspmic|AudioFlinger|AAudio|FAST|UsbAlsa|UsbHost|audio_hw"' > "$OUT_DIR/logcat_audio.txt" || true
 
     # 4. Pull world-readable Unisoc HAL .so & policy XMLs for offline mining!
-    "$ADB" shell 'ls /vendor/lib64/hw/ | grep -iE "audio|sprd|unisoc|usb"' | tr -d '\r' | while read -r so; do
-      [ -n "$so" ] && "$ADB" pull "/vendor/lib64/hw/$so" "$OUT_DIR/hal/" >/dev/null 2>&1 || true
-    done
-    "$ADB" shell 'ls /vendor/etc/*audio* /vendor/etc/*mixer* 2>/dev/null' | tr -d '\r' | while read -r f; do
-      [ -n "$f" ] && "$ADB" pull "$f" "$OUT_DIR/vendor_etc/" >/dev/null 2>&1 || true
-    done
+    "$ADB" shell 'ls /vendor/lib64/hw/ 2>/dev/null | grep -iE "audio|sprd|unisoc|usb"; true' | tr -d '\r' | while read -r so; do
+      [ -n "$so" ] && "$ADB" pull "/vendor/lib64/hw/$so" "$OUT_DIR/hal/" </dev/null >/dev/null 2>&1 || true
+    done || true
+    "$ADB" shell 'ls /vendor/etc/*audio* /vendor/etc/*mixer* 2>/dev/null; true' | tr -d '\r' | while read -r f; do
+      [ -n "$f" ] && "$ADB" pull "$f" "$OUT_DIR/vendor_etc/" </dev/null >/dev/null 2>&1 || true
+    done || true
     "$ADB" pull /vendor/etc/audio_policy_configuration.xml "$OUT_DIR/vendor_etc/" >/dev/null 2>&1 || true
     "$ADB" pull /vendor/etc/audio_effects.xml "$OUT_DIR/vendor_etc/" >/dev/null 2>&1 || true
 
@@ -121,9 +121,9 @@ case "$CMD" in
   pull)
     mkdir -p "$OUT_DIR"
     echo "Pulling Karaoke Lab results into $OUT_DIR ..."
-    "$ADB" shell 'ls /sdcard/Download/dudu_karaoke_* /sdcard/Android/data/com.dudu.karaokelab/files/results/* 2>/dev/null' | tr -d '\r' | while read -r f; do
-      [ -n "$f" ] && "$ADB" pull "$f" "$OUT_DIR/"
-    done
+    "$ADB" shell 'ls /sdcard/Download/dudu_karaoke_* /sdcard/Android/data/com.dudu.karaokelab/files/results/* 2>/dev/null; true' | tr -d '\r' | while read -r f; do
+      [ -n "$f" ] && "$ADB" pull "$f" "$OUT_DIR/" </dev/null || true
+    done || true
     ls -lh "$OUT_DIR"
     ;;
 

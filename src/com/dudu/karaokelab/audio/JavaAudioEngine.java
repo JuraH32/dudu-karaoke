@@ -53,6 +53,7 @@ public class JavaAudioEngine {
     private volatile long rxFramesRead = 0;
     private volatile long chirpStartTxFrame = -1;
     private volatile long chirpStartRxFrame = -1;
+    private volatile int chirpStartRxPos = -1;
 
     private volatile double repOutMs = -1;
     private volatile double repInMs = -1;
@@ -246,8 +247,19 @@ public class JavaAudioEngine {
             int readShorts = record.read(inShort, 0, inShort.length, AudioRecord.READ_BLOCKING);
             if (readShorts <= 0) continue;
             int readFrames = readShorts / inCh;
-            for (int i = 0; i < readFrames; i++) {
-                mono[i] = inShort[i * inCh] * (1.0f / 32768.0f);
+            if (inCh == 1) {
+                for (int i = 0; i < readFrames; i++) {
+                    mono[i] = inShort[i] * (1.0f / 32768.0f);
+                }
+            } else {
+                int mode = cfg.inputChannelMode;
+                for (int i = 0; i < readFrames; i++) {
+                    float l = inShort[i * 2] * (1.0f / 32768.0f);
+                    float r = inShort[i * 2 + 1] * (1.0f / 32768.0f);
+                    if (mode == EngineConfig.CH_MODE_L) mono[i] = l;
+                    else if (mode == EngineConfig.CH_MODE_R) mono[i] = r;
+                    else mono[i] = l + r;
+                }
             }
 
             // Record into chirp capture buffer when active
@@ -270,6 +282,7 @@ public class JavaAudioEngine {
                     if (chirpWritePos == 0) {
                         chirpStartTxFrame = txFramesWritten;
                         chirpStartRxFrame = rxFramesRead;
+                        chirpStartRxPos = rxCapturePos;
                     }
                     int take = Math.min(readFrames, chirpRef.length - chirpWritePos);
                     for (int i = 0; i < take; i++) {
@@ -327,6 +340,7 @@ public class JavaAudioEngine {
         chirpGain = (float) Math.min(0.85, Math.pow(10.0, txGainDb / 20.0));
         chirpStartTxFrame = -1;
         chirpStartRxFrame = -1;
+        chirpStartRxPos = -1;
 
         int xrBefore = track.getUnderrunCount();
         testing.set(true);
@@ -350,8 +364,9 @@ public class JavaAudioEngine {
         int xrAfter = track.getUnderrunCount();
 
         double burstMs = 1000.0 * burst / rate;
-        // Adjust for difference between preRoll and actual rxPosAtArm
-        double offsetMs = 1000.0 * (preRoll - rxPosAtArm) / rate;
+        // Exact frame index inside ioLoop when sample 0 of chirp was emitted (zero thread-race jitter)
+        int actualStartPos = (chirpStartRxPos >= 0) ? chirpStartRxPos : rxPosAtArm;
+        double offsetMs = 1000.0 * (preRoll - actualStartPos) / rate;
         return NativeAudioEngine.nativeAnalyzeExternalCapture(
             rxCapture, ref, rate, preRoll, signalType, maxLagMs, offsetMs,
             repOutMs, repInMs, distMeters, cabinTempC, burstMs, Math.max(0, xrAfter - xrBefore)
@@ -405,6 +420,8 @@ public class JavaAudioEngine {
     private static int mapUsage(int u) {
         switch (u) {
             case EngineConfig.USAGE_MEDIA: return AudioAttributes.USAGE_MEDIA;
+            case EngineConfig.USAGE_ALARM: return AudioAttributes.USAGE_ALARM;
+            case EngineConfig.USAGE_NOTIFICATION: return AudioAttributes.USAGE_NOTIFICATION;
             case EngineConfig.USAGE_NAV_GUIDANCE: return AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE;
             case EngineConfig.USAGE_SONIFICATION: return AudioAttributes.USAGE_ASSISTANCE_SONIFICATION;
             default: return AudioAttributes.USAGE_GAME;

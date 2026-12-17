@@ -265,13 +265,13 @@ struct DriftResampler {
             winCbs = 0;
             fillEma = double(ring.availableToRead());
             primed = true;
-        }
-
-        // Tight hardCap prevents stall backlogs from sitting at >100 ms
-        const size_t hardCap = size_t(margin + double(n) * baseRatio + 2.0 * inBurst_ + 256.0);
-        if (avail > hardCap) {
-            size_t drop = avail - size_t(margin + double(n) * baseRatio + inBurst_ * 0.5);
-            startCrossfadeSkip(ring, drop);
+        } else {
+            // Tight hardCap prevents stall backlogs from sitting at >100 ms
+            const size_t hardCap = size_t(margin + double(n) * baseRatio + 2.0 * inBurst_ + 256.0);
+            if (avail > hardCap) {
+                size_t drop = avail - size_t(margin + double(n) * baseRatio + inBurst_ * 0.5);
+                startCrossfadeSkip(ring, drop);
+            }
         }
 
         const double rho = lastRatio;

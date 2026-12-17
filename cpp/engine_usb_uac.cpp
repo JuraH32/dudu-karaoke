@@ -180,11 +180,13 @@ public:
             AAudioStream_setBufferSizeInFrames(outStream_, std::min(outCap, cfg.bufferBursts * outBurst_));
         }
 
-        // P0-1: Size URB queue to 3*outBurstMs + 10ms (up to 128 URBs!) & auto-switch to reaper thread if burst > 8ms!
+        // P0-1: Size URB queue safely without blowing xHCI/dwc3 ISO window!
+        // When reapInCallback_=false, the dedicated reaper thread wakes every 0.5-1 ms, so 16-32 URBs is plenty.
         const double outBurstMs = 1000.0 * double(outBurst_) / std::max(1, outRate_);
         reapInCallback_ = cfg.usbReapInCallback && (outBurstMs <= 8.0);
-        const double coverMs = reapInCallback_ ? (3.0 * outBurstMs + 12.0) : std::max(28.0, 2.0 * outBurstMs + 12.0);
-        inNumUrbs_ = std::clamp(int(std::ceil(coverMs / std::max(0.25, inUrbMs_))), 8, 128);
+        const double coverMs = reapInCallback_ ? (3.0 * outBurstMs + 10.0) : 16.0;
+        const int maxUrbs = reapInCallback_ ? 48 : 32;
+        inNumUrbs_ = std::clamp(int(std::ceil(coverMs / std::max(0.25, inUrbMs_))), 8, maxUrbs);
         reapGuard_ = inNumUrbs_;
 
         allocIsoUrbs(inUrbs_, inEp_, inMaxPkt_, inPktsPerUrb_, inNumUrbs_, false);
@@ -244,13 +246,20 @@ public:
         startupDiscardFrames_ = int(std::lround(0.030 * double(inRate_))); // discard 30 ms startup junk
         inFlightUrbs_.store(0, std::memory_order_relaxed);
 
+        int submittedIn = 0;
         for (auto* u : inUrbs_) {
             if (submitUrb(u) < 0) {
+                int err = errno;
+                if ((err == ENOSPC || err == EFBIG) && submittedIn >= 8) {
+                    KLOGW("USB HC capped ISO IN URBs at %d (errno=%d); continuing safely", submittedIn, err);
+                    break;
+                }
                 std::lock_guard<std::mutex> lk(st_->telMutex);
-                st_->tel.errorMsg = std::string("USBDEVFS_SUBMITURB IN failed: errno=") + std::to_string(errno);
+                st_->tel.errorMsg = std::string("USBDEVFS_SUBMITURB IN failed: errno=") + std::to_string(err);
                 stop();
                 return false;
             }
+            submittedIn++;
             inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
         }
 
@@ -291,7 +300,11 @@ public:
         stopFlag_.store(true, std::memory_order_release);
         running_.store(false, std::memory_order_release);
         if (telemThread_.joinable()) telemThread_.join();
-        if (outStream_) AAudioStream_requestStop(outStream_);
+        if (outStream_) {
+            AAudioStream_requestStop(outStream_);
+            aaudio_stream_state_t next = AAUDIO_STREAM_STATE_UNINITIALIZED;
+            AAudioStream_waitForStateChange(outStream_, AAUDIO_STREAM_STATE_STOPPING, &next, 150000000LL);
+        }
         if (fd_ >= 0) {
             for (auto* u : inUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
             for (auto* u : outUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
@@ -647,6 +660,10 @@ private:
             self->outTid_.store(int32_t(syscall(SYS_gettid)), std::memory_order_release);
         }
 
+        if (self->stopFlag_.load(std::memory_order_acquire)) {
+            std::memset(audioData, 0, sizeof(float) * size_t(numFrames) * size_t(self->outCh_));
+            return AAUDIO_CALLBACK_RESULT_STOP;
+        }
         if (self->reapInCallback_) {
             self->reapInNonBlocking();
         }

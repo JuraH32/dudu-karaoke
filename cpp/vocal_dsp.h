@@ -359,7 +359,8 @@ struct Limiter {
 struct VocalParams {
     std::atomic<bool> enabled{false};
     std::atomic<bool> bypassDsp{false};
-    std::atomic<bool> panicPending{false};   // consumed safely on audio thread!
+    std::atomic<bool> panicPending{false};     // consumed safely on audio thread!
+    std::atomic<bool> resetHowlPending{false}; // consumed safely on audio thread!
     std::atomic<float> micGainDb{6.0f};
     std::atomic<float> masterGainDb{0.0f};
     std::atomic<float> dryGainDb{0.0f};      // -6 dB in Echo Mask preset
@@ -417,12 +418,16 @@ struct VocalChain {
     }
 
     void syncParams(VocalParams& p) {
-        // Thread-safe panic consumption on audio thread (no UI-thread race on rev.clear()!)
+        // Thread-safe panic & reset consumption on audio thread (no UI-thread race!)
         if (p.panicPending.exchange(false, std::memory_order_acquire)) {
             howl.muteLatched.store(true, std::memory_order_relaxed);
             howl.duck = 0.f;
             rev.clear();
             masterCur_ = 0.f;
+        }
+        if (p.resetHowlPending.exchange(false, std::memory_order_acquire)) {
+            howl.reset();
+            howl.duck = 1.f;
         }
         const bool on = p.enabled.load(std::memory_order_relaxed);
         inGainTgt_ = dbToLin(p.micGainDb.load(std::memory_order_relaxed));

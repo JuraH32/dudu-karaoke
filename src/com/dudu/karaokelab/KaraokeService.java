@@ -85,8 +85,12 @@ public class KaraokeService extends Service {
 
         Notification notif = buildNotification();
         if (Build.VERSION.SDK_INT >= 30) {
-            startForeground(NOTIF_ID, notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            try {
+                startForeground(NOTIF_ID, notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } catch (SecurityException se) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            }
         } else {
             startForeground(NOTIF_ID, notif);
         }

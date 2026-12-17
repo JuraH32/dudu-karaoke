@@ -310,13 +310,29 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
 
     const double fsOut = double(snapTel.actualRateOut);
     const double fsIn = double(snapTel.actualRateIn);
-    const double sweepT = (signalType == SIG_CLICK_TRAIN) ? 0.004 : 0.25;
+    const double sweepT = (signalType == SIG_CLICK_TRAIN) ? 0.004
+                        : ((signalType == SIG_GATED_NOISE) ? 0.30 : 0.25);
     const float txLin = std::min(0.85f, vox::dbToLin(txGainDb));
 
     std::vector<float> txSig, rxRef;
     if (signalType == SIG_GATED_NOISE) {
         txSig = lat::makeGatedNoise(fsOut, 0.30, 1.0f);
-        rxRef = (snapTel.actualRateIn == snapTel.actualRateOut) ? txSig : lat::makeGatedNoise(fsIn, 0.30, 1.0f);
+        if (snapTel.actualRateIn == snapTel.actualRateOut) {
+            rxRef = txSig;
+        } else {
+            // Linearly resample txSig from fsOut -> fsIn so gated noise stays waveform-aligned!
+            const size_t nIn = size_t(std::lround(double(txSig.size()) * fsIn / fsOut));
+            rxRef.resize(nIn, 0.f);
+            const double step = fsOut / fsIn;
+            for (size_t i = 0; i < nIn; ++i) {
+                double p = double(i) * step;
+                size_t k = size_t(p);
+                float frac = float(p - double(k));
+                float a = (k < txSig.size()) ? txSig[k] : 0.f;
+                float b = (k + 1 < txSig.size()) ? txSig[k + 1] : a;
+                rxRef[i] = a + frac * (b - a);
+            }
+        }
     } else if (signalType == SIG_CLICK_TRAIN) {
         txSig = lat::makeClickPulse(fsOut, 1.0f);
         rxRef = lat::makeClickPulse(fsIn, 1.0f);

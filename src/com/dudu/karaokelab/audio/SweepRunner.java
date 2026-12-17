@@ -348,10 +348,15 @@ public class SweepRunner {
                 sleepQuiet(90);
             }
 
-            // ===== STAGE G: AK7739 Neutral Min-Latency Bypass on overall best config! =====
+            // ===== STAGE G: AK7739 Neutral Min-Latency Bypass on fastest car-speaker config! =====
             if (!cancelled.get() && dspClient != null && dspClient.isConnected()) {
-                SweepRow overallBest = pickStageWinner(allRows, false);
-                EngineConfig gCfg = (overallBest != null ? overallBest.config.copy() : bestSoFar.copy());
+                SweepRow carSpeakerBest = null;
+                for (SweepRow r : allRows) {
+                    if (!r.ok || r.confMedian < 0.5) continue;
+                    if (r.config.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX || r.config.outDeviceId > 0) continue;
+                    if (carSpeakerBest == null || r.medianRtMs < carSpeakerBest.medianRtMs) carSpeakerBest = r;
+                }
+                EngineConfig gCfg = (carSpeakerBest != null ? carSpeakerBest.config.copy() : bestSoFar.copy());
                 boolean gUsb = (gCfg.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO);
                 gCfg.ak7739Bypass = true;
                 SweepSpec spG = new SweepSpec("G1", "G", "Winner + AK7739 Neutral (TA=0)", gCfg, gUsb, false, true);

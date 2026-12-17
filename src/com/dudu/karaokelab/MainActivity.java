@@ -30,6 +30,7 @@ import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -69,6 +70,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean karaokeOn = false;
     private boolean sweepActive = false;
     private boolean recoveringDisconnect = false;
+    private boolean resumeOnUsbAttach = false;
+    private boolean suppressQuickSpinner = false;
+    private boolean syncingSliders = false;
     private double lastMeasuredRtMs = -1.0;
 
     // Vocal DSP state (defaults = "Car Karaoke" preset)
@@ -125,6 +129,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private final List<String> quickLabels = new ArrayList<>();
     private TextView akMicGainLabel;
     private TextView usbHwGainLabel;
+    private SeekBar revWetSb, slapWetSb, slapDelaySb, hpfSb, gateSb, eqPresSb, eqAirSb;
 
     // Tab 2: Lab
     private Spinner inDeviceSpinner;
@@ -175,6 +180,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             String act = intent.getAction();
             if (UsbAudioHelper.ACTION_USB_PERMISSION.equals(act)) {
                 boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                if (granted && dev != null) {
+                    selectedUsbDevice = dev;
+                    usbHelper.setPreferredDevice(dev);
+                }
                 toast(granted ? "USB Audio permission granted!" : "USB Audio permission denied");
                 refreshDevicesAndUsb();
                 refreshDiagnostics();
@@ -184,10 +194,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     refreshDevicesAndUsb();
                     refreshDiagnostics();
                     // P0-7: Auto-reclaim & resume if our remembered USB mic re-attached after ACC wake!
-                    if (dev != null && karaokeOn && !sweepActive
+                    if (dev != null && (karaokeOn || resumeOnUsbAttach) && !sweepActive
                         && (activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
                             || activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX)
                         && usbHelper.hasPermission(dev)) {
+                        resumeOnUsbAttach = false;
                         selectedUsbDevice = dev;
                         toast("USB mic re-attached — resuming karaoke...");
                         applyActiveEngineAsync(true);
@@ -196,9 +207,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(act)) {
                 if (activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
                     || activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) {
+                    resumeOnUsbAttach = karaokeOn;
+                    karaokeOn = false;
+                    KaraokeService.stop(MainActivity.this);
                     stopAndCloseAllEngines();
                     updateKaraokeUi();
-                    toast("USB mic unplugged");
+                    toast("USB mic unplugged (will auto-resume when replugged)");
                 }
                 mainHandler.postDelayed(() -> {
                     refreshDevicesAndUsb();
@@ -496,9 +510,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         quickEngineSpinner.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, UiKit.BORDER, 8));
         rebuildQuickPresets();
         quickEngineSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            private boolean first = true;
             @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                if (first) { first = false; return; }
+                if (suppressQuickSpinner) { suppressQuickSpinner = false; return; }
                 if (pos >= 0 && pos < quickConfigs.size()) {
                     copyIntoActive(quickConfigs.get(pos));
                     applyActiveEngineAsync(karaokeOn);
@@ -644,15 +657,22 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         sv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f));
         LinearLayout col3 = UiKit.card(this);
         col3.addView(UiKit.label(this, "VOCAL MIX & EFFECTS (0-SAMPLE DRY)", 13, UiKit.SUBTEXT, true));
-        col3.addView(UiKit.sliderRow(this, "Mic Digital Gain", -12f, 30f, 1f, micGainDb, "dB", v -> { micGainDb = v; pushVocalParams(); }));
-        col3.addView(UiKit.sliderRow(this, "Monitor Level", -30f, 6f, 1f, masterGainDb, "dB", v -> { masterGainDb = v; pushVocalParams(); }));
-        col3.addView(UiKit.sliderRow(this, "Reverb Wet", 0f, 1f, 0.05f, reverbWet, "", v -> { reverbWet = v; pushVocalParams(); }));
-        col3.addView(UiKit.sliderRow(this, "Slapback Wet", 0f, 0.6f, 0.05f, slapbackWet, "", v -> { slapbackWet = v; pushVocalParams(); }));
-        col3.addView(UiKit.sliderRow(this, "Slapback Delay", 25f, 200f, 5f, slapDelayMs, "ms", v -> { slapDelayMs = v; pushVocalParams(); }));
-        col3.addView(UiKit.sliderRow(this, "High-Pass Filter", 60f, 180f, 10f, hpfHz, "Hz", v -> { hpfHz = v; pushVocalParams(); }));
-        col3.addView(UiKit.sliderRow(this, "Noise Gate", -66f, -18f, 3f, gateThrDb, "dB", v -> { gateThrDb = v; pushVocalParams(); }));
-        col3.addView(UiKit.sliderRow(this, "EQ Presence", -6f, 9f, 1f, eqPresDb, "dB", v -> { eqPresDb = v; pushVocalParams(); }));
-        col3.addView(UiKit.sliderRow(this, "EQ Air (10kHz)", -6f, 9f, 1f, eqAirDb, "dB", v -> { eqAirDb = v; pushVocalParams(); }));
+        col3.addView(UiKit.sliderRow(this, "Mic Digital Gain", -12f, 30f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); } }));
+        col3.addView(UiKit.sliderRow(this, "Monitor Level", -30f, 6f, 1f, masterGainDb, "dB", v -> { if (!syncingSliders) { masterGainDb = v; pushVocalParams(); } }));
+        LinearLayout rRow = UiKit.sliderRow(this, "Reverb Wet", 0f, 1f, 0.05f, reverbWet, "", v -> { if (!syncingSliders) { reverbWet = v; pushVocalParams(); } });
+        revWetSb = (SeekBar) rRow.getTag(); col3.addView(rRow);
+        LinearLayout swRow = UiKit.sliderRow(this, "Slapback Wet", 0f, 0.6f, 0.05f, slapbackWet, "", v -> { if (!syncingSliders) { slapbackWet = v; pushVocalParams(); } });
+        slapWetSb = (SeekBar) swRow.getTag(); col3.addView(swRow);
+        LinearLayout sdRow = UiKit.sliderRow(this, "Slapback Delay", 25f, 200f, 5f, slapDelayMs, "ms", v -> { if (!syncingSliders) { slapDelayMs = v; pushVocalParams(); } });
+        slapDelaySb = (SeekBar) sdRow.getTag(); col3.addView(sdRow);
+        LinearLayout hpRow = UiKit.sliderRow(this, "High-Pass Filter", 60f, 180f, 10f, hpfHz, "Hz", v -> { if (!syncingSliders) { hpfHz = v; pushVocalParams(); } });
+        hpfSb = (SeekBar) hpRow.getTag(); col3.addView(hpRow);
+        LinearLayout gtRow = UiKit.sliderRow(this, "Noise Gate", -66f, -18f, 3f, gateThrDb, "dB", v -> { if (!syncingSliders) { gateThrDb = v; pushVocalParams(); } });
+        gateSb = (SeekBar) gtRow.getTag(); col3.addView(gtRow);
+        LinearLayout epRow = UiKit.sliderRow(this, "EQ Presence", -6f, 9f, 1f, eqPresDb, "dB", v -> { if (!syncingSliders) { eqPresDb = v; pushVocalParams(); } });
+        eqPresSb = (SeekBar) epRow.getTag(); col3.addView(epRow);
+        LinearLayout eaRow = UiKit.sliderRow(this, "EQ Air (10kHz)", -6f, 9f, 1f, eqAirDb, "dB", v -> { if (!syncingSliders) { eqAirDb = v; pushVocalParams(); } });
+        eqAirSb = (SeekBar) eaRow.getTag(); col3.addView(eaRow);
         sv.addView(col3);
         row.addView(sv);
 
@@ -685,11 +705,33 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             presetBtns[i].setBackground(UiKit.roundedBg(this, a ? UiKit.CYAN : UiKit.PANEL_ALT, a ? UiKit.CYAN : UiKit.BORDER, 8));
             presetBtns[i].setTextColor(a ? UiKit.BG : UiKit.TEXT);
         }
+        syncVocalSliders();
         pushVocalParams();
         if (showToast) {
             String[] names = { "Clean Vocal", "Car Karaoke", "Hall Echo", "Echo Mask (delay=" + Math.round(slapDelayMs) + "ms)" };
             toast("Preset: " + names[idx]);
         }
+    }
+
+    private void syncVocalSliders() {
+        syncingSliders = true;
+        try {
+            setSliderVal(revWetSb, 0f, 0.05f, reverbWet);
+            setSliderVal(slapWetSb, 0f, 0.05f, slapbackWet);
+            setSliderVal(slapDelaySb, 25f, 5f, slapDelayMs);
+            setSliderVal(hpfSb, 60f, 10f, hpfHz);
+            setSliderVal(gateSb, -66f, 3f, gateThrDb);
+            setSliderVal(eqPresSb, -6f, 1f, eqPresDb);
+            setSliderVal(eqAirSb, -6f, 1f, eqAirDb);
+        } finally {
+            syncingSliders = false;
+        }
+    }
+
+    private static void setSliderVal(SeekBar sb, float min, float step, float val) {
+        if (sb == null) return;
+        int p = Math.max(0, Math.min(sb.getMax(), Math.round((val - min) / step)));
+        sb.setProgress(p);
     }
 
     // ---------- TAB 2: ENGINE LAB ----------
@@ -1252,11 +1294,24 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         new Thread(() -> {
             if (!engineOpen) {
                 EngineConfig c = activeConfig.copy();
-                boolean ok;
+                boolean ok = false;
+                String openErr = "";
                 if (c.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO || c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) {
                     UsbDevice dev = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
-                    String claimErr = (dev == null) ? "No USB device" : usbHelper.claimAndConfigure(dev, c, c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
-                    ok = (claimErr == null) && NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
+                    if (dev == null) {
+                        openErr = "No USB Audio device attached";
+                    } else if (!usbHelper.hasPermission(dev)) {
+                        mainHandler.post(() -> usbHelper.requestPermission(dev));
+                        openErr = "Approve USB permission popup, then tap Single Test again";
+                    } else {
+                        String claimErr = usbHelper.claimAndConfigure(dev, c, c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
+                        if (claimErr != null) {
+                            openErr = claimErr;
+                        } else {
+                            ok = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
+                            if (!ok) usbHelper.releaseClaimed(true);
+                        }
+                    }
                 } else if (c.backend == EngineConfig.BACKEND_JAVA_FAST) {
                     ok = javaEngine.open(c) && javaEngine.start();
                 } else {
@@ -1264,9 +1319,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 }
                 engineOpen = ok;
                 if (!ok) {
-                    mainHandler.post(() -> testerProgressTv.setText("Failed to open engine for test (check USB permission if USB→AA)."));
+                    final String msg = openErr.isEmpty() ? "Failed to open engine for test." : openErr;
+                    mainHandler.post(() -> testerProgressTv.setText(msg));
                     return;
                 }
+                mainHandler.post(() -> { pushVocalParams(); updateKaraokeUi(); });
                 try { Thread.sleep(250); } catch (InterruptedException ignored) {}
             }
 
@@ -1459,9 +1516,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     private void updateLiveMeters() {
         NativeAudioEngine.nativeGetMeters(meterBuf);
-        // P0-7: Detect AAudio ERROR_DISCONNECTED (-899) or USB disconnect and auto-recover cleanly!
+        // P0-7: Detect AAudio ERROR_DISCONNECTED (-899) and auto-recover cleanly!
+        // (USB -ENODEV/-ESHUTDOWN are handled by ACTION_USB_DEVICE_DETACHED/ATTACHED so we preserve resumeOnUsbAttach.)
         int rtErr = Math.round(meterBuf[18]);
-        if (rtErr != 0 && engineOpen && !sweepActive && !recoveringDisconnect) {
+        if (rtErr < -800 && engineOpen && !sweepActive && !recoveringDisconnect) {
             recoveringDisconnect = true;
             toast("Audio route disconnected (code " + rtErr + ") — auto-reopening...");
             mainHandler.postDelayed(() -> applyActiveEngineAsync(karaokeOn), 250);
@@ -1562,6 +1620,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     private void refreshDevicesAndUsb() {
         AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        int prevInId = activeConfig.inDeviceId;
+        int prevOutId = activeConfig.outDeviceId;
         List<String> inNames = new ArrayList<>();
         inDeviceIds.clear();
         inNames.add("Default Input");
@@ -1571,6 +1631,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             inDeviceIds.add(d.getId());
         }
         inDeviceSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, inNames));
+        int inSel = inDeviceIds.indexOf(prevInId);
+        if (inSel >= 0) inDeviceSpinner.setSelection(inSel, false);
 
         List<String> outNames = new ArrayList<>();
         outDeviceIds.clear();
@@ -1581,6 +1643,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             outDeviceIds.add(d.getId());
         }
         outDeviceSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, outNames));
+        int outSel = outDeviceIds.indexOf(prevOutId);
+        if (outSel >= 0) outDeviceSpinner.setSelection(outSel, false);
 
         // Direct USB Audio picker (sorted by mic suitability score)
         usbAudioDevices.clear();
@@ -1708,6 +1772,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         quickConfigs.add(p5);
         quickLabels.add("Java AudioTrack LL + AudioRecord");
 
+        suppressQuickSpinner = true;
         quickEngineSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, quickLabels));
     }
 
