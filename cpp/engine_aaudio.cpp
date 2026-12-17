@@ -95,26 +95,28 @@ public:
                                       inCb, this);
         }
         // DUDU7 / Unisoc FAST-IN unlock: if LOW_LATENCY was denied because HAL recognition input has FAST (0x1)
-        // without RAW (0x4) and PCM_16_BIT only, retry with SESSION_ID_ALLOCATE + PCM_I16 + 48kHz (or inRateReq)!
+        // without RAW (0x4) and PCM_16_BIT only, CLOSE inStream_ first (prevents maxOpenCount=1 preemption / -899!),
+        // then retry with SESSION_ID_ALLOCATE + PCM_I16 + 48kHz (or inRateReq)!
         if (inStream_ && cfg.perfMode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
             && AAudioStream_getPerformanceMode(inStream_) != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
             int tryInRate = (inRateReq > 0) ? inRateReq : 48000;
-            KLOGI("AAudio IN denied FAST (likely RAW mismatch) -> retrying with SESSION_ID_ALLOCATE + I16 @ %d Hz...", tryInRate);
-            AAudioStream* fastIn = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, tryInRate,
-                                                 cfg.inChannels, AAUDIO_FORMAT_PCM_I16, cfg.inputPreset, cfg.outputUsage,
-                                                 cfg.perfMode, cfg.sharingMode, true,
-                                                 inCb, this);
-            if (fastIn) {
-                if (AAudioStream_getPerformanceMode(fastIn) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
-                    || AAudioStream_getSampleRate(fastIn) > AAudioStream_getSampleRate(inStream_)) {
-                    KLOGI("AAudio IN pure-FAST succeeded! perf=%d rate=%d burst=%d",
-                          AAudioStream_getPerformanceMode(fastIn), AAudioStream_getSampleRate(fastIn),
-                          AAudioStream_getFramesPerBurst(fastIn));
-                    AAudioStream_close(inStream_);
-                    inStream_ = fastIn;
-                } else {
-                    AAudioStream_close(fastIn);
-                }
+            KLOGI("AAudio IN denied FAST (likely RAW mismatch) -> closing & retrying with SESSION_ID_ALLOCATE + I16 @ %d Hz...", tryInRate);
+            AAudioStream_close(inStream_);
+            inStream_ = nullptr;
+            inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, tryInRate,
+                                      cfg.inChannels, AAUDIO_FORMAT_PCM_I16, cfg.inputPreset, cfg.outputUsage,
+                                      cfg.perfMode, cfg.sharingMode, true,
+                                      inCb, this);
+            if (inStream_) {
+                KLOGI("AAudio IN pure-FAST reopen: perf=%d rate=%d burst=%d",
+                      AAudioStream_getPerformanceMode(inStream_), AAudioStream_getSampleRate(inStream_),
+                      AAudioStream_getFramesPerBurst(inStream_));
+            } else {
+                // Fallback to original request if I16 reopen failed
+                inStream_ = openOneStream(AAUDIO_DIRECTION_INPUT, cfg.inDeviceId, inRateReq,
+                                          cfg.inChannels, cfg.format, cfg.inputPreset, cfg.outputUsage,
+                                          cfg.perfMode, cfg.sharingMode, false,
+                                          inCb, this);
             }
         }
         if (!inStream_) {

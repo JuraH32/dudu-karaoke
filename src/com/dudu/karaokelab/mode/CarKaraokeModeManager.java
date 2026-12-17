@@ -1,13 +1,16 @@
 package com.dudu.karaokelab.mode;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.media.AudioManager;
 import android.media.AudioRecordingConfiguration;
 import android.os.Build;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
 import com.dudu.karaokelab.dsp.SyuDspClient;
 import org.json.JSONObject;
@@ -41,11 +44,13 @@ public class CarKaraokeModeManager {
     private static final String KEY_AUTO = "auto_car_mode";
     private static final String KEY_ZERO_TA = "opt_zero_ta";
     private static final String KEY_PAUSE_VIS = "opt_pause_visualizer";
+    private static final String KEY_PAUSE_HOTWORD = "opt_pause_hotword";
     private static final String KEY_SUSTAINED = "opt_sustained_perf";
     private static final String KEY_AUTO_ECHO_MASK = "opt_auto_echo_mask";
     private static final String KEY_PREFER_USB = "opt_prefer_usb_mic";
     private static final String KEY_RESTORE_MIC_GAIN = "opt_restore_mic_gain";
     private static final String KEY_SAVED_PRESET = "saved_vocal_preset";
+    private static final String KEY_SAVED_VIS = "saved_voice_interaction_service";
 
     public interface Listener {
         void onCarModeStateChanged(boolean active, String statusSummary);
@@ -60,6 +65,7 @@ public class CarKaraokeModeManager {
     private boolean taZeroedByMode = false;
     private boolean sustainedApplied = false;
     private boolean visualizerHookPaused = false;
+    private boolean hotwordPausedByMode = false;
     private int savedPresetBeforeMode = -1;
 
     public CarKaraokeModeManager(Context ctx, SyuDspClient dspClient, Listener listener) {
@@ -79,6 +85,15 @@ public class CarKaraokeModeManager {
 
     public boolean isPauseVisualizerEnabled() { return prefs.getBoolean(KEY_PAUSE_VIS, true); }
     public void setPauseVisualizerEnabled(boolean v) { prefs.edit().putBoolean(KEY_PAUSE_VIS, v).apply(); }
+
+    public boolean isPauseHotwordEnabled() { return prefs.getBoolean(KEY_PAUSE_HOTWORD, true); }
+    public void setPauseHotwordEnabled(boolean v) { prefs.edit().putBoolean(KEY_PAUSE_HOTWORD, v).apply(); }
+
+    public boolean hasWriteSecureSettings() {
+        return appContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public boolean isHotwordPausedByMode() { return hotwordPausedByMode; }
 
     public boolean isSustainedPerfEnabled() { return prefs.getBoolean(KEY_SUSTAINED, true); }
     public void setSustainedPerfEnabled(boolean v) { prefs.edit().putBoolean(KEY_SUSTAINED, v).apply(); }
@@ -107,6 +122,7 @@ public class CarKaraokeModeManager {
             if (dspClient.isNeutralActive()) dspClient.restoreBackup(null);
             dspClient.restoreMicPreampGain();
         }
+        restoreHotwordService();
         applyDuduVisualizerHook(false);
         broadcastModeChanged(false, false);
         prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
@@ -115,9 +131,10 @@ public class CarKaraokeModeManager {
 
     /**
      * Enters Car Karaoke Mode: snapshots state, zeroes AK7739 TA (safe 6-channel only),
+     * pauses Hey Google voice_interaction_service (when on built-in mic & WRITE_SECURE_SETTINGS granted),
      * engages Sustained Performance Mode, and fires the Visualizer/Ambient-Light pause hook.
      */
-    public void enter(Activity activity, int currentVocalPreset, Runnable onReady) {
+    public void enter(Activity activity, int currentVocalPreset, boolean usingUsbDirect, Runnable onReady) {
         if (active) {
             if (onReady != null) onReady.run();
             return;
@@ -134,15 +151,20 @@ public class CarKaraokeModeManager {
             applySustainedPerformance(activity, true);
         }
 
-        // 2. DuduOS Session-0 Visualizer / Ambient-Light audio-rhythm hook
+        // 2. Reversibly pause Hey Google hotword on built-in mic (~15 ms saved; unnecessary on Direct USB UAC)
+        if (!usingUsbDirect && isPauseHotwordEnabled()) {
+            pauseHotwordService();
+        }
+
+        // 3. DuduOS Session-0 Visualizer / Ambient-Light audio-rhythm hook
         if (isPauseVisualizerEnabled()) {
             applyDuduVisualizerHook(true);
         }
 
-        // 3. Notify listeners / companion automations
+        // 4. Notify listeners / companion automations
         broadcastModeChanged(true, visualizerHookPaused);
 
-        // 4. AK7739 Time Alignment -> 0 ms (6 channels only; safe & reversible!)
+        // 5. AK7739 Time Alignment -> 0 ms (6 channels only; safe & reversible!)
         if (isZeroTaEnabled() && dspClient != null && dspClient.isConnected() && !dspClient.isNeutralActive()) {
             taZeroedByMode = true;
             dspClient.applyNeutralMinLatency(() -> {
@@ -177,7 +199,10 @@ public class CarKaraokeModeManager {
             applySustainedPerformance(activity, false);
         }
 
-        // 2. Restore DuduOS Visualizer / Ambient-Light audio-rhythm hook
+        // 2. Restore Hey Google hotword voice_interaction_service if paused
+        restoreHotwordService();
+
+        // 3. Restore DuduOS Visualizer / Ambient-Light audio-rhythm hook
         if (visualizerHookPaused) {
             applyDuduVisualizerHook(false);
         }
@@ -208,6 +233,44 @@ public class CarKaraokeModeManager {
         notifyListener();
         if (onRestored != null) onRestored.run();
         return presetToRestore;
+    }
+
+    private void pauseHotwordService() {
+        if (!hasWriteSecureSettings()) {
+            Log.i(TAG, "WRITE_SECURE_SETTINGS not granted — skipping Hey Google hotword pause");
+            return;
+        }
+        try {
+            String cur = Settings.Secure.getString(appContext.getContentResolver(), "voice_interaction_service");
+            if (cur != null && !cur.isEmpty()) {
+                prefs.edit().putString(KEY_SAVED_VIS, cur).commit();
+                Settings.Secure.putString(appContext.getContentResolver(), "voice_interaction_service", null);
+                hotwordPausedByMode = true;
+                Log.i(TAG, "Paused voice_interaction_service (saved: " + cur + ")");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to pause voice_interaction_service: " + t.getMessage());
+        }
+    }
+
+    private void restoreHotwordService() {
+        String saved = prefs.getString(KEY_SAVED_VIS, null);
+        if (saved == null || saved.isEmpty()) {
+            hotwordPausedByMode = false;
+            return;
+        }
+        if (!hasWriteSecureSettings()) {
+            hotwordPausedByMode = false;
+            return;
+        }
+        try {
+            Settings.Secure.putString(appContext.getContentResolver(), "voice_interaction_service", saved);
+            prefs.edit().remove(KEY_SAVED_VIS).commit();
+            hotwordPausedByMode = false;
+            Log.i(TAG, "Restored voice_interaction_service: " + saved);
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to restore voice_interaction_service: " + t.getMessage());
+        }
     }
 
     private void applySustainedPerformance(Activity activity, boolean enable) {
@@ -288,8 +351,10 @@ public class CarKaraokeModeManager {
         int bgRec = countBackgroundRecorders(appContext, engineRunning && !usbDirectActive);
         if (usbDirectActive) {
             sb.append("  |  Mic: Direct USB (bypassed)");
+        } else if (hotwordPausedByMode) {
+            sb.append("  |  Hotword: PAUSED (auto-restore)");
         } else if (bgRec > 0) {
-            sb.append("  |  BG Mic: ").append(bgRec).append(" active (Hey Google?)");
+            sb.append("  |  BG Mic: ").append(bgRec).append(" active (Hey Google)");
         } else {
             sb.append("  |  BG Mic: Clear");
         }

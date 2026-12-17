@@ -283,7 +283,13 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         } else if ("sweep_quick".equals(mode)) {
             mainHandler.postDelayed(() -> { selectTab(2); startSweep(false); }, 600);
         } else if ("single".equals(mode)) {
-            mainHandler.postDelayed(() -> { selectTab(2); runSingleTestAsync(); }, 600);
+            int p = intent.getIntExtra("preset", -1);
+            int sr = intent.getIntExtra("rate", 0);
+            int fmt = intent.getIntExtra("format", -1);
+            if (p >= 0) { activeConfig.inputPreset = p; stopAndCloseAllEngines(); }
+            if (sr != 0) { activeConfig.sampleRate = sr; stopAndCloseAllEngines(); }
+            if (fmt >= 0) { activeConfig.format = fmt; stopAndCloseAllEngines(); }
+            mainHandler.postDelayed(() -> { selectTab(2); runSingleTestAsync(); }, 500);
         } else if ("repair_speakers".equals(mode)) {
             mainHandler.postDelayed(() -> {
                 selectTab(3);
@@ -291,6 +297,18 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     dspClient.restoreAllSpeakersSafe(() -> {
                         toast("All 4 speakers repaired (Balance, Gains, C=68, C=69, TA)!");
                         refreshDiagnostics();
+                    });
+                }
+            }, 900);
+        } else if ("test_car_mode".equals(mode)) {
+            mainHandler.postDelayed(() -> {
+                selectTab(0);
+                if (carMode != null) {
+                    carMode.enter(this, activePresetIdx, false, () -> {
+                        refreshCarModeUi();
+                        mainHandler.postDelayed(() -> {
+                            carMode.exit(this, this::refreshCarModeUi);
+                        }, 1800);
                     });
                 }
             }, 900);
@@ -557,7 +575,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 int prev = carMode.exit(this, this::refreshCarModeUi);
                 if (prev >= 0 && prev != activePresetIdx) applyVocalPreset(prev, false);
             } else if (next && karaokeOn && !carMode.isActive()) {
-                carMode.enter(this, activePresetIdx, this::refreshCarModeUi);
+                boolean isUsb = (activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
+                    || activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
+                carMode.enter(this, activePresetIdx, isUsb, this::refreshCarModeUi);
             }
             refreshCarModeUi();
             toast(next ? "Auto Car Karaoke Mode ON (restores car settings on exit)" : "Auto Car Karaoke Mode OFF");
@@ -1263,7 +1283,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                         engineOpen = false; // reopen on Direct USB UAC
                     }
                 }
-                carMode.enter(this, activePresetIdx, this::refreshCarModeUi);
+                boolean isUsb = (activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
+                    || activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
+                carMode.enter(this, activePresetIdx, isUsb, this::refreshCarModeUi);
                 if (carMode.isAutoEchoMaskEnabled() && lastMeasuredRtMs >= 30.0 && lastMeasuredRtMs <= 75.0 && activePresetIdx != 3) {
                     applyVocalPreset(3, false);
                 }
@@ -1306,7 +1328,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (carMode == null) return;
         final String[] items = new String[] {
             "Zero AK7739 Time Alignment (~4 ms saved, auto-restored)",
-            "Pause DuduOS Visualizer / Ambient Rhythm (FastMixer ~15 ms, auto-restored)",
+            "Pause Hey Google Hotword on built-in mic (~15 ms, " + (carMode.hasWriteSecureSettings() ? "READY" : "needs ADB pm grant") + ")",
+            "Pause DuduOS Dock Visualizer / Ambient Rhythm (auto-restored hook)",
             "Sustained Performance CPU mode (prevents thermal jitter)",
             "Auto-switch to Echo Mask at 30-75 ms latency (restores preset)",
             "Auto-prefer Direct USB UAC mic when attached & permitted",
@@ -1314,6 +1337,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         };
         final boolean[] checked = new boolean[] {
             carMode.isZeroTaEnabled(),
+            carMode.isPauseHotwordEnabled(),
             carMode.isPauseVisualizerEnabled(),
             carMode.isSustainedPerfEnabled(),
             carMode.isAutoEchoMaskEnabled(),
@@ -1325,11 +1349,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             .setMultiChoiceItems(items, checked, (dialog, which, isChecked) -> {
                 switch (which) {
                     case 0: carMode.setZeroTaEnabled(isChecked); break;
-                    case 1: carMode.setPauseVisualizerEnabled(isChecked); break;
-                    case 2: carMode.setSustainedPerfEnabled(isChecked); break;
-                    case 3: carMode.setAutoEchoMaskEnabled(isChecked); break;
-                    case 4: carMode.setPreferUsbMicEnabled(isChecked); break;
-                    case 5: carMode.setRestoreMicGainEnabled(isChecked); break;
+                    case 1: carMode.setPauseHotwordEnabled(isChecked); break;
+                    case 2: carMode.setPauseVisualizerEnabled(isChecked); break;
+                    case 3: carMode.setSustainedPerfEnabled(isChecked); break;
+                    case 4: carMode.setAutoEchoMaskEnabled(isChecked); break;
+                    case 5: carMode.setPreferUsbMicEnabled(isChecked); break;
+                    case 6: carMode.setRestoreMicGainEnabled(isChecked); break;
                 }
                 refreshCarModeUi();
             })
@@ -1533,6 +1558,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 ok ? verdict : ("FAILED: " + reason + " (rxPeak=" + String.format(Locale.US, "%.1fdBFS", j.optDouble("rx_peak_dbfs", -99)) + ")"));
 
             if (ok) {
+                Log.i("DUDU_RESULT", String.format(Locale.US,
+                    "SINGLE preset=%d rate=%d RT=%.1fms (FA=%.1f MAX=%.1f) conf=%.2f Lout=%.1f Lin=%.1f U=%.1f [%s]",
+                    activeConfig.inputPreset, activeConfig.sampleRate, rt,
+                    j.optDouble("first_arrival_ms"), j.optDouble("max_peak_ms"),
+                    j.optDouble("conf"), lOut, lIn, u, verdict));
                 lastMeasuredRtMs = rt;
                 updateLatencyBadge(rt);
                 if (activePresetIdx == 3) applyVocalPreset(3, false); // auto-update Echo Mask delay!

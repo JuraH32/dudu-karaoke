@@ -38,28 +38,28 @@ Captured on user's DUDU7 (`uis7870sc_2h10_nosec`, Unisoc UIS7870, Android 13 / A
 | `A1` AAudio LL Shared FLOAT (`2× burst`) | **198.3 ms** | 84.9 ms | 5.9 ms | 104.6 ms | 0 |
 | `A1b` AAudio LL (`1× burst` = 1920 fr) | **163.2 ms** | 56.8 ms | 6.1 ms | 97.5 ms | 0 |
 | `G1` `1× burst` + AK7739 `TA=0` | **159.9 ms** | 57.8 ms | 5.8 ms | 93.4 ms | 0 |
+| **Drive 2: `1× burst` + `UNPROCESSED` 48k I16 + Hey Google auto-paused** | **148.7 ms** (`~144.7 ms` w/ `TA=0`) | 20.0 ms | 40.0 ms | 85.8 ms | 0 |
 
-**90.1 ms already shaved off** the 250 ms baseline with zero xruns — and `com.dudu.karaokelab` is confirmed `isIgnored=true` in `com.syu.ms`, so Spotify/media stays mixed cleanly.
+**101–105 ms already shaved off** the 250 ms baseline with zero xruns — and `com.dudu.karaokelab` is confirmed `isIgnored=true` in `com.syu.ms`, so Spotify/media stays mixed cleanly.
 
 ---
 
-## 3. Exact Hardware Breakdown (Why 160 ms Happens — and What Can Still Drop)
+## 3. Exact Hardware Breakdown (Why ~145–149 ms Happens on Built-In Mic — and What Can Still Drop)
 
-Every millisecond of the **159.9 ms** is now accounted for from `/odm/etc/audio_pcm.xml`, `dumpsys media.audio_flinger`, and `dumpsys media.audio_policy`:
+Every millisecond is now accounted for from `/odm/etc/audio_pcm.xml`, `/proc/asound/pcm`, `dumpsys media.audio_flinger`, and live Drive 2 tests:
 
-1. **Built-In Mic Capture (`card0/pcm2c`, `sprdphone-sc2730`): ~95–100 ms**
-   - `com.google.android.googlequicksearchbox` (`pid 2288`, "Hey Google" hotword, `AUDIO_SOURCE_HOTWORD`) holds `AudioIn_3E` open 24/7 at **`16000 Hz`, `period_size=960` (60 ms period!), `buffer_size=3840` (240 ms ring!)**, `AUDIO_INPUT_FLAG_NONE`.
-   - Every built-in mic capture client is forced onto `AudioIn_3E` and software-upsampled from 16 kHz.
-   - Even if "Hey Google" is disabled, `/odm/etc/audio/audio_policy_configuration_a2dp_offload_disabled.xml` declares `recognition input` with `0x0000 (AUDIO_INPUT_FLAG_NONE)`, and `/odm/etc/audio_pcm.xml` gives `mm_normal` a 40 ms period / 160 ms ring.
-   - **Fix:** **Direct `usbfs` UAC USB Mic (`E2`)** bypasses `AudioIn_3E`, `AudioFlinger`, and `UsbAlsaManager` completely → **`~2–4 ms` capture** (**~90–95 ms saved immediately!**).
+1. **Built-In Mic Capture (`card0/pcm2c`, `FE_ST_CAPTURE_DSP`): ~85–95 ms HARD HAL FLOOR**
+   - Even when Google Hotword (`voice_interaction_service`) is completely paused (`card0/pcm2c = closed`) and our app opens `48000 Hz I16` (`VOICE_RECOGNITION` or `UNPROCESSED`), `audio.primary.whale.so` (`app_scene: 15`) **always** opens `card0/pcm2c` (`FE_ST_CAPTURE_DSP`) at **`16000 Hz`, `period_size=960` (60.0 ms period!), `buffer_size=3840` (240.0 ms ring!)**.
+   - Pausing `voice_interaction_service` via `CarKaraokeModeManager` (using `WRITE_SECURE_SETTINGS` granted once via `pm grant`) still saves **`~14.5 ms`** (`163.2 → 148.7 ms`) and restores cleanly on exit — proven live on Drive 2!
+   - **Proof that built-in mic cannot reach <30 ms:** The 60 ms ALSA capture period on `FE_ST_CAPTURE_DSP` is hardcoded inside Unisoc's `audio.primary.whale.so`.
+   - **Fix:** **Direct `usbfs` UAC USB Mic (`E2`)** bypasses `FE_ST_CAPTURE_DSP`, `AudioFlinger`, and `UsbAlsaManager` completely → **`~2–4 ms` capture** (**~85–90 ms saved immediately!**).
 
 2. **Speaker Output (`card1/pcm1p`, `all-i2s` → AK7739): 57.8 ms today → 43–45 ms floor**
    - `/odm/etc/audio_pcm.xml` hardcodes `<mm_normal rate="96000" period_size="960" period_count="4"/>` = **40.0 ms ALSA ring buffer**. (All other playback profiles in `audio_pcm.xml` are `48000 Hz / 960×4` = 80.0 ms, slower!)
    - `AudioOut_D` DOES run a real **`FastMixer`** (`tid 1083`, `96000 Hz`, `480 frames = 5.0 ms`, `latency = 39.27 ms`, 7 free fast slots).
-   - **Why `FastMixer` was denied (`57.8 ms` instead of `~43–45 ms`):**
-     - `pid 2333` (`android.uid.system` / `com.dudu.autoui` DuduOS launcher) holds an active INSERT **`Visualizer` (`Effect ID 11`) on Global Session 0 (`AUDIO_SESSION_OUTPUT_MIX`)**!
-     - Because of Session-0 `Effect ID 11`, AudioFlinger forces every app through `NormalMixer` → `MonoPipe` (`2880 frames = 30.0 ms`!) → `FastMixer` → ALSA (`40 ms`).
-     - **Potential software win (~13–15 ms):** Disabling the DuduOS music spectrum / ambient-light audio visualizer widget (removing `Effect ID 11` on Session 0) should immediately unlock `AudioOut_D`'s `FastMixer` via our `AAUDIO_SESSION_ID_ALLOCATE` pure-FAST path (`~43–45 ms` output!).
+   - **Exact source of `Effect ID 11` blocking `FastMixer` (verified from `com.dudu.autoui.apk`):**
+     - `pid 2333` = **`com.dudu.autoui`** (DuduOS Launcher) holds an active INSERT **`Visualizer` (`Effect ID 11`) on Global Session 0** for its **"Show Music Visualizer in Dock"** (and Ambient Light **Music Rhythm**).
+     - Because `com.dudu.autoui` has no exported broadcast receiver for its dock visualizer, toggling **"Show Music Visualizer in Dock"** off in DuduOS Settings should immediately drop `Effect ID 11` and unlock `FastMixer` (**~13–15 ms saved**, `L_out` → `~43–45 ms`!).
    - **Hard unrooted ceiling for car speakers:** Because `all-i2s` ALSA ring is fixed at `40.0 ms` in `/odm/etc/audio_pcm.xml` and `media.aaudio` MMAP service is absent on DUDU7, unrooted software playback to the built-in car speakers **cannot go below ~43–45 ms**.
 
 3. **AK7739 DSP + Cabin Air: ~6–7 ms total**
