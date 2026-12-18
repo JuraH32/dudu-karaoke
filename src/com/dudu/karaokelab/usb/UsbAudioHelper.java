@@ -142,6 +142,8 @@ public class UsbAudioHelper {
     private int activeCaptureChannels = 1;
     private float hwGainMinDb = -20f, hwGainMaxDb = 20f, hwGainCurDb = 0f;
     private boolean hwGainSupported = false;
+    private boolean hwBoostSupported = false;
+    private boolean hwBoostEnabled = false;
     private final List<UsbInterface> claimedInterfaces = new ArrayList<>();
 
     public UsbAudioHelper(Context ctx) {
@@ -456,12 +458,13 @@ public class UsbAudioHelper {
             }
         }
 
-        // P1-2: Unmute, set hardware PGA gain to 0 dB (or max if <0), and disable AGC on the capture Feature Unit!
+        // P1-2: Unmute, configure hardware PGA gain (with per-device persistence & unipolar 3.5mm mic default)
+        // and C-Media/UAC1 +20 dB hardware Mic Boost (CS=0x07)!
         activeAcIfaceNum = Math.max(0, parsed.acIfaceNum);
         activeCaptureFuId = parsed.findCaptureFeatureUnit(inAlt.terminalLink);
         activeIsUac2 = parsed.isUac2;
         activeCaptureChannels = inAlt.channels;
-        initCaptureFeatureUnit(conn, activeAcIfaceNum, activeCaptureFuId, activeIsUac2, activeCaptureChannels);
+        initCaptureFeatureUnit(conn, deviceKey(dev), activeAcIfaceNum, activeCaptureFuId, activeIsUac2, activeCaptureChannels);
 
         int chosenOutRate = chosenInRate;
         if (outAlt != null && outTarget != null) {
@@ -501,9 +504,16 @@ public class UsbAudioHelper {
         return null;
     }
 
-    /** P1-2: Unmute, disable FU AGC, read hardware gain range, and initialize to 0 dB (or max if <0). */
-    private void initCaptureFeatureUnit(UsbDeviceConnection conn, int acIf, int fuId, boolean uac2, int channels) {
+    /**
+     * P1-2: Unmute capture Feature Unit, read hardware PGA range, apply persisted/smart gain,
+     * and configure UAC1 +20 dB Mic Boost / AGC (CS=0x07).
+     * Note: On C-Media/Realtek 3.5mm adapters (0..24 dB unipolar range), 0 dB is MINIMUM gain
+     * and CS=0x07 is the physical +20 dB mic preamp boost — defaulting both to 0 makes 3.5mm mics nearly silent!
+     */
+    private void initCaptureFeatureUnit(UsbDeviceConnection conn, String devKey, int acIf, int fuId, boolean uac2, int channels) {
         hwGainSupported = false;
+        hwBoostSupported = false;
+        hwBoostEnabled = false;
         if (fuId < 0) return;
         int wIndex = (fuId << 8) | acIf;
 
@@ -511,8 +521,6 @@ public class UsbAudioHelper {
         byte[] zero = new byte[] { 0 };
         for (int ch = 0; ch <= Math.min(channels, 2); ch++) {
             conn.controlTransfer(0x21, 0x01, (0x01 << 8) | ch, wIndex, zero, 1, 150);
-            // Disable AGC (CS=0x07) so hardware doesn't pump cabin noise & cause feedback!
-            conn.controlTransfer(0x21, 0x01, (0x07 << 8) | ch, wIndex, zero, 1, 150);
         }
 
         // 2. Query Volume range (CS=0x02, signed 1/256 dB)
@@ -549,20 +557,76 @@ public class UsbAudioHelper {
             }
         }
 
+        boolean isUnipolar35mmMic = false;
         if (gotRange && maxQ8 >= minQ8) {
             hwGainSupported = true;
             hwGainMinDb = (minQ8 == Short.MIN_VALUE) ? -40f : (minQ8 / 256.0f);
             hwGainMaxDb = maxQ8 / 256.0f;
-            float targetDb = (hwGainMaxDb >= 0f && hwGainMinDb <= 0f) ? 0f : (hwGainMinDb + 0.8f * (hwGainMaxDb - hwGainMinDb));
+            isUnipolar35mmMic = (hwGainMinDb >= -1.0f && hwGainMaxDb >= 10.0f);
+            String gainPrefKey = "hw_gain_" + devKey;
+            float targetDb;
+            if (prefs.contains(gainPrefKey)) {
+                targetDb = prefs.getFloat(gainPrefKey, 0f);
+            } else if (isUnipolar35mmMic) {
+                // C-Media / Realtek 0..24 dB adapters: default to ~75% (~18 dB), NOT 0 dB minimum!
+                targetDb = Math.round(hwGainMinDb + 0.75f * (hwGainMaxDb - hwGainMinDb));
+            } else if (hwGainMaxDb >= 0f && hwGainMinDb <= 0f) {
+                targetDb = 0f;
+            } else {
+                targetDb = hwGainMinDb + 0.8f * (hwGainMaxDb - hwGainMinDb);
+            }
             setUsbMicHardwareGainDb(conn, targetDb);
         }
+
+        // 3. Probe & configure CS=0x07 (UAC1 AGC / C-Media hardware +20 dB Mic Boost)
+        byte[] agcCur = new byte[1];
+        int rAgc = conn.controlTransfer(0xA1, uac2 ? 0x01 : 0x81, (0x07 << 8) | 0, wIndex, agcCur, 1, 150);
+        if (rAgc < 1) {
+            rAgc = conn.controlTransfer(0xA1, uac2 ? 0x01 : 0x81, (0x07 << 8) | 1, wIndex, agcCur, 1, 150);
+        }
+        if (rAgc >= 1) {
+            hwBoostSupported = true;
+            String boostPrefKey = "hw_boost_" + devKey;
+            boolean wantBoost = prefs.contains(boostPrefKey)
+                ? prefs.getBoolean(boostPrefKey, isUnipolar35mmMic)
+                : isUnipolar35mmMic;
+            setUsbMicBoost(conn, wantBoost);
+        }
+        Log.i(TAG, "USB FU=" + fuId + " dev=" + devKey + " range=" + hwGainMinDb + ".." + hwGainMaxDb
+            + "dB cur=" + hwGainCurDb + "dB boostSup=" + hwBoostSupported + " boostOn=" + hwBoostEnabled);
     }
 
     public void setLiveHardwareGainDb(float db) {
         if (activeConn != null && hwGainSupported && activeCaptureFuId >= 0) {
             setUsbMicHardwareGainDb(activeConn, db);
+            if (activeDevice != null) {
+                prefs.edit().putFloat("hw_gain_" + deviceKey(activeDevice), hwGainCurDb).apply();
+            }
         }
     }
+
+    public void setLiveHardwareBoost(boolean on) {
+        if (activeConn != null && hwBoostSupported && activeCaptureFuId >= 0) {
+            setUsbMicBoost(activeConn, on);
+            if (activeDevice != null) {
+                prefs.edit().putBoolean("hw_boost_" + deviceKey(activeDevice), hwBoostEnabled).apply();
+            }
+        }
+    }
+
+    private void setUsbMicBoost(UsbDeviceConnection conn, boolean on) {
+        byte[] val = new byte[] { (byte) (on ? 1 : 0) };
+        int wIndex = (activeCaptureFuId << 8) | activeAcIfaceNum;
+        for (int ch = 0; ch <= Math.min(activeCaptureChannels, 2); ch++) {
+            conn.controlTransfer(0x21, 0x01, (0x07 << 8) | ch, wIndex, val, 1, 150);
+        }
+        hwBoostEnabled = on;
+    }
+
+    public boolean isHwGainSupported() { return hwGainSupported; }
+    public float getHwGainCurDb() { return hwGainCurDb; }
+    public boolean isHwBoostSupported() { return hwBoostSupported; }
+    public boolean isHwBoostEnabled() { return hwBoostEnabled; }
 
     private void setUsbMicHardwareGainDb(UsbDeviceConnection conn, float db) {
         float clamped = Math.max(hwGainMinDb, Math.min(hwGainMaxDb, db));
@@ -577,7 +641,8 @@ public class UsbAudioHelper {
 
     public String getHwGainSummary() {
         if (!hwGainSupported) return "USB HW PGA: n/a";
-        return String.format(Locale.US, "USB HW PGA: %.1f dB (range %.0f..%.0f dB)", hwGainCurDb, hwGainMinDb, hwGainMaxDb);
+        String boostStr = hwBoostSupported ? (hwBoostEnabled ? "  [+20dB BOOST ON]" : "  [Boost OFF]") : "";
+        return String.format(Locale.US, "USB HW PGA: %.1f dB (%.0f..%.0f dB)%s", hwGainCurDb, hwGainMinDb, hwGainMaxDb, boostStr);
     }
 
     private void cleanupFailedClaim(UsbDeviceConnection conn) {
@@ -617,6 +682,8 @@ public class UsbAudioHelper {
         activeAcIfaceNum = -1;
         activeCaptureFuId = -1;
         hwGainSupported = false;
+        hwBoostSupported = false;
+        hwBoostEnabled = false;
     }
 
     private static UsbInterface findInterface(UsbDevice dev, int ifNum, int alt) {

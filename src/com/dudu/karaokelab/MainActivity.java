@@ -88,7 +88,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private float slapDelayMs = 95.0f;
     private float slapFeedback = 0.18f;
     private float hpfHz = 160f;
-    private float gateThrDb = -26f;
+    private float gateThrDb = -34f;
     private boolean gateEnabled = true;
     private float eqPresDb = 4f;
     private float eqAirDb = 2f;
@@ -135,6 +135,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private final List<String> quickLabels = new ArrayList<>();
     private TextView akMicGainLabel;
     private TextView usbHwGainLabel;
+    private Button usbBoostBtn;
+    private SeekBar usbHwGainSb;
     private SeekBar revWetSb, slapWetSb, slapDelaySb, hpfSb, gateSb, eqPresSb, eqAirSb;
 
     // Tab 2: Lab
@@ -262,6 +264,18 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         ensurePermissions();
         applyVocalPreset(1, false);
         refreshDevicesAndUsb();
+        if (selectedUsbDevice != null) {
+            activeConfig.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
+            updateKaraokeUi();
+            String ar = getIntent() != null ? getIntent().getStringExtra("autorun") : null;
+            if ((ar == null || ar.isEmpty()) && usbHelper.hasPermission(selectedUsbDevice)) {
+                mainHandler.postDelayed(() -> {
+                    if (!engineOpen && !sweepActive && !fastMixerWatcherActive) {
+                        applyActiveEngineAsync(false);
+                    }
+                }, 400);
+            }
+        }
         refreshDiagnostics();
         handleUsbIntent(getIntent());
         handleAutorunIntent(getIntent());
@@ -501,8 +515,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         hdr.addView(headerLatencyBadge);
 
         Button panicBtn = UiKit.pillButton(this, "PANIC MUTE", UiKit.RED, 0xFFFFFFFF);
-        panicBtn.setTextSize(16);
-        panicBtn.setLayoutParams(new LinearLayout.LayoutParams(UiKit.dp(this, 140), UiKit.dp(this, 56)));
+        panicBtn.setTextSize(14);
+        panicBtn.setSingleLine(true);
+        panicBtn.setPadding(UiKit.dp(this, 10), 0, UiKit.dp(this, 10), 0);
+        panicBtn.setLayoutParams(new LinearLayout.LayoutParams(UiKit.dp(this, 148), UiKit.dp(this, 56)));
         panicBtn.setOnClickListener(v -> triggerPanicMute());
         hdr.addView(panicBtn);
         return hdr;
@@ -636,8 +652,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         col1.addView(fastMixerBtn);
 
         Button quickRetestBtn = UiKit.pillButton(this, "Quick Latency Test (2s)", UiKit.PANEL_ALT, UiKit.CYAN);
+        quickRetestBtn.setTextSize(13);
+        quickRetestBtn.setPadding(UiKit.dp(this, 8), 0, UiKit.dp(this, 8), 0);
         LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(this, 44));
+            LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(this, 46));
         qlp.topMargin = UiKit.dp(this, 6);
         quickRetestBtn.setLayoutParams(qlp);
         quickRetestBtn.setOnClickListener(v -> { selectTab(2); runSingleTestAsync(); });
@@ -782,10 +800,32 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
         usbHwGainLabel = UiKit.label(this, "USB HW PGA Gain: n/a", 12, UiKit.SUBTEXT, true);
         col2.addView(usbHwGainLabel);
-        col2.addView(UiKit.sliderRow(this, "USB Mic HW Gain", -20f, 24f, 2f, 0f, "dB", val -> {
-            usbHelper.setLiveHardwareGainDb(val);
-            usbHwGainLabel.setText(usbHelper.getHwGainSummary());
-        }));
+        usbBoostBtn = UiKit.pillButton(this, "USB +20dB Mic Boost: n/a", UiKit.PANEL_ALT, UiKit.SUBTEXT);
+        usbBoostBtn.setTextSize(12);
+        LinearLayout.LayoutParams ublp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(this, 36));
+        ublp.topMargin = UiKit.dp(this, 4);
+        ublp.bottomMargin = UiKit.dp(this, 2);
+        usbBoostBtn.setLayoutParams(ublp);
+        usbBoostBtn.setOnClickListener(v -> {
+            if (!usbHelper.isHwBoostSupported()) {
+                toast("This USB mic has no hardware +20 dB boost switch");
+                return;
+            }
+            boolean next = !usbHelper.isHwBoostEnabled();
+            usbHelper.setLiveHardwareBoost(next);
+            syncUsbHwGainUi();
+            toast(next ? "USB Hardware +20 dB Mic Boost ON" : "USB Hardware +20 dB Mic Boost OFF");
+        });
+        col2.addView(usbBoostBtn);
+        LinearLayout uhwRow = UiKit.sliderRow(this, "USB Mic HW Gain", -20f, 24f, 2f, 0f, "dB", val -> {
+            if (!syncingSliders) {
+                usbHelper.setLiveHardwareGainDb(val);
+                usbHwGainLabel.setText(usbHelper.getHwGainSummary());
+            }
+        });
+        usbHwGainSb = (SeekBar) uhwRow.getTag();
+        col2.addView(uhwRow);
 
         c2sv.addView(col2);
         row.addView(c2sv);
@@ -820,19 +860,19 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void applyVocalPreset(int idx, boolean showToast) {
         activePresetIdx = idx;
         if (idx == 0) { // Clean Vocal
-            hpfHz = 140f; eqPresDb = 2f; eqAirDb = 1f; gateThrDb = -28f;
+            hpfHz = 140f; eqPresDb = 2f; eqAirDb = 1f; gateThrDb = -36f;
             compThrDb = -20f; compRatio = 2.5f; compMakeupDb = 3f;
             reverbWet = 0.08f; reverbRoom = 0.40f; slapbackWet = 0f; dryGainDb = 0f;
-        } else if (idx == 1) { // Car Karaoke (default, tuned for car speakers + USB mic)
-            hpfHz = 160f; eqPresDb = 4f; eqAirDb = 2f; gateThrDb = -26f;
+        } else if (idx == 1) { // Car Karaoke (default, tuned for car speakers + USB/wireless mic)
+            hpfHz = 160f; eqPresDb = 4f; eqAirDb = 2f; gateThrDb = -34f;
             compThrDb = -22f; compRatio = 3.0f; compMakeupDb = 4f;
             reverbWet = 0.18f; reverbRoom = 0.50f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 2) { // Hall Echo
-            hpfHz = 150f; eqPresDb = 3f; eqAirDb = 2f; gateThrDb = -26f;
+            hpfHz = 150f; eqPresDb = 3f; eqAirDb = 2f; gateThrDb = -34f;
             compThrDb = -22f; compRatio = 3.0f; compMakeupDb = 4f;
             reverbWet = 0.34f; reverbRoom = 0.80f; slapbackWet = 0.16f; slapDelayMs = 110f; slapFeedback = 0.25f; dryGainDb = 0f;
         } else { // Echo Mask (30-65 ms latency!)
-            hpfHz = 160f; eqPresDb = 2f; eqAirDb = 0f; gateThrDb = -24f;
+            hpfHz = 160f; eqPresDb = 2f; eqAirDb = 0f; gateThrDb = -32f;
             compThrDb = -20f; compRatio = 3.0f; compMakeupDb = 3f;
             reverbWet = 0.16f; reverbRoom = 0.55f; slapbackWet = 0.30f; slapFeedback = 0.18f; dryGainDb = -6f;
             slapDelayMs = (lastMeasuredRtMs > 20.0 && lastMeasuredRtMs < 150.0)
@@ -1570,8 +1610,35 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         bigKaraokeBtn.setTextColor(karaokeOn ? UiKit.BG : UiKit.TEXT);
         headerStatusTv.setText(karaokeOn ? "KARAOKE LAB  ●  LIVE (FGS ACTIVE)" : (engineOpen ? "KARAOKE LAB  ●  ENGINE READY" : "KARAOKE LAB  ●  IDLE"));
         headerEngineTv.setText(activeConfig.shortSummary());
-        if (usbHwGainLabel != null) usbHwGainLabel.setText(usbHelper.getHwGainSummary());
+        syncUsbHwGainUi();
         refreshCarModeUi();
+    }
+
+    private void syncUsbHwGainUi() {
+        if (usbHwGainLabel != null) usbHwGainLabel.setText(usbHelper.getHwGainSummary());
+        if (usbHwGainSb != null && usbHelper.isHwGainSupported()) {
+            syncingSliders = true;
+            try {
+                setSliderVal(usbHwGainSb, -20f, 2f, usbHelper.getHwGainCurDb());
+            } finally {
+                syncingSliders = false;
+            }
+        }
+        if (usbBoostBtn != null) {
+            if (!usbHelper.isHwBoostSupported()) {
+                usbBoostBtn.setText("USB +20dB Mic Boost: n/a");
+                usbBoostBtn.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, UiKit.BORDER, 8));
+                usbBoostBtn.setTextColor(UiKit.SUBTEXT);
+            } else if (usbHelper.isHwBoostEnabled()) {
+                usbBoostBtn.setText("USB +20dB Mic Boost: ON");
+                usbBoostBtn.setBackground(UiKit.roundedBg(this, UiKit.GREEN, UiKit.GREEN, 8));
+                usbBoostBtn.setTextColor(UiKit.BG);
+            } else {
+                usbBoostBtn.setText("USB +20dB Mic Boost: OFF");
+                usbBoostBtn.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, UiKit.AMBER, 8));
+                usbBoostBtn.setTextColor(UiKit.TEXT);
+            }
+        }
     }
 
     private void pushVocalParams() {
