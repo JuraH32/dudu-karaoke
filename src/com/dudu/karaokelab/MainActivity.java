@@ -15,6 +15,8 @@ import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -38,6 +40,7 @@ import android.widget.ViewFlipper;
 import com.dudu.karaokelab.audio.EngineConfig;
 import com.dudu.karaokelab.audio.JavaAudioEngine;
 import com.dudu.karaokelab.audio.NativeAudioEngine;
+import com.dudu.karaokelab.audio.PlaybackCaptureBridge;
 import com.dudu.karaokelab.audio.SweepRunner;
 import com.dudu.karaokelab.diag.AudioDiagnostics;
 import com.dudu.karaokelab.dsp.DspSnapshot;
@@ -56,6 +59,7 @@ import java.util.Locale;
 public class MainActivity extends Activity implements SyuDspClient.Listener, KaraokeService.ActionListener {
     private static final String TAG = "KaraokeLabUI";
     private static final int REQ_PERMISSIONS = 42;
+    private static final int REQ_MEDIA_PROJECTION = 43;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
@@ -123,6 +127,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private TextView carModeStatusTv;
     private Button carModeToggleBtn;
     private Button fastMixerBtn;
+    private Button musicCaptureBtn;
+    private PlaybackCaptureBridge musicBridge;
+    private boolean musicCaptureStarting = false;
+    private long lastMusicUiNs = 0;
     private volatile boolean fastMixerWatcherActive = false;
     private VuMeterView vuMeterView;
     private TextView liveGateHowlTv;
@@ -242,6 +250,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         javaEngine = new JavaAudioEngine(this);
         sweepRunner = new SweepRunner(this, usbHelper, dspClient, javaEngine);
         KaraokeService.setActionListener(this);
+        musicBridge = new PlaybackCaptureBridge(this);
+        musicBridge.setListener((running, reason) -> {
+            if (!running) {
+                KaraokeService.stopProjection(this);
+                if (!isFinishing()) toast("Music capture stopped: " + reason);
+            }
+            updateMusicCaptureUi();
+        });
 
         // Read native AudioManager rate & burst so OpenSL & AAudio match HAL period!
         AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -344,16 +360,65 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 }
             }, 500);
         } else if ("usb_e2".equals(mode)) {
+            // Optional: --ei bursts 1 (explicit, honoured exactly: 1x burst soak) / --ei buffer_frames 480
+            final boolean explicitBursts = intent.hasExtra("bursts");
+            final int bursts = intent.getIntExtra("bursts", 1);
+            final int bufferFrames = Math.max(0, intent.getIntExtra("buffer_frames", 0));
             mainHandler.postDelayed(() -> {
                 selectTab(2);
                 refreshDevicesAndUsb();
                 stopAndCloseAllEngines();
                 activeConfig.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
-                activeConfig.bufferBursts = 1;
+                activeConfig.bufferBursts = bursts > 0 ? bursts : 1;
+                activeConfig.exactBufferBursts = explicitBursts;
+                activeConfig.bufferFrames = bufferFrames;
                 activeConfig.usbReapInCallback = true;
                 activeConfig.sharingMode = EngineConfig.SHARING_SHARED;
+                Log.i("DUDU_E2", "autorun usb_e2: bursts=" + activeConfig.bufferBursts + (explicitBursts ? " (explicit)" : " (auto)")
+                    + " buffer_frames=" + bufferFrames);
                 runSingleTestAsync();
             }, 500);
+        } else if ("usb_e3".equals(mode)) {
+            // adb shell am start -n com.dudu.karaokelab/.MainActivity --es autorun usb_e3 [--ez karaoke true] [--ef music_gain 0.8]
+            final boolean karaoke = intent.getBooleanExtra("karaoke", false);
+            final float musicGain = intent.getFloatExtra("music_gain", -1f);
+            mainHandler.postDelayed(() -> {
+                selectTab(1);
+                refreshDevicesAndUsb();
+                stopAndCloseAllEngines();
+                activeConfig.backend = EngineConfig.BACKEND_USB_UAC_DUPLEX;
+                activeConfig.sampleRate = 48000;
+                if (musicGain >= 0f) NativeAudioEngine.nativeSetMusicMixGain(musicGain);
+                UsbDevice d = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
+                if (d == null) {
+                    Log.w("DUDU_E3", "autorun usb_e3: no USB audio device attached");
+                    return;
+                }
+                Log.i("DUDU_E3", "autorun usb_e3: device " + d.getProductName() + " (" + UsbAudioHelper.deviceKey(d)
+                    + ") perm=" + usbHelper.hasPermission(d) + " karaoke=" + karaoke);
+                if (!usbHelper.hasPermission(d)) {
+                    usbHelper.requestPermission(d);
+                    Log.w("DUDU_E3", "autorun usb_e3: requested USB permission; re-run after approving");
+                    return;
+                }
+                selectedUsbDevice = d;
+                applyActiveEngineAsync(karaoke, () -> {
+                    Log.i("DUDU_E3", "E3 " + (engineOpen ? "RUNNING" : "FAILED") + ": " + activeConfig.shortSummary());
+                    Log.i("DUDU_E3", "E3 telemetry: " + NativeAudioEngine.nativeGetTelemetryJson());
+                    Log.i("DUDU_E3", "E3 music: " + (musicBridge != null ? musicBridge.statusSummary() : "n/a"));
+                });
+            }, 500);
+        } else if ("ta_rebase".equals(mode)) {
+            mainHandler.postDelayed(() -> {
+                if (dspClient != null && dspClient.isConnected()) {
+                    dspClient.applyRebasedMinLatency(() -> {
+                        toast("AK7739 TA rebased (imaging kept) — undo with TA restore");
+                        refreshDiagnostics();
+                    });
+                } else {
+                    Log.w("SyuDspClient", "autorun ta_rebase: DSP service not connected");
+                }
+            }, 900);
         }
     }
 
@@ -425,6 +490,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (isChangingConfigurations()) return;
 
         KaraokeService.setActionListener(null);
+        if (musicBridge != null) musicBridge.stop("activity destroyed");
+        KaraokeService.stopProjection(this);
         KaraokeService.stop(this);
         if (sweepRunner != null) sweepRunner.cancel();
         fastMixerWatcherActive = false;
@@ -446,6 +513,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     @Override public void onServiceToggleMute() { mainHandler.post(() -> setKaraokeActive(!karaokeOn)); }
     @Override public void onServiceStop() {
         mainHandler.post(() -> {
+            if (musicBridge != null) musicBridge.stop("notification Stop");
             karaokeOn = false;
             stopAndCloseAllEngines();
             if (carMode != null) {
@@ -650,6 +718,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         fastMixerBtn.setLayoutParams(fmlp);
         fastMixerBtn.setOnClickListener(v -> onUnlockFastMixerClicked());
         col1.addView(fastMixerBtn);
+
+        musicCaptureBtn = UiKit.pillButton(this, "Music Capture (E3 AUX): OFF", UiKit.PANEL_ALT, UiKit.TEXT);
+        musicCaptureBtn.setTextSize(13);
+        LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(this, 42));
+        mclp.topMargin = UiKit.dp(this, 4);
+        musicCaptureBtn.setLayoutParams(mclp);
+        musicCaptureBtn.setOnClickListener(v -> onMusicCaptureClicked());
+        col1.addView(musicCaptureBtn);
 
         Button quickRetestBtn = UiKit.pillButton(this, "Quick Latency Test (2s)", UiKit.PANEL_ALT, UiKit.CYAN);
         quickRetestBtn.setTextSize(13);
@@ -962,6 +1039,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             new int[] { 10, 21, 22, 44 },
             10, v -> {
                 activeConfig.bufferBursts = v / 10;
+                activeConfig.bufferFrames = 0;
+                activeConfig.exactBufferBursts = false;
                 activeConfig.ringMarginMs = (v % 10 == 0) ? 0.5f : (float) (v % 10);
             }));
 
@@ -1654,6 +1733,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     }
 
     private void applyActiveEngineAsync(boolean enableKaraokeAfter) {
+        applyActiveEngineAsync(enableKaraokeAfter, null);
+    }
+
+    private void applyActiveEngineAsync(boolean enableKaraokeAfter, Runnable after) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ensurePermissions();
             return;
@@ -1677,8 +1760,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     if (claimErr != null) {
                         err = claimErr;
                     } else {
+                        Log.i("DUDU_USB", String.format(Locale.US,
+                            "USB claim OK: IN ep=0x%02x maxPkt=%d ch=%d %dB rate=%d int=%d | OUT ep=0x%02x maxPkt=%d ch=%d %dB rate=%d int=%d",
+                            c.usbInEp, c.usbInMaxPkt, c.usbInChannels, c.usbInSubframeBytes, c.usbInSampleRate, c.usbInBInterval,
+                            c.usbOutEp, c.usbOutMaxPkt, c.usbOutChannels, c.usbOutSubframeBytes, c.usbOutSampleRate, c.usbOutBInterval));
                         ok = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
-                        if (!ok) usbHelper.releaseClaimed(true);
+                        if (!ok) {
+                            Log.e("DUDU_USB", "Native USB engine failed: " + NativeAudioEngine.nativeGetTelemetryJson());
+                            usbHelper.releaseClaimed(true);
+                        }
                     }
                 }
             } else if (c.backend == EngineConfig.BACKEND_JAVA_FAST) {
@@ -1710,6 +1800,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 }
                 updateKaraokeUi();
                 refreshTelemetryUi();
+                if (after != null) after.run();
             });
         }, "EngineOpener").start();
     }
@@ -1959,6 +2050,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     // ==================== METERS, AUTO-RECOVERY & DIAGNOSTICS ====================
 
     private void updateLiveMeters() {
+        if (musicBridge != null && musicBridge.isRunning() && System.nanoTime() - lastMusicUiNs > 250_000_000L) {
+            lastMusicUiNs = System.nanoTime();
+            updateMusicCaptureUi();
+        }
         NativeAudioEngine.nativeGetMeters(meterBuf);
         // P0-7: Detect AAudio ERROR_DISCONNECTED (-899) and auto-recover cleanly!
         // (USB -ENODEV/-ESHUTDOWN are handled by ACTION_USB_DEVICE_DETACHED/ATTACHED so we preserve resumeOnUsbAttach.)
@@ -1981,6 +2076,93 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 "GATE:%s HOWL:%s | L:%.0fdB R:%.0fdB | RING:%.1fms (m:%.1f) XR:%.0f/%.0f",
                 gateOpen ? "OPEN" : "shut", howlTxt, lDb, rDb, meterBuf[9], meterBuf[19], meterBuf[7], meterBuf[8]));
             liveGateHowlTv.setTextColor(muted ? UiKit.RED : (howling ? UiKit.AMBER : UiKit.TEXT));
+        }
+    }
+
+    // ==================== E3 MUSIC CAPTURE (AudioPlaybackCapture -> USB OUT / DUDU7 AUX) ====================
+
+    private void onMusicCaptureClicked() {
+        if (musicBridge == null || musicCaptureStarting) return;
+        if (musicBridge.isRunning()) {
+            musicBridge.stop("user");
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            ensurePermissions();
+            return;
+        }
+        if (activeConfig.backend != EngineConfig.BACKEND_USB_UAC_DUPLEX) {
+            toast("Note: captured music is only mixed into the USB Dup (E3) output");
+        }
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (mpm == null) { toast("MediaProjection not available"); return; }
+        try {
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION);
+        } catch (Exception e) {
+            toast("Cannot request capture: " + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_MEDIA_PROJECTION) return;
+        if (resultCode != RESULT_OK || data == null) {
+            toast("Music capture permission denied");
+            return;
+        }
+        // Android requires a foreground service of type mediaProjection BEFORE getMediaProjection().
+        musicCaptureStarting = true;
+        updateMusicCaptureUi();
+        KaraokeService.startForProjection(this, activeConfig.shortSummary());
+        final long deadline = System.currentTimeMillis() + 3000;
+        final Intent resultData = new Intent(data);
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (!KaraokeService.isProjectionForeground() && System.currentTimeMillis() < deadline) {
+                    mainHandler.postDelayed(this, 50);
+                    return;
+                }
+                startMusicCapture(resultCode, resultData);
+            }
+        });
+    }
+
+    private void startMusicCapture(int resultCode, Intent data) {
+        musicCaptureStarting = false;
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        MediaProjection mp = null;
+        try {
+            if (mpm != null) mp = mpm.getMediaProjection(resultCode, data);
+        } catch (Exception e) {
+            Log.e("DUDU_MUSIC", "getMediaProjection failed (projection FGS=" + KaraokeService.isProjectionForeground() + ")", e);
+        }
+        boolean ok = mp != null && musicBridge.start(mp);
+        if (!ok) {
+            KaraokeService.stopProjection(this);
+            toast("Music capture failed: " + (mp == null ? "no MediaProjection" : musicBridge.getLastError()));
+        } else {
+            toast("Music capture ON → mixed into USB Dup (E3) output");
+        }
+        updateMusicCaptureUi();
+    }
+
+    private void updateMusicCaptureUi() {
+        if (musicCaptureBtn == null) return;
+        if (musicCaptureStarting) {
+            musicCaptureBtn.setText("Music Capture (E3 AUX): starting...");
+            return;
+        }
+        if (musicBridge != null && musicBridge.isRunning()) {
+            float db = musicBridge.getMusicRmsDbfs();
+            musicCaptureBtn.setText(String.format(Locale.US, "Music Capture (E3 AUX): ON  %.1f dBFS%s",
+                db, db <= -90f ? " (silent)" : ""));
+            musicCaptureBtn.setBackground(UiKit.roundedBg(this, db <= -90f ? UiKit.AMBER : UiKit.GREEN, UiKit.BORDER, 8));
+            musicCaptureBtn.setTextColor(UiKit.BG);
+        } else {
+            musicCaptureBtn.setText("Music Capture (E3 AUX): OFF");
+            musicCaptureBtn.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, UiKit.BORDER, 8));
+            musicCaptureBtn.setTextColor(UiKit.TEXT);
         }
     }
 
@@ -2236,6 +2418,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         activeConfig.outChannels = src.outChannels;
         activeConfig.inputChannelMode = src.inputChannelMode;
         activeConfig.bufferBursts = src.bufferBursts;
+        activeConfig.bufferFrames = src.bufferFrames;
+        activeConfig.exactBufferBursts = src.exactBufferBursts;
         activeConfig.inDeviceId = src.inDeviceId;
         activeConfig.outDeviceId = src.outDeviceId;
         activeConfig.ringMarginMs = src.ringMarginMs;

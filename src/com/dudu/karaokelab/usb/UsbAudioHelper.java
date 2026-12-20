@@ -18,9 +18,11 @@ import com.dudu.karaokelab.audio.NativeAudioEngine;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Unrooted USB Audio Class (UAC1 / UAC2) descriptor parser, smart mic scorer (avoids DVR cams!),
@@ -86,18 +88,50 @@ public class UsbAudioHelper {
         public Map<Integer, Integer> unitToSource = new HashMap<>();
         public Map<Integer, Integer> terminalToClock = new HashMap<>();
         public Map<Integer, Integer> selectorToClock = new HashMap<>();
+        /** wTerminalType of every Input/Output Terminal (0x0101 = USB streaming). */
+        public Map<Integer, Integer> terminalTypes = new HashMap<>();
+        public Set<Integer> outputTerminals = new HashSet<>();
         public int firstClockSourceId = -1;
         public String rawHexSnippet = "";
 
+        public static final int TT_USB_STREAMING = 0x0101;
+
+        /**
+         * Returns the Feature Unit on the capture chain feeding the IN streaming Output Terminal, or -1.
+         * SAFETY: there is deliberately NO fallback to "the first Feature Unit". On e.g. TI PCM2902
+         * (08bb:2902) the only FU (#3) sits on the playback chain and controls DAC volume/mute; writing
+         * mic gain/unmute to it can blast headphone/AUX OUT to 0 dB. An FU is only returned if it is
+         * reached by walking bSourceID back from the capture terminal AND is not on any playback chain.
+         */
         public int findCaptureFeatureUnit(int streamingOutputTerminalId) {
+            if (streamingOutputTerminalId <= 0 || !outputTerminals.contains(streamingOutputTerminalId)) return -1;
+            Integer otType = terminalTypes.get(streamingOutputTerminalId);
+            if (otType != null && otType != TT_USB_STREAMING) return -1; // not a capture (USB-streaming) OT
+            Set<Integer> playback = playbackChainUnits();
             int cur = streamingOutputTerminalId;
             for (int depth = 0; depth < 8; depth++) {
                 Integer src = unitToSource.get(cur);
-                if (src == null) break;
-                if (featureUnits.contains(src)) return src;
+                if (src == null || src == cur) break;
+                if (featureUnits.contains(src)) return playback.contains(src) ? -1 : src;
                 cur = src;
             }
-            return featureUnits.isEmpty() ? -1 : featureUnits.get(0);
+            return -1;
+        }
+
+        /** Every unit reachable (via bSourceID) from a non-streaming Output Terminal = speaker/headphone/line-out. */
+        public Set<Integer> playbackChainUnits() {
+            Set<Integer> out = new HashSet<>();
+            for (int ot : outputTerminals) {
+                Integer type = terminalTypes.get(ot);
+                if (type == null || type == TT_USB_STREAMING) continue;
+                int cur = ot;
+                for (int depth = 0; depth < 8; depth++) {
+                    Integer src = unitToSource.get(cur);
+                    if (src == null || !out.add(src)) break;
+                    cur = src;
+                }
+            }
+            return out;
         }
 
         public StreamAlt pickBestInput(int preferredRate) {
@@ -286,10 +320,14 @@ public class UsbAudioHelper {
                 if (sub == 0x01 && len >= 5) { // HEADER
                     int bcd = (d[i + 3] & 0xFF) | ((d[i + 4] & 0xFF) << 8);
                     if (bcd >= 0x0200) p.isUac2 = true;
-                } else if (sub == 0x02 && p.isUac2 && len >= 8) { // UAC2 INPUT_TERMINAL
-                    p.terminalToClock.put(d[i + 3] & 0xFF, d[i + 7] & 0xFF);
+                } else if (sub == 0x02 && len >= 6) { // INPUT_TERMINAL (wTerminalType = d[4..5])
+                    int tid = d[i + 3] & 0xFF;
+                    p.terminalTypes.put(tid, (d[i + 4] & 0xFF) | ((d[i + 5] & 0xFF) << 8));
+                    if (p.isUac2 && len >= 8) p.terminalToClock.put(tid, d[i + 7] & 0xFF);
                 } else if (sub == 0x03 && len >= 8) { // OUTPUT_TERMINAL (UAC1 & UAC2 bSourceID = d[7])
                     int tid = d[i + 3] & 0xFF;
+                    p.outputTerminals.add(tid);
+                    p.terminalTypes.put(tid, (d[i + 4] & 0xFF) | ((d[i + 5] & 0xFF) << 8));
                     p.unitToSource.put(tid, d[i + 7] & 0xFF);
                     if (p.isUac2 && len >= 9) p.terminalToClock.put(tid, d[i + 8] & 0xFF);
                 } else if (sub == 0x05 && len >= 6) { // SELECTOR_UNIT
@@ -439,7 +477,7 @@ public class UsbAudioHelper {
                 inAlt.discreteRates = uac2Rates;
                 chosenInRate = inAlt.chooseRate(prefRate);
             }
-            setUac2ClockRate(conn, parsed.acIfaceNum, inAlt.clockSourceId, chosenInRate);
+            chosenInRate = setUac2ClockRateChecked(conn, parsed.acIfaceNum, inAlt.clockSourceId, chosenInRate, "IN");
         }
 
         // Activate IN alt-setting
@@ -451,11 +489,20 @@ public class UsbAudioHelper {
         // UAC1: set endpoint sampling frequency AFTER setInterface (retry before if stalled)
         if (!inAlt.isUac2 && (inAlt.epRateControlSupported || inAlt.discreteRates.size() > 1 || inAlt.minRate > 0)) {
             int sr = setUac1EndpointRate(conn, inAlt.endpointAddr, chosenInRate);
+            boolean inRateOk = sr >= 0;
             if (sr < 0) {
-                if (inZero != null) conn.setInterface(inZero);
-                setUac1EndpointRate(conn, inAlt.endpointAddr, chosenInRate);
-                conn.setInterface(inTarget);
+                boolean z = (inZero != null) && conn.setInterface(inZero);
+                int sr2 = setUac1EndpointRate(conn, inAlt.endpointAddr, chosenInRate);
+                inRateOk = sr2 >= 0;
+                boolean back = conn.setInterface(inTarget);
+                Log.w(TAG, "UAC1 IN rate retry: setInterface(alt0)=" + z + " SET_CUR=" + sr2
+                    + " setInterface(IN alt=" + inAlt.altSetting + ")=" + back);
+                if (!back) {
+                    cleanupFailedClaim(conn);
+                    return "setInterface(IN alt=" + inAlt.altSetting + ") failed after rate retry";
+                }
             }
+            chosenInRate = readBackUac1Rate(conn, inAlt.endpointAddr, chosenInRate, inRateOk, "IN");
         }
 
         // P1-2: Unmute, configure hardware PGA gain (with per-device persistence & unipolar 3.5mm mic default)
@@ -464,17 +511,29 @@ public class UsbAudioHelper {
         activeCaptureFuId = parsed.findCaptureFeatureUnit(inAlt.terminalLink);
         activeIsUac2 = parsed.isUac2;
         activeCaptureChannels = inAlt.channels;
+        if (activeCaptureFuId < 0) {
+            Log.w(TAG, "No Feature Unit proven on the capture terminal chain (OT=" + inAlt.terminalLink
+                + ", FUs=" + parsed.featureUnits + ", playback-chain units=" + parsed.playbackChainUnits()
+                + ") -> hasHwGain=false; NOT touching any Feature Unit (avoids DAC volume/mute blast)");
+        }
         initCaptureFeatureUnit(conn, deviceKey(dev), activeAcIfaceNum, activeCaptureFuId, activeIsUac2, activeCaptureChannels);
 
         int chosenOutRate = chosenInRate;
         if (outAlt != null && outTarget != null) {
             chosenOutRate = outAlt.chooseRate(chosenInRate);
             if (outAlt.isUac2 && outAlt.clockSourceId > 0) {
-                setUac2ClockRate(conn, parsed.acIfaceNum, outAlt.clockSourceId, chosenOutRate);
+                chosenOutRate = setUac2ClockRateChecked(conn, parsed.acIfaceNum, outAlt.clockSourceId, chosenOutRate, "OUT");
             }
-            conn.setInterface(outTarget);
-            if (!outAlt.isUac2 && (outAlt.epRateControlSupported || outAlt.discreteRates.size() > 1)) {
-                setUac1EndpointRate(conn, outAlt.endpointAddr, chosenOutRate);
+            if (!conn.setInterface(outTarget)) {
+                Log.e(TAG, "setInterface(OUT if=" + outAlt.ifaceNum + " alt=" + outAlt.altSetting + ") failed");
+                cleanupFailedClaim(conn);
+                return "setInterface(OUT alt=" + outAlt.altSetting + ") failed";
+            }
+            Log.i(TAG, "setInterface(OUT if=" + outAlt.ifaceNum + " alt=" + outAlt.altSetting + ") OK");
+            if (!outAlt.isUac2 && (outAlt.epRateControlSupported || outAlt.discreteRates.size() > 1 || outAlt.minRate > 0)) {
+                int sr = setUac1EndpointRate(conn, outAlt.endpointAddr, chosenOutRate);
+                if (sr < 0) Log.w(TAG, "UAC1 OUT SET_CUR rate=" + chosenOutRate + " failed (" + sr + "); device may stay at its default rate");
+                chosenOutRate = readBackUac1Rate(conn, outAlt.endpointAddr, chosenOutRate, sr >= 0, "OUT");
             }
         }
 
@@ -500,7 +559,8 @@ public class UsbAudioHelper {
             cfg.usbOutBInterval = outAlt.bInterval;
         }
         Log.i(TAG, "Claimed USB Audio OK: " + inAlt.summary() + " rate=" + chosenInRate
-            + " FU=" + activeCaptureFuId + " hwGain=" + hwGainCurDb + "dB");
+            + (outAlt != null ? " | " + outAlt.summary() + " rate=" + chosenOutRate : "")
+            + " FU=" + activeCaptureFuId + (hwGainSupported ? " hwGain=" + hwGainCurDb + "dB" : " hasHwGain=false"));
         return null;
     }
 
@@ -514,14 +574,20 @@ public class UsbAudioHelper {
         hwGainSupported = false;
         hwBoostSupported = false;
         hwBoostEnabled = false;
-        if (fuId < 0) return;
+        if (fuId < 0) {
+            Log.i(TAG, "USB dev=" + devKey + ": no capture Feature Unit -> hasHwGain=false, boost n/a");
+            return;
+        }
         int wIndex = (fuId << 8) | acIf;
 
         // 1. Unmute master (ch 0) and per-channel (ch 1..N)
         byte[] zero = new byte[] { 0 };
+        StringBuilder mres = new StringBuilder();
         for (int ch = 0; ch <= Math.min(channels, 2); ch++) {
-            conn.controlTransfer(0x21, 0x01, (0x01 << 8) | ch, wIndex, zero, 1, 150);
+            int r = conn.controlTransfer(0x21, 0x01, (0x01 << 8) | ch, wIndex, zero, 1, 150);
+            mres.append(ch == 0 ? "" : ",").append(r);
         }
+        Log.i(TAG, "Capture FU=" + fuId + " unmute ch0.." + Math.min(channels, 2) + " -> [" + mres + "]");
 
         // 2. Query Volume range (CS=0x02, signed 1/256 dB)
         short minQ8 = 0, maxQ8 = 0;
@@ -705,7 +771,7 @@ public class UsbAudioHelper {
         return r;
     }
 
-    private static void setUac2ClockRate(UsbDeviceConnection conn, int acIf, int clockId, int rate) {
+    private static int setUac2ClockRate(UsbDeviceConnection conn, int acIf, int clockId, int rate) {
         byte[] b = new byte[] {
             (byte) (rate & 0xFF),
             (byte) ((rate >> 8) & 0xFF),
@@ -715,6 +781,48 @@ public class UsbAudioHelper {
         int wIndex = (clockId << 8) | Math.max(0, acIf);
         int r = conn.controlTransfer(0x21, 0x01, 0x0100, wIndex, b, 4, 300);
         Log.i(TAG, "UAC2 SET_CUR clk=" + clockId + " rate=" + rate + " -> " + r);
+        return r;
+    }
+
+    /** Sets the UAC2 clock, then reads it back (GET_CUR); returns the rate the device actually runs at. */
+    private static int setUac2ClockRateChecked(UsbDeviceConnection conn, int acIf, int clockId, int rate, String dir) {
+        int r = setUac2ClockRate(conn, acIf, clockId, rate);
+        if (r < 4) Log.w(TAG, "UAC2 " + dir + " clock SET_CUR rate=" + rate + " failed/short (" + r + ")");
+        byte[] cur = new byte[4];
+        int wIndex = (clockId << 8) | Math.max(0, acIf);
+        int g = conn.controlTransfer(0xA1, 0x01, 0x0100, wIndex, cur, 4, 300);
+        if (g >= 4) {
+            int actual = le32(cur, 0);
+            if (actual != rate && actual >= 8000 && actual <= 384000) {
+                // Only trust the read-back over the request if the SET itself failed.
+                Log.w(TAG, "UAC2 " + dir + " clock read-back " + actual + " Hz != requested " + rate + " Hz"
+                    + (r < 4 ? "; using " + actual : "; SET succeeded, keeping " + rate));
+                return (r < 4) ? actual : rate;
+            }
+            Log.i(TAG, "UAC2 " + dir + " clock read-back " + actual + " Hz");
+        } else {
+            Log.i(TAG, "UAC2 " + dir + " clock GET_CUR unsupported (" + g + "); assuming " + rate + " Hz");
+        }
+        return rate;
+    }
+
+    /** UAC1 endpoint SAMPLING_FREQ GET_CUR read-back (if supported); returns the effective rate. */
+    private static int readBackUac1Rate(UsbDeviceConnection conn, int epAddr, int rate, boolean setOk, String dir) {
+        byte[] cur = new byte[3];
+        int g = conn.controlTransfer(0xA2, 0x81, 0x0100, epAddr, cur, 3, 300);
+        if (g >= 3) {
+            int actual = u24(cur, 0);
+            if (actual != rate && actual >= 8000 && actual <= 384000) {
+                // Only trust the read-back over the request if the SET itself failed.
+                Log.w(TAG, "UAC1 " + dir + " ep=0x" + Integer.toHexString(epAddr) + " rate read-back " + actual
+                    + " Hz != requested " + rate + " Hz" + (setOk ? "; SET succeeded, keeping " + rate : "; using " + actual));
+                return setOk ? rate : actual;
+            }
+            Log.i(TAG, "UAC1 " + dir + " ep=0x" + Integer.toHexString(epAddr) + " rate read-back " + actual + " Hz");
+        } else {
+            Log.i(TAG, "UAC1 " + dir + " rate GET_CUR unsupported (" + g + "); assuming " + rate + " Hz");
+        }
+        return rate;
     }
 
     private static List<Integer> queryUac2Rates(UsbDeviceConnection conn, int acIf, int clockId) {

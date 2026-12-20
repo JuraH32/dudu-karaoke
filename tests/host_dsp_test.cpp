@@ -1,6 +1,7 @@
 #include "../cpp/audio_common.h"
 #include "../cpp/latency_dsp.h"
 #include "../cpp/vocal_dsp.h"
+#include "../cpp/engine_base.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -101,6 +102,84 @@ int main() {
     vp.resetHowlPending.store(true);
     vc.syncParams(vp);
     assert(!vc.isMuted());
+
+    // 5. Adaptive ring-margin decay: an underrun-grown margin must decay back to baseMargin
+    //    (hold 10 s with zero underruns, then -4 frames per clean second, floored at baseMargin).
+    {
+        kl::SpscRing<float> r5(32768);
+        kl::DriftResampler d5;
+        d5.reset(48000.0, 48000.0, 48.0, 48.0);
+        const double base = d5.margin;
+        std::vector<float> in5(4096, 0.05f), out5(192);
+        auto feed = [&](int frames) { r5.write(in5.data(), size_t(frames)); };
+        // Prime, then starve once to force an underrun (margin grows by >= 24 frames).
+        feed(400);
+        d5.process(r5, out5.data(), 192, 48000.0);
+        d5.process(r5, out5.data(), 192, 48000.0);
+        d5.process(r5, out5.data(), 192, 48000.0); // underrun here
+        const double grown = d5.margin;
+        assert(d5.underruns >= 1 && grown >= base + 24.0);
+        // Now 30 s of perfectly paced input (192 in / 192 out per 4 ms callback).
+        double marginAt9s = -1.0, marginAt12s = -1.0;
+        int64_t u0 = d5.underruns;
+        for (int cb = 0; cb < 7500; ++cb) {
+            feed(192);
+            d5.process(r5, out5.data(), 192, 48000.0);
+            if (cb == 2250) marginAt9s = d5.margin;   // 9 s
+            if (cb == 3000) marginAt12s = d5.margin;  // 12 s
+        }
+        std::printf("[Test 5] Margin decay: base=%.1f grown=%.1f @9s=%.1f @12s=%.1f @30s=%.1f underruns(after)=%lld\n",
+                    base, grown, marginAt9s, marginAt12s, d5.margin, (long long)(d5.underruns - u0));
+        assert(d5.underruns == u0);               // clean run
+        assert(marginAt9s == grown);              // held for the first 10 s
+        assert(marginAt12s < grown);              // decaying after the hold
+        assert(marginAt12s >= grown - 2.0 * 4.0 - 1e-9); // ~-4 frames per clean second
+        assert(d5.margin == base);                // floored at baseMargin, never below
+
+        // Decay must never push below baseMargin when nothing was grown.
+        kl::DriftResampler d5b;
+        d5b.reset(48000.0, 48000.0, 48.0, 48.0);
+        kl::SpscRing<float> r5b(32768);
+        for (int cb = 0; cb < 5000; ++cb) { r5b.write(in5.data(), 192); d5b.process(r5b, out5.data(), 192, 48000.0); }
+        assert(d5b.margin == d5b.baseMargin);
+    }
+
+    // 6. E3 stereo music FIFO: prime threshold, zero-blocking underrun, 50 ms trim, consumer-side clear.
+    {
+        kl::SharedEngineState es;
+        std::vector<int16_t> pcm(480 * 2);
+        for (int i = 0; i < 480; ++i) { pcm[size_t(i) * 2] = 16384; pcm[size_t(i) * 2 + 1] = -16384; }
+        std::vector<float> mus(256 * 2);
+        es.musicClearReq.store(false);
+        assert(es.pullMusicStereo(mus.data(), 48) == 0);         // empty -> nothing, no block
+        es.pushMusicPcm(pcm.data(), 240);
+        assert(es.pullMusicStereo(mus.data(), 48) == 0);         // below 10 ms prime -> still vocal only
+        es.pushMusicPcm(pcm.data(), 480);
+        int got = es.pullMusicStereo(mus.data(), 48);
+        assert(got == 48 && std::fabs(mus[0] - 0.5f) < 1e-4f && std::fabs(mus[1] + 0.5f) < 1e-4f);
+        // Overfill: 12 x 480 = 5760 frames pushed into a 4096-frame ring -> drops counted, then trim to 30 ms.
+        for (int k = 0; k < 12; ++k) es.pushMusicPcm(pcm.data(), 480);
+        assert(es.musicDroppedFrames.load() > 0);
+        es.pullMusicStereo(mus.data(), 48);
+        size_t fillFrames = es.musicRing.availableToRead() / 2;
+        assert(es.musicTrims.load() == 1 && fillFrames == size_t(kl::SharedEngineState::kMusicTrimToFrames - 48));
+        // Clear request is applied on the consumer side.
+        es.musicClearReq.store(true);
+        assert(es.pullMusicStereo(mus.data(), 48) == 0 && es.musicRing.availableToRead() == 0);
+        std::printf("[Test 6] Music FIFO: prime/trim/clear OK (dropped=%lld trims=%lld)\n",
+                    (long long)es.musicDroppedFrames.load(), (long long)es.musicTrims.load());
+
+        // 7. Chirp test must not fill liveRing; resume drops stale input and re-primes.
+        es.testActive.store(true);
+        assert(es.liveRingPausedForTest());
+        es.testActive.store(false);
+        std::vector<float> junk(1000, 0.1f);
+        es.liveRing.write(junk.data(), junk.size());
+        es.resampler.primed = true;
+        es.resumeLiveAfterTest();
+        assert(es.liveRing.availableToRead() == 0 && !es.resampler.primed);
+        std::printf("[Test 7] Chirp live-ring pause/resume OK\n");
+    }
 
     std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");
     return 0;

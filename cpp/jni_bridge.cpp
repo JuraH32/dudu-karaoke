@@ -31,7 +31,8 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     jfloat ringMarginMs, jboolean autoTuneXruns,
     jint usbFd, jint usbInEp, jint usbInMaxPkt, jint usbInCh, jint usbInSubframe,
     jint usbInRate, jint usbInBInterval, jboolean usbIsUac2, jboolean usbReapInCb,
-    jint usbOutEp, jint usbOutMaxPkt, jint usbOutCh, jint usbOutSubframe, jint usbOutRate, jint usbOutBInterval) {
+    jint usbOutEp, jint usbOutMaxPkt, jint usbOutCh, jint usbOutSubframe, jint usbOutRate, jint usbOutBInterval,
+    jint bufferFrames, jboolean exactBufferBursts) {
 
     std::lock_guard<std::mutex> lock(gMutex);
     if (gBackend) {
@@ -56,6 +57,8 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     cfg.outChannels = outChannels;
     cfg.inputChannelMode = inputChannelMode;
     cfg.bufferBursts = bufferBursts;
+    cfg.bufferFrames = bufferFrames;
+    cfg.exactBufferBursts = (exactBufferBursts == JNI_TRUE);
     cfg.inDeviceId = inDeviceId;
     cfg.outDeviceId = outDeviceId;
     cfg.ringMarginMs = ringMarginMs;
@@ -92,6 +95,32 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
         KLOGE("nativeOpen failed: %s", gState.tel.errorMsg.c_str());
     }
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// ---- E3 AudioPlaybackCapture stereo music FIFO (lock-free; never takes gMutex) ----
+JNIEXPORT jint JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativePushMusicPcm(JNIEnv* env, jclass, jshortArray pcm, jint frames) {
+    if (!pcm || frames <= 0) return 0;
+    const jsize len = env->GetArrayLength(pcm);
+    const int n = std::min<int>(frames, int(len / 2));
+    if (n <= 0) return 0;
+    void* p = env->GetPrimitiveArrayCritical(pcm, nullptr);
+    if (!p) return 0;
+    const int pushed = gState.pushMusicPcm(static_cast<const int16_t*>(p), n);
+    env->ReleasePrimitiveArrayCritical(pcm, p, JNI_ABORT);
+    return pushed;
+}
+
+JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetMusicMixGain(JNIEnv*, jclass, jfloat linearGain) {
+    float g = std::isfinite(linearGain) ? linearGain : 1.0f;
+    gState.musicGain.store(std::clamp(g, 0.0f, 4.0f), std::memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeClearMusicPcm(JNIEnv*, jclass) {
+    // Consumer-side clear (SPSC-safe): the USB OUT thread drops the backlog on its next URB.
+    gState.musicClearReq.store(true, std::memory_order_release);
 }
 
 JNIEXPORT jboolean JNICALL

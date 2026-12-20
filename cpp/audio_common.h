@@ -188,6 +188,12 @@ struct DriftResampler {
     double fsIn_ = 48000.0;
     double inBurst_ = 48.0;
     double margin = 48.0;          // safety margin above empty point (~1 ms), grows on underrun
+    double baseMargin = 48.0;      // configured margin; grown margin decays back toward it
+    double cleanOutFrames = 0.0;   // output frames rendered since the last underrun
+    double decayAccumFrames = 0.0; // output frames accumulated toward the next 1 s decay step
+    // Margin decay: after kDecayHoldSec of zero underruns, shrink by kDecayStepFrames per clean second.
+    static constexpr double kDecayHoldSec = 10.0;
+    static constexpr double kDecayStepFrames = 4.0;
     double minEma = -1.0;          // smoothed rolling minimum post-consumption fill
     double winMin = 1e9;
     int winCbs = 0;
@@ -209,6 +215,9 @@ struct DriftResampler {
         baseRatio = (fsOut > 0.0) ? (fsIn_ / fsOut) : 1.0;
         lastRatio = baseRatio;
         margin = std::max(24.0, marginFrames);
+        baseMargin = margin;
+        cleanOutFrames = 0.0;
+        decayAccumFrames = 0.0;
         minEma = -1.0;
         winMin = 1e9;
         winCbs = 0;
@@ -282,6 +291,8 @@ struct DriftResampler {
                     underruns++;
                     // Adaptively grow safety margin on underrun (capped at 12 ms)
                     margin = std::min(margin + std::max(24.0, inBurst_ * 0.25), 0.012 * fsIn_);
+                    cleanOutFrames = 0.0;
+                    decayAccumFrames = 0.0;
                     primed = false;
                     return false;
                 }
@@ -297,6 +308,8 @@ struct DriftResampler {
             out[i] = y;
             phase += rho;
         }
+
+        decayMargin(n, outRate);
 
         // Measure post-consumption fill (fixed phase) and update rolling minimum servo
         const double postFill = double(ring.availableToRead());
@@ -328,6 +341,20 @@ struct DriftResampler {
         const double corr = std::clamp(kp * err + ki * integral, -maxCorr, maxCorr);
         lastRatio = baseRatio * (1.0 + corr);
         return true;
+    }
+
+    // Gradual decay of an underrun-grown margin back toward baseMargin, so one transient glitch
+    // doesn't inflate latency for the rest of the session: after 10 s without underruns,
+    // -4 frames per further clean second (floored at baseMargin).
+    void decayMargin(int n, double outRate) {
+        cleanOutFrames += double(n);
+        if (margin <= baseMargin) { decayAccumFrames = 0.0; return; }
+        if (cleanOutFrames < kDecayHoldSec * outRate) return;
+        decayAccumFrames += double(n);
+        while (decayAccumFrames >= outRate) {
+            decayAccumFrames -= outRate;
+            margin = std::max(baseMargin, margin - kDecayStepFrames);
+        }
     }
 
 private:
@@ -528,7 +555,9 @@ struct EngineConfig {
     int inChannels = 1;
     int outChannels = 2;
     int inputChannelMode = 0;   // 0=AUTO, 1=L, 2=R, 3=SUM
-    int bufferBursts = 2;       // 1, 2, 4
+    int bufferBursts = 2;       // 1, 2, 4 (E2: implicit 1x is auto-clamped to 2x on <=8 ms FastMixer bursts)
+    int bufferFrames = 0;       // E2: >0 = explicit AAudio buffer size in frames (honoured exactly, no clamp)
+    bool exactBufferBursts = false; // E2: true = honour bufferBursts exactly (explicit 1x burst testing)
     int inDeviceId = 0;
     int outDeviceId = 0;
     float ringMarginMs = 1.0f;  // Min-fill servo safety margin in ms
@@ -595,6 +624,18 @@ struct EngineTelemetry {
     int32_t xrunsOut = 0;
     int64_t usbPacketsOk = 0;
     int64_t usbPacketsErr = 0;
+    int64_t usbOutPacketsOk = 0;
+    int64_t usbOutPacketsErr = 0;
+    int64_t usbInUrbErr = 0;       // IN URBs completed with a non-zero URB status
+    int64_t usbOutUrbErr = 0;      // OUT URBs completed with a non-zero URB status
+    int64_t usbSubmitErrIn = 0;    // IN URB resubmit failures (capture gap)
+    int64_t usbSubmitErrOut = 0;   // OUT URB resubmit failures (playback gap)
+    int64_t liveUnderruns = 0;     // vocal FIFO (liveRing) resampler underruns
+    double musicFillMs = 0.0;      // E3 AudioPlaybackCapture stereo music FIFO fill
+    int64_t musicUnderruns = 0;
+    int64_t musicTrims = 0;
+    int64_t musicDroppedFrames = 0;
+    int64_t musicPushedFrames = 0;
     double repInMs = -1.0;
     double repOutMs = -1.0;
     double ringFillMs = 0.0;

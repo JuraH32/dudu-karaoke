@@ -52,6 +52,86 @@ struct SharedEngineState {
     std::atomic<int32_t> rtErrorCode{0};       // non-zero on AAudio disconnect / USB ENODEV
     std::atomic<int32_t> inputChannelMode{0};  // 0=AUTO, 1=L, 2=R, 3=SUM
 
+    // Extra USB error accounting (RT-safe atomics)
+    std::atomic<int64_t> usbOutPktsOk{0};
+    std::atomic<int64_t> usbOutPktsErr{0};
+    std::atomic<int64_t> usbInUrbErr{0};
+    std::atomic<int64_t> usbOutUrbErr{0};
+    std::atomic<int64_t> usbSubmitErrIn{0};
+    std::atomic<int64_t> usbSubmitErrOut{0};
+
+    // ---- E3 AudioPlaybackCapture stereo music FIFO ----
+    // Interleaved int16 L/R. Producer = PlaybackCaptureBridge reader thread (JNI push),
+    // consumer = E3 USB OUT fill. Never blocks the vocal path; outlives backend open/close.
+    static constexpr int kMusicRingFrames = 4096;     // capacity (85 ms @ 48 kHz)
+    static constexpr int kMusicTrimHighFrames = 2400; // > 50 ms backlog -> trim
+    static constexpr int kMusicTrimToFrames = 1440;   // trim target (30 ms)
+    static constexpr int kMusicPrimeFrames = 480;     // (re)start mixing once 10 ms is buffered
+    SpscRing<int16_t> musicRing{size_t(kMusicRingFrames) * 2};
+    std::atomic<float> musicGain{1.0f};
+    std::atomic<bool> musicClearReq{false};
+    std::atomic<int64_t> musicPushedFrames{0};
+    std::atomic<int64_t> musicDroppedFrames{0};
+    std::atomic<int64_t> musicUnderruns{0};
+    std::atomic<int64_t> musicTrims{0};
+    bool musicPrimed = false; // consumer-thread only
+
+    // Producer side (single JNI pusher thread). Returns frames accepted.
+    inline int pushMusicPcm(const int16_t* interleavedStereo, int frames) {
+        if (!interleavedStereo || frames <= 0) return 0;
+        const int freeFrames = int(musicRing.availableToWrite() / 2);
+        const int n = std::min(frames, freeFrames);
+        if (n > 0) musicRing.write(interleavedStereo, size_t(n) * 2);
+        musicPushedFrames.fetch_add(n, std::memory_order_relaxed);
+        if (n < frames) musicDroppedFrames.fetch_add(frames - n, std::memory_order_relaxed);
+        return n;
+    }
+
+    // Consumer side (USB OUT thread): pulls up to nFrames stereo float frames into dst (L/R interleaved).
+    // Returns frames written; never blocks. Missing frames are left for the caller to treat as silence.
+    inline int pullMusicStereo(float* dst, int nFrames) {
+        if (musicClearReq.exchange(false, std::memory_order_acq_rel)) {
+            musicRing.skip(musicRing.availableToRead());
+            musicPrimed = false;
+        }
+        int avail = int(musicRing.availableToRead() / 2);
+        if (avail > kMusicTrimHighFrames) {
+            musicRing.skip(size_t(avail - kMusicTrimToFrames) * 2);
+            avail = kMusicTrimToFrames;
+            musicTrims.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!musicPrimed) {
+            if (avail < kMusicPrimeFrames) return 0;
+            musicPrimed = true;
+        }
+        const int take = std::min(avail, nFrames);
+        int16_t tmp[256];
+        int done = 0;
+        while (done < take) {
+            const int chunk = std::min(take - done, 128);
+            musicRing.read(tmp, size_t(chunk) * 2);
+            for (int i = 0; i < chunk * 2; ++i) dst[size_t(done) * 2 + size_t(i)] = float(tmp[i]) * (1.0f / 32768.0f);
+            done += chunk;
+        }
+        if (take < nFrames) {
+            musicPrimed = false; // underrun: re-prime to avoid chattering on every packet
+            musicUnderruns.fetch_add(1, std::memory_order_relaxed);
+        }
+        return take;
+    }
+
+    // ---- Chirp test vs live vocal FIFO (liveRing) ----
+    // While a chirp test runs, OUT renders the chirp instead of consuming liveRing, so the IN side
+    // must NOT keep filling it (it would overflow to 65,536 frames = 1.37 s and corrupt loop_pred_ms).
+    inline bool liveRingPausedForTest() const { return testActive.load(std::memory_order_acquire); }
+
+    // Consumer-side (OUT thread) re-prime after a test: drop whatever arrived and let the resampler
+    // re-prime from a clean margin. Only the consumer may move the read index, so this is SPSC-safe.
+    inline void resumeLiveAfterTest() {
+        liveRing.skip(liveRing.availableToRead());
+        resampler.primed = false;
+    }
+
     void resetRuntime(double fsIn, double fsOut, double marginFrames, double inBurstFrames) {
         liveRing.reset();
         resampler.reset(fsIn, fsOut, marginFrames, inBurstFrames);
@@ -78,6 +158,17 @@ struct SharedEngineState {
         usbPktsErr.store(0, std::memory_order_relaxed);
         fullDuplexGlitch.store(false, std::memory_order_relaxed);
         rtErrorCode.store(0, std::memory_order_relaxed);
+        usbOutPktsOk.store(0, std::memory_order_relaxed);
+        usbOutPktsErr.store(0, std::memory_order_relaxed);
+        usbInUrbErr.store(0, std::memory_order_relaxed);
+        usbOutUrbErr.store(0, std::memory_order_relaxed);
+        usbSubmitErrIn.store(0, std::memory_order_relaxed);
+        usbSubmitErrOut.store(0, std::memory_order_relaxed);
+        musicUnderruns.store(0, std::memory_order_relaxed);
+        musicTrims.store(0, std::memory_order_relaxed);
+        // musicRing itself is NOT reset here (producer may be pushing concurrently); the consumer
+        // trims/re-primes it on its own thread. Request a clean start instead:
+        musicClearReq.store(true, std::memory_order_release);
         inputChannelMode.store(cfg.inputChannelMode, std::memory_order_relaxed);
         vocalChain.prepare(fsOut > 0.0 ? fsOut : 48000.0);
     }
@@ -163,6 +254,7 @@ inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig&
       << ",\"opensl_stream\":" << req.openSlStreamType
       << ",\"format\":" << req.format << ",\"in_ch\":" << req.inChannels
       << ",\"out_ch\":" << req.outChannels << ",\"buffer_bursts\":" << req.bufferBursts
+      << ",\"buffer_frames\":" << req.bufferFrames << ",\"exact_bursts\":" << (req.exactBufferBursts ? "true" : "false")
       << ",\"in_device\":" << req.inDeviceId << ",\"out_device\":" << req.outDeviceId;
     o << "},";
     o << "\"actual\":{";
@@ -189,6 +281,13 @@ inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig&
     o << "\"runtime\":{";
     o << "\"xruns_in\":" << t.xrunsIn << ",\"xruns_out\":" << t.xrunsOut
       << ",\"usb_pkts_ok\":" << t.usbPacketsOk << ",\"usb_pkts_err\":" << t.usbPacketsErr
+      << ",\"usb_out_pkts_ok\":" << t.usbOutPacketsOk << ",\"usb_out_pkts_err\":" << t.usbOutPacketsErr
+      << ",\"usb_in_urb_err\":" << t.usbInUrbErr << ",\"usb_out_urb_err\":" << t.usbOutUrbErr
+      << ",\"usb_submit_err_in\":" << t.usbSubmitErrIn << ",\"usb_submit_err_out\":" << t.usbSubmitErrOut
+      << ",\"live_underruns\":" << t.liveUnderruns
+      << ",\"music_fill_ms\":" << t.musicFillMs << ",\"music_underruns\":" << t.musicUnderruns
+      << ",\"music_trims\":" << t.musicTrims << ",\"music_dropped\":" << t.musicDroppedFrames
+      << ",\"music_pushed\":" << t.musicPushedFrames
       << ",\"rep_in_ms\":" << t.repInMs << ",\"rep_out_ms\":" << t.repOutMs
       << ",\"ring_fill_ms\":" << t.ringFillMs << ",\"ring_margin_ms\":" << t.ringMarginMs
       << ",\"drift_ppm\":" << t.driftPpm
@@ -302,6 +401,14 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
         std::lock_guard<std::mutex> lk(st.telMutex);
         snapTel = st.tel;
     }
+    // Steady-state live vocal FIFO occupancy BEFORE the test (liveRing is paused during the chirp,
+    // so the post-test snapshot would under-report it).
+    if (backend) backend->pollTelemetry(st);
+    {
+        std::lock_guard<std::mutex> lk(st.telMutex);
+        snapTel = st.tel;
+    }
+    const double preTestRingFillMs = snapTel.ringFillMs;
     if (!snapTel.running || snapTel.actualRateOut <= 0 || snapTel.actualRateIn <= 0) {
         errRes.reason = "ENGINE_NOT_RUNNING";
         d.verdict = "FAILED";
@@ -471,7 +578,7 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
         double usbBiasMs = (st.cfg.backend == BACKEND_USB_UAC_TO_AAUDIO || st.cfg.backend == BACKEND_USB_UAC_DUPLEX)
             ? std::max(0.25, snapTel.usbServicePeriodUs * 1e-3) : 0.0;
         d.rtAppMs = (tRxEchoNs - tTxN0Ns) * 1e-6 + usbBiasMs;
-        d.loopPredMs = d.rtAppMs + std::max(burstOutMs, snapTel.ringFillMs);
+        d.loopPredMs = d.rtAppMs + std::max(burstOutMs, preTestRingFillMs);
     }
 
     if (txHwFit.valid && txCbFit.valid) {

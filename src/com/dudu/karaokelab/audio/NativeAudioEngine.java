@@ -14,7 +14,8 @@ public class NativeAudioEngine {
         float ringMarginMs, boolean autoTuneXruns,
         int usbFd, int usbInEp, int usbInMaxPkt, int usbInCh, int usbInSubframe,
         int usbInRate, int usbInBInterval, boolean usbIsUac2, boolean usbReapInCb,
-        int usbOutEp, int usbOutMaxPkt, int usbOutCh, int usbOutSubframe, int usbOutRate, int usbOutBInterval
+        int usbOutEp, int usbOutMaxPkt, int usbOutCh, int usbOutSubframe, int usbOutRate, int usbOutBInterval,
+        int bufferFrames, boolean exactBufferBursts
     );
 
     public static boolean open(EngineConfig c) {
@@ -27,8 +28,23 @@ public class NativeAudioEngine {
             c.ringMarginMs, c.autoTuneXruns,
             c.usbFd, c.usbInEp, c.usbInMaxPkt, c.usbInChannels, c.usbInSubframeBytes,
             c.usbInSampleRate, c.usbInBInterval, c.usbIsUac2, c.usbReapInCallback,
-            c.usbOutEp, c.usbOutMaxPkt, c.usbOutChannels, c.usbOutSubframeBytes, c.usbOutSampleRate, c.usbOutBInterval
+            c.usbOutEp, c.usbOutMaxPkt, c.usbOutChannels, c.usbOutSubframeBytes, c.usbOutSampleRate, c.usbOutBInterval,
+            c.bufferFrames, c.exactBufferBursts
         );
+    }
+
+    /**
+     * E3 (USB Duplex) music mix: pushes interleaved 48 kHz stereo int16 PCM (AudioPlaybackCapture) into the
+     * lock-free native music FIFO, mixed into the USB OUT stream after the vocal chain. Returns frames accepted.
+     */
+    public static native int nativePushMusicPcm(short[] interleavedStereo, int frames);
+    /** Linear gain applied to captured music before mixing with the vocal (default 1.0). */
+    public static native void nativeSetMusicMixGain(float linearGain);
+    /** Drops any buffered music (applied on the USB OUT thread at its next packet). */
+    public static native void nativeClearMusicPcm();
+
+    public static boolean pushMusicPcm(short[] pcm, int frames) {
+        return nativePushMusicPcm(pcm, frames) == frames;
     }
 
     public static native boolean nativeStart();

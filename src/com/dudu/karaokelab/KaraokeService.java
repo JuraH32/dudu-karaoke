@@ -10,11 +10,14 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.util.Log;
 import com.dudu.karaokelab.audio.NativeAudioEngine;
 
 /**
  * Foreground service (microphone | mediaPlayback) so Android 13 never silences
  * mic monitoring when you switch to YouTube Karaoke / Spotify / KaraFun full-screen or split-screen!
+ * While E3 music capture (AudioPlaybackCapture) is active it additionally runs with the
+ * mediaProjection type, and reverts to microphone | mediaPlayback when capture stops.
  */
 public class KaraokeService extends Service {
     private static final String CHANNEL_ID = "karaoke_live";
@@ -33,7 +36,14 @@ public class KaraokeService extends Service {
         void onServiceStop();
     }
 
+    private static final String TAG = "KaraokeService";
     private static volatile ActionListener actionListener;
+    /** Mic monitoring wants the service (startOrUpdate) vs. explicitly stopped (stop). */
+    private static volatile boolean sMicWanted = false;
+    /** Music capture wants the mediaProjection foreground type. */
+    private static volatile boolean sProjectionRequested = false;
+    /** True once startForeground() succeeded WITH the mediaProjection type (safe to getMediaProjection). */
+    private static volatile boolean sProjectionForeground = false;
     private String lastSummary = "Low-Latency Mic Monitor";
     private boolean monitorOn = true;
 
@@ -42,6 +52,7 @@ public class KaraokeService extends Service {
     }
 
     public static void startOrUpdate(Context ctx, String summary, boolean monitorOn) {
+        sMicWanted = true;
         Intent i = new Intent(ctx, KaraokeService.class);
         i.setAction(ACTION_START);
         i.putExtra(EXTRA_SUMMARY, summary);
@@ -52,10 +63,52 @@ public class KaraokeService extends Service {
     }
 
     public static void stop(Context ctx) {
+        sMicWanted = false;
+        if (sProjectionRequested) {
+            // Music capture still needs a mediaProjection foreground service: keep it, just update it.
+            Intent i = new Intent(ctx, KaraokeService.class);
+            i.setAction(ACTION_START);
+            i.putExtra(EXTRA_MONITOR_ON, false);
+            try { ctx.startForegroundService(i); } catch (Throwable ignored) {}
+            return;
+        }
         try {
             ctx.stopService(new Intent(ctx, KaraokeService.class));
         } catch (Throwable ignored) {}
     }
+
+    /**
+     * Starts/updates the service with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION added. Must be called
+     * (and {@link #isProjectionForeground()} must become true) BEFORE MediaProjectionManager.getMediaProjection().
+     */
+    public static void startForProjection(Context ctx, String summary) {
+        sProjectionRequested = true;
+        sProjectionForeground = false;
+        Intent i = new Intent(ctx, KaraokeService.class);
+        i.setAction(ACTION_START);
+        if (summary != null) i.putExtra(EXTRA_SUMMARY, summary);
+        try {
+            ctx.startForegroundService(i);
+        } catch (Throwable t) {
+            Log.e(TAG, "startForegroundService(mediaProjection) failed", t);
+        }
+    }
+
+    /** Music capture ended: revert to microphone | mediaPlayback (or stop if mic monitoring is off). */
+    public static void stopProjection(Context ctx) {
+        if (!sProjectionRequested && !sProjectionForeground) return;
+        sProjectionRequested = false;
+        sProjectionForeground = false;
+        if (sMicWanted) {
+            Intent i = new Intent(ctx, KaraokeService.class);
+            i.setAction(ACTION_START);
+            try { ctx.startForegroundService(i); } catch (Throwable ignored) {}
+        } else {
+            try { ctx.stopService(new Intent(ctx, KaraokeService.class)); } catch (Throwable ignored) {}
+        }
+    }
+
+    public static boolean isProjectionForeground() { return sProjectionForeground; }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -76,6 +129,10 @@ public class KaraokeService extends Service {
             ActionListener l = actionListener;
             if (l != null) l.onServiceToggleMute();
         } else if (ACTION_STOP.equals(action)) {
+            // Notification "Stop": everything stops (the listener also stops music capture).
+            sMicWanted = false;
+            sProjectionRequested = false;
+            sProjectionForeground = false;
             ActionListener l = actionListener;
             if (l != null) l.onServiceStop();
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -84,16 +141,29 @@ public class KaraokeService extends Service {
         }
 
         Notification notif = buildNotification();
+        final boolean wantProjection = sProjectionRequested;
+        final int projType = wantProjection ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION : 0;
+        boolean projOk = false;
         if (Build.VERSION.SDK_INT >= 30) {
             try {
                 startForeground(NOTIF_ID, notif,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | projType);
+                projOk = wantProjection;
             } catch (SecurityException se) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                Log.w(TAG, "startForeground(mic|media" + (wantProjection ? "|projection" : "") + ") denied: " + se.getMessage());
+                try {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | projType);
+                    projOk = wantProjection;
+                } catch (SecurityException se2) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                }
             }
         } else {
+            // API 29: types come from the manifest (microphone|mediaPlayback|mediaProjection).
             startForeground(NOTIF_ID, notif);
+            projOk = wantProjection;
         }
+        sProjectionForeground = projOk && sProjectionRequested;
         return START_NOT_STICKY;
     }
 
@@ -112,8 +182,9 @@ public class KaraokeService extends Service {
         Notification.Builder b = new Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
-            .setContentTitle(monitorOn ? "Karaoke Mic LIVE" : "Karaoke Mic MUTED")
-            .setContentText(lastSummary)
+            .setContentTitle(monitorOn && sMicWanted ? "Karaoke Mic LIVE"
+                : (sProjectionRequested && !sMicWanted ? "Karaoke Music Capture" : "Karaoke Mic MUTED"))
+            .setContentText(sProjectionRequested ? (lastSummary + " · Music capture ON") : lastSummary)
             .setContentIntent(openPi)
             .addAction(makeAction(ACTION_TOGGLE_MUTE, monitorOn ? "Mute" : "Unmute", 1))
             .addAction(makeAction(ACTION_PANIC, "PANIC", 2))
@@ -133,11 +204,20 @@ public class KaraokeService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        sMicWanted = false;
+        sProjectionRequested = false;
+        sProjectionForeground = false;
         ActionListener l = actionListener;
         if (l != null) l.onServiceStop();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
         super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        sProjectionForeground = false;
+        super.onDestroy();
     }
 
     @Override

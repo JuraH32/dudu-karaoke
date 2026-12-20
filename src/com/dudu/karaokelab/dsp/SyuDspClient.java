@@ -216,22 +216,88 @@ public class SyuDspClient implements ServiceConnection {
             return;
         }
         writerExec.execute(() -> {
-            if (!prefs.getBoolean(KEY_BYPASS_ACTIVE, false)) {
-                DspSnapshot backup = liveSnapshot.copy();
-                // Strip the 0x40000000 broadcast key if present so restore never re-zeroes TA!
-                TreeMap<Integer, Integer> ta = backup.indexed.get(34);
-                if (ta != null) ta.remove(0x40000000);
-                prefs.edit()
-                    .putString(KEY_BACKUP, backup.toJson().toString())
-                    .putBoolean(KEY_BYPASS_ACTIVE, true)
-                    .commit();
-            }
+            saveTaBackupIfNeeded();
             for (int mask : TA_MASKS) {
                 sendCmd(32, new int[] { mask, 0 });
                 sleepQuiet(8);
             }
             neutralActive = true;
             Log.i(TAG, "Applied safe AK7739 TA=0 (6 channels only)");
+            if (onDone != null) mainHandler.post(onDone);
+        });
+    }
+
+    /** Saves the live TA snapshot once (before the first TA write) so restoreBackup() can undo it. Writer thread only. */
+    private void saveTaBackupIfNeeded() {
+        if (prefs.getBoolean(KEY_BYPASS_ACTIVE, false)) return;
+        DspSnapshot backup = liveSnapshot.copy();
+        // Strip the 0x40000000 broadcast key if present so restore never re-zeroes TA!
+        TreeMap<Integer, Integer> ta = backup.indexed.get(34);
+        if (ta != null) ta.remove(0x40000000);
+        prefs.edit()
+            .putString(KEY_BACKUP, backup.toJson().toString())
+            .putBoolean(KEY_BYPASS_ACTIVE, true)
+            .commit();
+    }
+
+    /** Main 4 speakers (FL, FR, RL, RR) followed by Center and Sub. */
+    private static final int[] TA_MAIN4 = new int[] { 0x11000, 0x12000, 0x21000, 0x22000 };
+    private static final int[] TA_AUX = new int[] { 0x10000, 0x20000 };
+
+    /**
+     * Pure helper: rebases Time Alignment so the earliest of the 4 main speakers sits at 0,
+     * keeping every main-speaker delay difference (stereo imaging) intact. Center/Sub are shifted
+     * by the same amount and floored at 0. Input/output order: FL, FR, RL, RR, C, Sub
+     * (negative = unknown, left untouched). Returns null if nothing can be saved.
+     * Example: FL 65, FR 50, RL 100, RR 85, C 0, Sub 12 -> FL 15, FR 0, RL 50, RR 35, C 0, Sub 0 (-50 = -4.0 ms).
+     */
+    public static int[] computeRebasedTa(int[] cur) {
+        if (cur == null || cur.length < 6) return null;
+        int min = Integer.MAX_VALUE;
+        for (int i = 0; i < 4; i++) {
+            if (cur[i] < 0) return null; // all 4 main speakers must be known, else imaging could break
+            min = Math.min(min, cur[i]);
+        }
+        if (min <= 0) return null;
+        int[] out = new int[6];
+        for (int i = 0; i < 6; i++) out[i] = (cur[i] < 0) ? cur[i] : Math.max(0, cur[i] - min);
+        return out;
+    }
+
+    /**
+     * Safe imaging-preserving TA min-latency: subtracts the minimum main-speaker TA from all channels
+     * (e.g. -50 units = -4.0 ms) instead of zeroing them. Backs up first; undo with restoreBackup().
+     * Like applyNeutralMinLatency(), it ONLY touches C=32 Time Alignment.
+     */
+    public void applyRebasedMinLatency(Runnable onDone) {
+        if (remote == null) {
+            if (onDone != null) mainHandler.post(onDone);
+            return;
+        }
+        writerExec.execute(() -> {
+            // Source values: the saved original TA if a TA override is already active, else the live TA.
+            DspSnapshot src = liveSnapshot.copy();
+            if (prefs.getBoolean(KEY_BYPASS_ACTIVE, false)) {
+                String raw = prefs.getString(KEY_BACKUP, null);
+                if (raw != null && !raw.isEmpty()) src = DspSnapshot.fromJson(raw);
+            }
+            int[] cur = new int[6];
+            for (int i = 0; i < 4; i++) cur[i] = src.getTa(TA_MAIN4[i]);
+            for (int i = 0; i < 2; i++) cur[4 + i] = src.getTa(TA_AUX[i]);
+            int[] next = computeRebasedTa(cur);
+            if (next == null) {
+                Log.w(TAG, "TA rebase skipped (TA unknown or already minimal): " + Arrays.toString(cur));
+                if (onDone != null) mainHandler.post(onDone);
+                return;
+            }
+            saveTaBackupIfNeeded();
+            for (int i = 0; i < 4; i++) { sendCmd(32, new int[] { TA_MAIN4[i], next[i] }); sleepQuiet(8); }
+            for (int i = 0; i < 2; i++) {
+                if (next[4 + i] >= 0) { sendCmd(32, new int[] { TA_AUX[i], next[4 + i] }); sleepQuiet(8); }
+            }
+            neutralActive = true;
+            Log.i(TAG, "Applied imaging-preserving TA rebase " + Arrays.toString(cur) + " -> " + Arrays.toString(next)
+                + String.format(java.util.Locale.US, " (saves %.1f ms)", (cur[0] - next[0]) * 0.08));
             if (onDone != null) mainHandler.post(onDone);
         });
     }

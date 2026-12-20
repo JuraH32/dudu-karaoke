@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <linux/usbdevice_fs.h>
 #include <memory>
 #include <poll.h>
@@ -23,6 +24,19 @@ static_assert(offsetof(struct usbdevfs_urb, buffer) == 16, "arm64 usbdevfs_urb b
 namespace kl {
 
 static inline size_t roundUp64(size_t v) { return (v + 63u) & ~size_t(63u); }
+
+// Gentle -1 dBFS knee soft clipper for the vocal + music sum (bounded to +/-1).
+static inline float softClip(float x) {
+    constexpr float knee = 0.891f;
+    const float a = std::fabs(x);
+    if (a <= knee) return x;
+    const float y = knee + (1.0f - knee) * std::tanh((a - knee) / (1.0f - knee));
+    return std::copysign(std::min(y, 1.0f), x);
+}
+
+static inline std::string errnoText(int err) {
+    return "errno=" + std::to_string(err) + " (" + std::strerror(err) + ")";
+}
 
 int reattachUsbKernelDriver(int fd, int ifaceNum) {
     if (fd < 0 || ifaceNum < 0) return -1;
@@ -79,6 +93,10 @@ public:
         inPktsPerUrb_ = std::clamp(int(std::lround(500.0 / std::max(125, inPeriodUs_))), 1, 8);
         inUrbMs_ = double(inPktsPerUrb_ * inPeriodUs_) * 1e-3;
         inFramesPerUrb_ = std::max(1, int(std::lround(double(inRate_) * inUrbMs_ * 1e-3)));
+        if (inMaxPkt_ < inCh_ * inSubframe_) {
+            setErr("USB IN maxPacketSize smaller than one audio frame (bad descriptor geometry)");
+            return false;
+        }
         KLOGI("USB UAC IN: speed=%d (HS=%d) bInterval=%d periodUs=%d pkts/URB=%d urbMs=%.2f",
               usbSpeed_, isHighSpeed, bIntIn, inPeriodUs_, inPktsPerUrb_, inUrbMs_);
 
@@ -91,6 +109,17 @@ public:
             const int bIntOut = std::clamp(cfg.usbOutBInterval, 1, 16);
             outPeriodUs_ = (isHighSpeed ? 125 : 1000) << std::min(bIntOut - 1, 6);
             outPktsPerUrb_ = std::clamp(int(std::lround(1000.0 / std::max(125, outPeriodUs_))), 1, 8);
+            {
+                // Reject impossible OUT packet geometry instead of silently clamping every packet short.
+                const int stride = outCh_ * outSubframe_;
+                const int needFrames = int(std::ceil(double(outRate_) * double(outPeriodUs_) * 1e-6));
+                if (outMaxPkt_ < needFrames * stride) {
+                    setErr(("USB OUT maxPacketSize " + std::to_string(outMaxPkt_) + " B < " +
+                            std::to_string(needFrames) + " frames x " + std::to_string(stride) +
+                            " B per service period (bad alt/rate geometry)").c_str());
+                    return false;
+                }
+            }
             outNumUrbs_ = 3;
             inNumUrbs_ = std::clamp(int(std::ceil(24.0 / std::max(0.25, inUrbMs_))), 8, 64);
             reapGuard_ = inNumUrbs_;
@@ -102,6 +131,9 @@ public:
 
             outBurst_ = std::max(1, int(std::lround(double(outRate_) * outPktsPerUrb_ * outPeriodUs_ * 1e-6)));
             outMonoScratch_.assign(size_t(outBurst_ * 4 + 256), 0.f);
+            musicScratch_.assign(outMonoScratch_.size() * 2, 0.f);
+            KLOGI("USB UAC OUT: ep=0x%02x maxPkt=%d ch=%d subframe=%d rate=%d periodUs=%d pkts/URB=%d URBs=%d",
+                  outEp_, outMaxPkt_, outCh_, outSubframe_, outRate_, outPeriodUs_, outPktsPerUrb_, outNumUrbs_);
 
             {
                 std::lock_guard<std::mutex> lk(st.telMutex);
@@ -185,8 +217,8 @@ public:
         }
         AAudioStreamBuilder_delete(b);
         if (r != AAUDIO_OK || !outStream_) {
-            std::lock_guard<std::mutex> lk(st.telMutex);
-            st.tel.errorMsg = std::string("AAudio out open failed: ") + AAudio_convertResultToText(r);
+            // Set the error under telMutex, then release it BEFORE close() (close()/stop() lock it again).
+            setErr(std::string("AAudio out open failed: ") + AAudio_convertResultToText(r));
             close();
             return false;
         }
@@ -196,11 +228,25 @@ public:
         outBurst_ = AAudioStream_getFramesPerBurst(outStream_);
         int outCap = AAudioStream_getBufferCapacityInFrames(outStream_);
         const double outBurstMs = 1000.0 * double(outBurst_) / std::max(1, outRate_);
-        if (cfg.bufferBursts > 0 && outBurst_ > 0) {
-            // On 5 ms FastMixer (<= 8 ms burst), 1x burst leaves 0 ms jitter slack and underruns!
-            // Clamp FastMixer to >= 2x burst (10 ms -> 0 xruns!), while NormalMixer (20 ms burst) stays 1x!
-            int minBursts = (outBurstMs <= 8.0) ? std::max(2, cfg.bufferBursts) : cfg.bufferBursts;
-            AAudioStream_setBufferSizeInFrames(outStream_, std::min(outCap, minBursts * outBurst_));
+        if (outBurst_ > 0) {
+            int wantFrames = 0;
+            int bursts = 0;
+            if (cfg.bufferFrames > 0) {
+                // Explicit frame count (e.g. 480 = 1x 5 ms FastMixer burst) is honoured exactly.
+                wantFrames = cfg.bufferFrames;
+            } else {
+                bursts = (cfg.bufferBursts <= 0) ? 2 : cfg.bufferBursts;
+                // On 5 ms FastMixer (<= 8 ms burst), an *implicit* 1x burst leaves 0 ms jitter slack and
+                // underruns, so it is clamped to 2x (10 ms -> 0 xruns). An explicit 1x request
+                // (exactBufferBursts) is respected for 1x-burst soak testing. NormalMixer (20 ms) stays 1x.
+                if (bursts == 1 && !cfg.exactBufferBursts && outBurstMs <= 8.0) bursts = 2;
+                wantFrames = bursts * outBurst_;
+            }
+            wantFrames = std::clamp(wantFrames, 1, std::max(1, outCap));
+            const int32_t got = AAudioStream_setBufferSizeInFrames(outStream_, wantFrames);
+            KLOGI("E2 AAudio OUT buffer: burst=%d (%.2f ms) req bursts=%d frames=%d exact=%d -> want=%d got=%d cap=%d",
+                  outBurst_, outBurstMs, cfg.bufferBursts, cfg.bufferFrames, int(cfg.exactBufferBursts),
+                  wantFrames, int(got), outCap);
         }
 
         // Dedicated SCHED_FIFO / nice(-19) reaper thread wakes every 1 ms without stalling FastMixer's 5 ms callback!
@@ -264,6 +310,8 @@ public:
         adpfTidCaptured_.store(false, std::memory_order_relaxed);
         outTid_.store(0, std::memory_order_relaxed);
         outFracAccum_ = 0.0;
+        wasTesting_ = false;
+        submitErrLogs_ = 0;
         startupDiscardFrames_ = int(std::lround(0.030 * double(inRate_))); // discard 30 ms startup junk
         inFlightUrbs_.store(0, std::memory_order_relaxed);
 
@@ -275,9 +323,7 @@ public:
                     KLOGW("USB HC capped ISO IN URBs at %d (errno=%d); continuing safely", submittedIn, err);
                     break;
                 }
-                std::lock_guard<std::mutex> lk(st_->telMutex);
-                st_->tel.errorMsg = std::string("USBDEVFS_SUBMITURB IN failed: errno=") + std::to_string(err);
-                stop();
+                failStart("USBDEVFS_SUBMITURB IN failed (" + std::to_string(submittedIn) + " in flight): " + errnoText(err));
                 return false;
             }
             submittedIn++;
@@ -288,9 +334,8 @@ public:
             for (auto* u : outUrbs_) {
                 fillOutUrb(u, true);
                 if (submitUrb(u) < 0) {
-                    std::lock_guard<std::mutex> lk(st_->telMutex);
-                    st_->tel.errorMsg = std::string("USBDEVFS_SUBMITURB OUT failed: errno=") + std::to_string(errno);
-                    stop();
+                    const int err = errno;
+                    failStart("USBDEVFS_SUBMITURB OUT failed: " + errnoText(err));
                     return false;
                 }
                 inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
@@ -302,9 +347,7 @@ public:
             }
             aaudio_result_t r = AAudioStream_requestStart(outStream_);
             if (r != AAUDIO_OK) {
-                std::lock_guard<std::mutex> lk(st_->telMutex);
-                st_->tel.errorMsg = std::string("AAudio out start failed: ") + AAudio_convertResultToText(r);
-                stop();
+                failStart(std::string("AAudio out start failed: ") + AAudio_convertResultToText(r));
                 return false;
             }
             telemThread_ = std::thread(&UsbUacBackend::telemetryLoop, this);
@@ -317,6 +360,8 @@ public:
         return true;
     }
 
+    // Teardown order: stop flag (no more resubmits) -> stop AAudio OUT (callback stops reaping) ->
+    // join reaper thread -> discard + drain every in-flight URB -> (close() frees buffers).
     void stop() override {
         stopFlag_.store(true, std::memory_order_release);
         running_.store(false, std::memory_order_release);
@@ -326,28 +371,8 @@ public:
             aaudio_stream_state_t next = AAUDIO_STREAM_STATE_UNINITIALIZED;
             AAudioStream_waitForStateChange(outStream_, AAUDIO_STREAM_STATE_STOPPING, &next, 150000000LL);
         }
-        if (fd_ >= 0) {
-            for (auto* u : inUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
-            for (auto* u : outUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
-        }
         if (usbThread_.joinable()) usbThread_.join();
-        // P2: Properly poll & reap all discarded URBs (up to 100 ms) before freeing!
-        if (fd_ >= 0 && inFlightUrbs_.load(std::memory_order_relaxed) > 0) {
-            struct pollfd pfd{fd_, POLLOUT, 0};
-            const int64_t deadline = nowMonoNs() + 100000000LL;
-            while (inFlightUrbs_.load(std::memory_order_relaxed) > 0 && nowMonoNs() < deadline) {
-                struct usbdevfs_urb* done = nullptr;
-                bool reapedAny = false;
-                while (ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
-                    inFlightUrbs_.fetch_sub(1, std::memory_order_relaxed);
-                    reapedAny = true;
-                }
-                if (!reapedAny) {
-                    int pr = poll(&pfd, 1, 10);
-                    if (pr < 0 || (pfd.revents & (POLLHUP | POLLERR))) break;
-                }
-            }
-        }
+        discardAndDrainUrbs();
         if (st_) {
             std::lock_guard<std::mutex> lk(st_->telMutex);
             st_->tel.running = false;
@@ -358,6 +383,15 @@ public:
         stop();
         if (outStream_) { AAudioStream_close(outStream_); outStream_ = nullptr; }
         adpf_.close();
+        if (inFlightUrbs_.load(std::memory_order_acquire) > 0) {
+            // The kernel still owns these URBs; a later REAPURB would write into freed memory.
+            // Leaking a few KB is the safe choice.
+            KLOGE("USB close: %d URBs still in flight after drain; leaking URB buffers instead of freeing",
+                  inFlightUrbs_.load(std::memory_order_relaxed));
+            inUrbs_.clear();
+            outUrbs_.clear();
+            inFlightUrbs_.store(0, std::memory_order_relaxed);
+        }
         freeIsoUrbs(inUrbs_);
         freeIsoUrbs(outUrbs_);
         fd_ = -1;
@@ -390,6 +424,22 @@ public:
         std::lock_guard<std::mutex> lk(st.telMutex);
         st.tel.usbPacketsOk = st.usbPktsOk.load(std::memory_order_relaxed);
         st.tel.usbPacketsErr = st.usbPktsErr.load(std::memory_order_relaxed);
+        st.tel.usbOutPacketsOk = st.usbOutPktsOk.load(std::memory_order_relaxed);
+        st.tel.usbOutPacketsErr = st.usbOutPktsErr.load(std::memory_order_relaxed);
+        st.tel.usbInUrbErr = st.usbInUrbErr.load(std::memory_order_relaxed);
+        st.tel.usbOutUrbErr = st.usbOutUrbErr.load(std::memory_order_relaxed);
+        st.tel.usbSubmitErrIn = st.usbSubmitErrIn.load(std::memory_order_relaxed);
+        st.tel.usbSubmitErrOut = st.usbSubmitErrOut.load(std::memory_order_relaxed);
+        st.tel.liveUnderruns = st.resampler.underruns;
+        st.tel.xrunsIn = int32_t(st.tel.usbSubmitErrIn);
+        if (isDuplexUsb_) {
+            st.tel.xrunsOut = int32_t(st.tel.usbOutPacketsErr + st.tel.usbSubmitErrOut);
+            st.tel.musicFillMs = 1000.0 * double(st.musicRing.availableToRead() / 2) / std::max(1, outRate_);
+            st.tel.musicUnderruns = st.musicUnderruns.load(std::memory_order_relaxed);
+            st.tel.musicTrims = st.musicTrims.load(std::memory_order_relaxed);
+            st.tel.musicDroppedFrames = st.musicDroppedFrames.load(std::memory_order_relaxed);
+            st.tel.musicPushedFrames = st.musicPushedFrames.load(std::memory_order_relaxed);
+        }
         st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, inRate_);
         st.tel.ringMarginMs = 1000.0 * st.resampler.margin / std::max(1, inRate_);
         st.tel.driftPpm = (st.resampler.lastRatio / std::max(1e-9, st.resampler.baseRatio) - 1.0) * 1e6;
@@ -404,10 +454,57 @@ public:
     }
 
 private:
-    void setErr(const char* msg) {
+    void setErr(const std::string& msg) {
+        KLOGE("USB UAC: %s", msg.c_str());
         if (!st_) return;
         std::lock_guard<std::mutex> lk(st_->telMutex);
         st_->tel.errorMsg = msg;
+    }
+
+    // Records the error (telMutex scoped), THEN tears down: stop() takes telMutex itself, so it must
+    // never be called while holding it (std::mutex is not recursive -> startup deadlock).
+    void failStart(const std::string& msg) {
+        setErr(msg);
+        stop();
+    }
+
+    void discardAndDrainUrbs() {
+        if (fd_ < 0 || inFlightUrbs_.load(std::memory_order_acquire) <= 0) return;
+        for (auto* u : inUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
+        for (auto* u : outUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
+        struct pollfd pfd{fd_, POLLOUT, 0};
+        const int64_t deadline = nowMonoNs() + 200000000LL;
+        while (inFlightUrbs_.load(std::memory_order_relaxed) > 0 && nowMonoNs() < deadline) {
+            struct usbdevfs_urb* done = nullptr;
+            if (ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
+                inFlightUrbs_.fetch_sub(1, std::memory_order_relaxed);
+                continue;
+            }
+            const int err = errno;
+            if (err == ENODEV || err == ESHUTDOWN) {
+                // Device gone: usbfs already killed and gave back every URB.
+                inFlightUrbs_.store(0, std::memory_order_relaxed);
+                break;
+            }
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 10) < 0 && errno != EINTR) break;
+        }
+        const int left = inFlightUrbs_.load(std::memory_order_relaxed);
+        if (left > 0) KLOGE("USB stop: %d URBs not reaped within 200 ms", left);
+    }
+
+    // Resubmit failure accounting (reaper thread). Never silent: counted + first few logged.
+    void onResubmitFailed(bool isOut, int err) {
+        if (isOut) st_->usbSubmitErrOut.fetch_add(1, std::memory_order_relaxed);
+        else st_->usbSubmitErrIn.fetch_add(1, std::memory_order_relaxed);
+        if (submitErrLogs_ < 8) {
+            submitErrLogs_++;
+            KLOGW("USB %s URB resubmit failed: errno=%d", isOut ? "OUT" : "IN", err);
+        }
+        if (err == ENODEV || err == ESHUTDOWN) {
+            usbDisconnected_.store(true, std::memory_order_relaxed);
+            st_->rtErrorCode.store(-err, std::memory_order_release);
+        }
     }
 
     static void onAAudioError(AAudioStream*, void* user, aaudio_result_t err) {
@@ -503,6 +600,7 @@ private:
         const uint8_t* base = static_cast<const uint8_t*>(done->buffer);
         size_t off = 0;
         int totalFrames = 0;
+        if (done->status != 0) st->usbInUrbErr.fetch_add(1, std::memory_order_relaxed);
         for (int p = 0; p < done->number_of_packets; ++p) {
             const auto& d = done->iso_frame_desc[p];
             if (d.status == 0 && d.actual_length > 0) {
@@ -528,7 +626,10 @@ private:
             const int64_t N = st->rxFrames.load(std::memory_order_relaxed);
             st->rxCbLog.push({N, totalFrames, tReap});
             st->captureRing.writeMono(usbInMonoScratch_.data(), totalFrames, N);
-            st->liveRing.write(usbInMonoScratch_.data(), size_t(totalFrames));
+            // During a chirp test OUT renders the chirp and does not consume liveRing: don't fill it.
+            if (!st->liveRingPausedForTest()) {
+                st->liveRing.write(usbInMonoScratch_.data(), size_t(totalFrames));
+            }
             st->updateInMeters(usbInMonoScratch_.data(), totalFrames);
             st->rxFrames.store(N + totalFrames, std::memory_order_relaxed);
         }
@@ -551,6 +652,7 @@ private:
                 processCompletedInUrb(done, tReap);
                 if (!stopFlag_.load(std::memory_order_acquire)) {
                     if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
+                    else onResubmitFailed(false, errno);
                 }
             }
         }
@@ -580,22 +682,43 @@ private:
 
         float* mono = outMonoScratch_.data();
         const bool testing = st->testActive.load(std::memory_order_acquire);
+        int musicFrames = 0;
         if (silent) {
             std::memset(mono, 0, sizeof(float) * size_t(totalFrames));
         } else if (testing) {
+            wasTesting_ = true;
             st->renderChirpMono(mono, totalFrames, N, -1);
         } else {
+            if (wasTesting_) {
+                // Back to live monitoring: drop stale input and re-prime the vocal FIFO cleanly.
+                st->resumeLiveAfterTest();
+                wasTesting_ = false;
+            }
             st->resampler.process(st->liveRing, mono, totalFrames, double(outRate_));
             st->vocalChain.syncParams(st->vocalParams);
             for (int i = 0; i < totalFrames; ++i) mono[i] = st->vocalChain.process(mono[i]);
+            // Stereo AudioPlaybackCapture music (48 kHz) mixed AFTER the vocal chain: zero added vocal latency,
+            // and never blocks (empty FIFO -> vocal only).
+            if (outRate_ == 48000 && !musicScratch_.empty()) {
+                const int maxMusic = std::min(totalFrames, int(musicScratch_.size() / 2));
+                musicFrames = st->pullMusicStereo(musicScratch_.data(), maxMusic);
+            }
         }
 
         const int mask = testing ? st->chirpChanMask.load(std::memory_order_relaxed) : 3;
+        const float mg = (musicFrames > 0) ? st->musicGain.load(std::memory_order_relaxed) : 0.f;
         uint8_t* dst = static_cast<uint8_t*>(u->buffer);
         for (int i = 0; i < totalFrames; ++i) {
             float v = std::clamp(mono[i], -1.f, 1.f);
+            float vl = v, vr = v;
+            if (i < musicFrames) {
+                vl = softClip(mono[i] + musicScratch_[size_t(i) * 2] * mg);
+                vr = softClip(mono[i] + musicScratch_[size_t(i) * 2 + 1] * mg);
+                v = (outCh_ == 1) ? 0.5f * (vl + vr) : vl;
+            }
             for (int c = 0; c < outCh_; ++c) {
-                float chVal = (mask & (1 << std::min(c, 1))) ? v : 0.f;
+                const float chSrc = (outCh_ == 1) ? v : (c == 0 ? vl : (c == 1 ? vr : v));
+                float chVal = (mask & (1 << std::min(c, 1))) ? chSrc : 0.f;
                 if (outSubframe_ == 2) {
                     int16_t s = int16_t(std::lrintf(chVal * 32767.f));
                     dst[0] = uint8_t(s & 0xFF);
@@ -617,6 +740,21 @@ private:
         }
         st->updateOutMeters(mono, totalFrames);
         st->txFrames.store(N + totalFrames, std::memory_order_relaxed);
+    }
+
+    void accountOutUrb(const struct usbdevfs_urb* done) {
+        auto* st = st_;
+        if (done->status != 0) st->usbOutUrbErr.fetch_add(1, std::memory_order_relaxed);
+        int ok = 0, bad = 0;
+        for (int p = 0; p < done->number_of_packets; ++p) {
+            if (done->iso_frame_desc[p].status == 0) ok++;
+            else bad++;
+        }
+        if (ok) st->usbOutPktsOk.fetch_add(ok, std::memory_order_relaxed);
+        if (bad) {
+            st->usbOutPktsErr.fetch_add(bad, std::memory_order_relaxed);
+            st->usbPktsErr.fetch_add(bad, std::memory_order_relaxed);
+        }
     }
 
     void usbInReaperLoop() {
@@ -662,11 +800,14 @@ private:
                     processCompletedInUrb(done, tReap);
                     if (!stopFlag_.load(std::memory_order_acquire)) {
                         if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
+                        else onResubmitFailed(false, errno);
                     }
                 } else {
+                    accountOutUrb(done);
                     if (!stopFlag_.load(std::memory_order_acquire)) {
                         fillOutUrb(done, false);
                         if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
+                        else onResubmitFailed(true, errno);
                     }
                 }
             }
@@ -696,8 +837,14 @@ private:
         float* mono = self->outMonoScratch_.data();
         const bool testing = st->testActive.load(std::memory_order_acquire);
         if (testing) {
+            self->wasTesting_ = true;
             st->renderChirpMono(mono, n, N, -1);
         } else {
+            if (self->wasTesting_) {
+                // Back to live monitoring after a chirp test: drop stale input, re-prime the vocal FIFO.
+                st->resumeLiveAfterTest();
+                self->wasTesting_ = false;
+            }
             st->resampler.process(st->liveRing, mono, n, double(self->outRate_));
             st->vocalChain.syncParams(st->vocalParams);
             for (int i = 0; i < n; ++i) mono[i] = st->vocalChain.process(mono[i]);
@@ -758,6 +905,9 @@ private:
     std::vector<float> usbInInterleavedScratch_;
     std::vector<float> usbInMonoScratch_;
     std::vector<float> outMonoScratch_;
+    std::vector<float> musicScratch_;   // interleaved stereo music pulled per OUT URB
+    bool wasTesting_ = false;           // OUT thread only (E3 URB fill / E2 AAudio callback): test -> live edge
+    int submitErrLogs_ = 0;
 
     AAudioStream* outStream_ = nullptr;
     std::atomic<int> inFlightUrbs_{0};

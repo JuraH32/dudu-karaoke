@@ -67,6 +67,10 @@ public class EngineConfig {
     public int outChannels = 2;
     public int inputChannelMode = CH_MODE_AUTO;
     public int bufferBursts = 1; // Proven 0-xrun & 28 ms lower latency on DUDU7!
+    /** E2: >0 = explicit AAudio OUT buffer size in frames, honoured exactly (no 2x FastMixer clamp). */
+    public int bufferFrames = 0;
+    /** E2: true = honour bufferBursts exactly (explicit 1x burst soak testing); false = implicit 1x clamps to 2x on FastMixer. */
+    public boolean exactBufferBursts = false;
     public int inDeviceId = 0;
     public int outDeviceId = 0;
     public float ringMarginMs = 1.0f;
@@ -111,6 +115,8 @@ public class EngineConfig {
         c.outChannels = outChannels;
         c.inputChannelMode = inputChannelMode;
         c.bufferBursts = bufferBursts;
+        c.bufferFrames = bufferFrames;
+        c.exactBufferBursts = exactBufferBursts;
         c.inDeviceId = inDeviceId;
         c.outDeviceId = outDeviceId;
         c.ringMarginMs = ringMarginMs;
@@ -203,6 +209,8 @@ public class EngineConfig {
         }
         sb.append("·").append(sampleRate == 0 ? "nat" : (sampleRate / 1000) + "k");
         sb.append("·b").append(bufferBursts);
+        if (bufferFrames > 0) sb.append("·").append(bufferFrames).append("fr!");
+        else if (exactBufferBursts) sb.append("!");
         if (ak7739Bypass) sb.append("·DSP0");
         return sb.toString();
     }
