@@ -46,6 +46,7 @@ import com.dudu.karaokelab.diag.AudioDiagnostics;
 import com.dudu.karaokelab.dsp.DspSnapshot;
 import com.dudu.karaokelab.dsp.SyuDspClient;
 import com.dudu.karaokelab.mode.CarKaraokeModeManager;
+import com.dudu.karaokelab.mode.LowLatencyHalEnabler;
 import com.dudu.karaokelab.ui.CorrelogramView;
 import com.dudu.karaokelab.ui.DecompositionBarView;
 import com.dudu.karaokelab.ui.UiKit;
@@ -81,9 +82,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean syncingSliders = false;
     private double lastMeasuredRtMs = -1.0;
 
-    // Vocal DSP state (defaults = "Car Karaoke" preset, tuned for close-mic USB condenser over car music)
+    // Vocal DSP state (defaults = "Car Karaoke" preset, tuned for wireless/USB mic over car music)
     private boolean bypassVocalDsp = false;
-    private float micGainDb = 0f;
+    private float micGainDb = 18f;
     private float masterGainDb = 0f;
     private float dryGainDb = 0f;
     private float reverbWet = 0.18f;
@@ -92,14 +93,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private float slapDelayMs = 95.0f;
     private float slapFeedback = 0.18f;
     private float hpfHz = 160f;
-    private float gateThrDb = -34f;
+    private float gateThrDb = -30f;
     private boolean gateEnabled = true;
     private float eqPresDb = 4f;
     private float eqAirDb = 2f;
     private boolean compEnabled = true;
     private float compThrDb = -24f;
-    private float compRatio = 3.0f;
-    private float compMakeupDb = 5.0f;
+    private float compRatio = 3.8f;
+    private float compMakeupDb = 8.0f;
     private boolean musicFriendly = true;
     private boolean howlGuardOn = true;
     private int activePresetIdx = 1; // 0=Clean, 1=Car Karaoke, 2=Hall Echo, 3=Echo Mask
@@ -127,6 +128,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private TextView carModeStatusTv;
     private Button carModeToggleBtn;
     private Button fastMixerBtn;
+    // Laptop-free 4 ms all-i2s HAL (audio_pcm.xml bind mount via loopback ADB)
+    private Button halBtn;
+    private Button halAutoBootBtn;
+    private Button halFirewallBtn;
+    private TextView halDiagTv;
+    private volatile boolean halBusy = false;
     private Button musicCaptureBtn;
     private PlaybackCaptureBridge musicBridge;
     private boolean musicCaptureStarting = false;
@@ -408,6 +415,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     Log.i("DUDU_E3", "E3 music: " + (musicBridge != null ? musicBridge.statusSummary() : "n/a"));
                 });
             }, 500);
+        } else if ("enable_hal_4ms".equals(mode)) {
+            // adb shell am start -n com.dudu.karaokelab/.MainActivity --es autorun enable_hal_4ms [--ei period 384] [--ez firewall true]
+            final int period = intent.getIntExtra("period", LowLatencyHalEnabler.getTargetPeriod(this));
+            final boolean fw = intent.hasExtra("firewall")
+                ? intent.getBooleanExtra("firewall", false) : LowLatencyHalEnabler.isFirewallEnabled(this);
+            mainHandler.postDelayed(() -> runHalEnable(period, fw), 500);
+        } else if ("restore_hal_stock".equals(mode)) {
+            mainHandler.postDelayed(this::runHalRestore, 500);
         } else if ("ta_rebase".equals(mode)) {
             mainHandler.postDelayed(() -> {
                 if (dspClient != null && dspClient.isConnected()) {
@@ -474,6 +489,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         super.onResume();
         metersActive = true;
         Choreographer.getInstance().postFrameCallback(meterFrameCb);
+        refreshHalUi();
     }
 
     @Override
@@ -719,6 +735,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         fastMixerBtn.setOnClickListener(v -> onUnlockFastMixerClicked());
         col1.addView(fastMixerBtn);
 
+        halBtn = UiKit.pillButton(this, "Enable 4ms HAL (No Laptop)", UiKit.AMBER, UiKit.BG);
+        halBtn.setTextSize(13);
+        LinearLayout.LayoutParams hallp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(this, 42));
+        hallp.topMargin = UiKit.dp(this, 4);
+        halBtn.setLayoutParams(hallp);
+        halBtn.setOnClickListener(v -> onEnableHalClicked());
+        col1.addView(halBtn);
+
         musicCaptureBtn = UiKit.pillButton(this, "Music Capture (E3 AUX): OFF", UiKit.PANEL_ALT, UiKit.TEXT);
         musicCaptureBtn.setTextSize(13);
         LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(
@@ -912,8 +937,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         sv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f));
         LinearLayout col3 = UiKit.card(this);
         col3.addView(UiKit.label(this, "VOCAL MIX & EFFECTS (0-SAMPLE DRY)", 13, UiKit.SUBTEXT, true));
-        col3.addView(UiKit.sliderRow(this, "Mic Digital Gain", -12f, 30f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); } }));
-        col3.addView(UiKit.sliderRow(this, "Monitor Level", -30f, 6f, 1f, masterGainDb, "dB", v -> { if (!syncingSliders) { masterGainDb = v; pushVocalParams(); } }));
+        col3.addView(UiKit.sliderRow(this, "Mic Digital Gain", -12f, 36f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); } }));
+        col3.addView(UiKit.sliderRow(this, "Monitor Level", -30f, 12f, 1f, masterGainDb, "dB", v -> { if (!syncingSliders) { masterGainDb = v; pushVocalParams(); } }));
         LinearLayout rRow = UiKit.sliderRow(this, "Reverb Wet", 0f, 1f, 0.05f, reverbWet, "", v -> { if (!syncingSliders) { reverbWet = v; pushVocalParams(); } });
         revWetSb = (SeekBar) rRow.getTag(); col3.addView(rRow);
         LinearLayout swRow = UiKit.sliderRow(this, "Slapback Wet", 0f, 0.6f, 0.05f, slapbackWet, "", v -> { if (!syncingSliders) { slapbackWet = v; pushVocalParams(); } });
@@ -937,16 +962,16 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void applyVocalPreset(int idx, boolean showToast) {
         activePresetIdx = idx;
         if (idx == 0) { // Clean Vocal
-            hpfHz = 140f; eqPresDb = 2f; eqAirDb = 1f; gateThrDb = -36f;
-            compThrDb = -20f; compRatio = 2.5f; compMakeupDb = 3f;
+            hpfHz = 140f; eqPresDb = 2f; eqAirDb = 1f; gateThrDb = -34f;
+            compThrDb = -22f; compRatio = 3.0f; compMakeupDb = 6f;
             reverbWet = 0.08f; reverbRoom = 0.40f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 1) { // Car Karaoke (default, tuned for car speakers + USB/wireless mic)
-            hpfHz = 160f; eqPresDb = 4f; eqAirDb = 2f; gateThrDb = -34f;
-            compThrDb = -22f; compRatio = 3.0f; compMakeupDb = 4f;
+            hpfHz = 160f; eqPresDb = 4f; eqAirDb = 2f; gateThrDb = -30f;
+            compThrDb = -24f; compRatio = 3.8f; compMakeupDb = 8f;
             reverbWet = 0.18f; reverbRoom = 0.50f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 2) { // Hall Echo
-            hpfHz = 150f; eqPresDb = 3f; eqAirDb = 2f; gateThrDb = -34f;
-            compThrDb = -22f; compRatio = 3.0f; compMakeupDb = 4f;
+            hpfHz = 150f; eqPresDb = 3f; eqAirDb = 2f; gateThrDb = -30f;
+            compThrDb = -24f; compRatio = 3.8f; compMakeupDb = 8f;
             reverbWet = 0.34f; reverbRoom = 0.80f; slapbackWet = 0.16f; slapDelayMs = 110f; slapFeedback = 0.25f; dryGainDb = 0f;
         } else { // Echo Mask (30-65 ms latency!)
             hpfHz = 160f; eqPresDb = 2f; eqAirDb = 0f; gateThrDb = -32f;
@@ -1325,6 +1350,36 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         addWithGap(btns, expDiagBtn, 6);
         root.addView(btns);
 
+        // Laptop-free 4 ms HAL: boot auto-enable, Wi-Fi ADB firewall, 1-tap stock rollback
+        LinearLayout halRow = new LinearLayout(this);
+        halRow.setOrientation(LinearLayout.HORIZONTAL);
+        halRow.setGravity(Gravity.CENTER_VERTICAL);
+        halRow.setBackground(UiKit.roundedBg(this, UiKit.PANEL, UiKit.BORDER, 8));
+        halRow.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 6), UiKit.dp(this, 10), UiKit.dp(this, 6));
+        LinearLayout.LayoutParams hrlp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hrlp.topMargin = UiKit.dp(this, 6);
+        halRow.setLayoutParams(hrlp);
+
+        halDiagTv = UiKit.mono(this, "HAL: ?", 12, UiKit.SUBTEXT);
+        halAutoBootBtn = UiKit.pillButton(this, "Boot 4ms HAL: ON", UiKit.GREEN, UiKit.BG);
+        halAutoBootBtn.setOnClickListener(v -> {
+            boolean next = !LowLatencyHalEnabler.isAutoBootEnabled(this);
+            LowLatencyHalEnabler.setAutoBootEnabled(this, next);
+            toast(next ? "4ms HAL will auto-enable on cold boot" : "Cold boot keeps stock 40ms HAL");
+            refreshHalUi();
+        });
+        halFirewallBtn = UiKit.pillButton(this, "FW Wi-Fi ADB 5555: OFF", UiKit.PANEL_ALT, UiKit.TEXT);
+        halFirewallBtn.setOnClickListener(v -> onHalFirewallToggled());
+        Button halRestoreBtn = UiKit.pillButton(this, "Restore Stock 40ms HAL", UiKit.PANEL_ALT, UiKit.RED);
+        halRestoreBtn.setOnClickListener(v -> runHalRestore());
+
+        halRow.addView(halDiagTv);
+        addWithGap(halRow, halAutoBootBtn, 10);
+        addWithGap(halRow, halFirewallBtn, 6);
+        addWithGap(halRow, halRestoreBtn, 6);
+        root.addView(halRow);
+
         // E-2: Built-in FYT BusKtv FM-Karaoke Mode (switches AK7739 to FM IN1 + TwII2s Android mix!)
         LinearLayout fmRow = new LinearLayout(this);
         fmRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1611,6 +1666,115 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             .setNeutralButton("Retry Now", (d, w) -> applyActiveEngineAsync(karaokeOn))
             .setNegativeButton("Cancel", null)
             .show();
+    }
+
+    // ==================== LAPTOP-FREE 4 MS HAL (audio_pcm.xml bind mount) ====================
+
+    private void refreshHalUi() {
+        LowLatencyHalEnabler.HalStatus st = LowLatencyHalEnabler.currentStatus();
+        int target = LowLatencyHalEnabler.getTargetPeriod(this);
+        boolean active = st.isLowLatency();
+        if (halBtn != null) {
+            String txt;
+            int bg;
+            if (halBusy) {
+                txt = "4ms HAL: switching...";
+                bg = UiKit.CYAN;
+            } else if (active) {
+                txt = String.format(Locale.US, "%.0fms HAL: ACTIVE (%dx%d)", st.ringMs(), st.periodSize, st.periodCount);
+                bg = UiKit.GREEN;
+            } else {
+                txt = String.format(Locale.US, "Enable %.0fms HAL (No Laptop)", target * 2 * 1000.0 / LowLatencyHalEnabler.HAL_RATE);
+                bg = UiKit.AMBER;
+            }
+            halBtn.setText(txt);
+            halBtn.setBackground(UiKit.roundedBg(this, bg, 0, 10));
+            halBtn.setTextColor(UiKit.BG);
+            halBtn.setEnabled(!halBusy);
+        }
+        if (halDiagTv != null) {
+            halDiagTv.setText("HAL: " + st.summary());
+            halDiagTv.setTextColor(active ? UiKit.GREEN : UiKit.SUBTEXT);
+        }
+        if (halAutoBootBtn != null) {
+            boolean on = LowLatencyHalEnabler.isAutoBootEnabled(this);
+            halAutoBootBtn.setText(on ? "Boot 4ms HAL: ON" : "Boot 4ms HAL: OFF");
+            halAutoBootBtn.setBackground(UiKit.roundedBg(this, on ? UiKit.GREEN : UiKit.PANEL_ALT, 0, 10));
+            halAutoBootBtn.setTextColor(on ? UiKit.BG : UiKit.TEXT);
+        }
+        if (halFirewallBtn != null) {
+            boolean on = LowLatencyHalEnabler.isFirewallEnabled(this);
+            halFirewallBtn.setText(on ? "FW Wi-Fi ADB 5555: ON" : "FW Wi-Fi ADB 5555: OFF");
+            halFirewallBtn.setBackground(UiKit.roundedBg(this, on ? UiKit.AMBER : UiKit.PANEL_ALT, 0, 10));
+            halFirewallBtn.setTextColor(on ? UiKit.BG : UiKit.TEXT);
+            halFirewallBtn.setEnabled(!halBusy);
+        }
+    }
+
+    private void onEnableHalClicked() {
+        if (halBusy) return;
+        if (sweepActive) { toast("Wait for sweep to finish"); return; }
+        runHalEnable(LowLatencyHalEnabler.getTargetPeriod(this), LowLatencyHalEnabler.isFirewallEnabled(this));
+    }
+
+    /** Applies the low-latency HAL off the UI thread, then reopens any running engine on the new 1 ms HAL burst. */
+    private void runHalEnable(int period, boolean firewall) {
+        if (halBusy) { toast("4ms HAL switch already in progress"); return; }
+        halBusy = true;
+        final boolean reopen = engineOpen && !sweepActive;
+        final boolean karaokeWasOn = karaokeOn;
+        refreshHalUi();
+        new Thread(() -> {
+            LowLatencyHalEnabler.Result r = LowLatencyHalEnabler.enable(getApplicationContext(), period, firewall);
+            Log.i("DUDU_HAL", "UI enable(" + period + "): " + r);
+            mainHandler.post(() -> {
+                halBusy = false;
+                refreshHalUi();
+                refreshDiagnostics();
+                toast((r.ok ? "4ms HAL: " : "4ms HAL failed: ") + r.message);
+                if (r.halRestarted && reopen && !isFinishing()) {
+                    // vendor.audio-hal restart tore down the stream: reopen so FastMixer locks onto the 96 fr (1 ms) burst.
+                    Log.i("DUDU_HAL", "Restarting engine " + activeConfig.shortSummary() + " on new HAL");
+                    applyActiveEngineAsync(karaokeWasOn);
+                }
+            });
+        }, "DuduHalEnable").start();
+    }
+
+    private void runHalRestore() {
+        if (halBusy) { toast("HAL switch already in progress"); return; }
+        halBusy = true;
+        final boolean reopen = engineOpen && !sweepActive;
+        final boolean karaokeWasOn = karaokeOn;
+        refreshHalUi();
+        new Thread(() -> {
+            LowLatencyHalEnabler.Result r = LowLatencyHalEnabler.restoreStock(getApplicationContext());
+            Log.i("DUDU_HAL", "UI restoreStock: " + r);
+            mainHandler.post(() -> {
+                halBusy = false;
+                refreshHalUi();
+                refreshDiagnostics();
+                toast(r.ok ? r.message : "Restore failed: " + r.message);
+                if (r.halRestarted && reopen && !isFinishing()) applyActiveEngineAsync(karaokeWasOn);
+            });
+        }, "DuduHalRestore").start();
+    }
+
+    private void onHalFirewallToggled() {
+        if (halBusy) return;
+        final boolean next = !LowLatencyHalEnabler.isFirewallEnabled(this);
+        halBusy = true;
+        refreshHalUi();
+        new Thread(() -> {
+            LowLatencyHalEnabler.Result r = LowLatencyHalEnabler.setWifiAdbFirewall(next);
+            Log.i("DUDU_HAL", "UI firewall(" + next + "): " + r);
+            mainHandler.post(() -> {
+                halBusy = false;
+                if (r.ok) LowLatencyHalEnabler.setFirewallEnabled(this, next);
+                refreshHalUi();
+                toast(r.ok ? r.message : "Firewall change failed: " + r.message);
+            });
+        }, "DuduHalFirewall").start();
     }
 
     /**
@@ -2058,7 +2222,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         // P0-7: Detect AAudio ERROR_DISCONNECTED (-899) and auto-recover cleanly!
         // (USB -ENODEV/-ESHUTDOWN are handled by ACTION_USB_DEVICE_DETACHED/ATTACHED so we preserve resumeOnUsbAttach.)
         int rtErr = Math.round(meterBuf[18]);
-        if (rtErr < -800 && engineOpen && !sweepActive && !recoveringDisconnect) {
+        if (rtErr < -800 && engineOpen && !sweepActive && !recoveringDisconnect && !halBusy) {
             recoveringDisconnect = true;
             toast("Audio route disconnected (code " + rtErr + ") — auto-reopening...");
             mainHandler.postDelayed(() -> applyActiveEngineAsync(karaokeOn), 250);

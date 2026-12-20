@@ -88,28 +88,43 @@ struct DcBlocker {
     }
 };
 
-// Vocal-band sidechain noise gate (300-3500 Hz detector, full-band audio, -60 dB floor)
-// Rejects Spotify bass/kick/hi-hats & car rumble so cabin music bleed never opens the gate!
+// Adaptive vocal-band + spectral-ratio music-rejecting noise gate (0-sample dry latency, -60 dB floor)
+// Tracks continuous cabin music floor and compares vocal formant band (350-3200 Hz) against
+// out-of-band music energy (<220 Hz bass/kick + >4800 Hz cymbals/hats) so Spotify bleed stays muted
+// even when digital mic gain is boosted high (+18..+24 dB).
 struct NoiseGate {
-    float openThr = dbToLin(-26.0);
-    float closeThr = dbToLin(-32.0);
+    float openThr = dbToLin(-28.0);
+    float closeThr = dbToLin(-33.5);
     float floorGain = dbToLin(-60.0);
+    float adaptiveMarginLin = dbToLin(9.0); // voice must exceed tracked music floor by +9 dB
+    float bandRatioMin = 0.85f;             // vocal mid-band must rival out-of-band music energy
     float atk = 0.f, rel = 0.f, gOpen = 0.f, gClose = 0.f;
-    float env = 0.f, g = 0.f;
+    float floorRise = 0.f, floorRiseOpen = 0.f, floorFall = 0.f, outAtk = 0.f, outRel = 0.f;
+    float env = 0.f, floorEnv = 0.f, outEnv = 0.f, g = 0.f;
     int holdSamples = 0, holdLeft = 0;
     bool open = false;
     bool enabled = true;
-    Biquad scHp, scLp;
+    bool musicReject = true;
+    Biquad scHp, scLp, lowLp, highHp;
 
     void prepare(double fs) {
-        atk = coefForMs(2.0, fs);
-        rel = coefForMs(70.0, fs);
-        gOpen = coefForMs(4.0, fs);
-        gClose = coefForMs(110.0, fs);
-        holdSamples = int(0.16 * fs);
-        scHp.highpass(fs, 300.0);
-        scLp.lowpass(fs, 3500.0);
+        atk = coefForMs(1.5, fs);
+        rel = coefForMs(55.0, fs);
+        gOpen = coefForMs(1.5, fs);
+        gClose = coefForMs(65.0, fs);
+        floorRise = coefForMs(700.0, fs);
+        floorRiseOpen = coefForMs(1600.0, fs);
+        floorFall = coefForMs(120.0, fs);
+        outAtk = coefForMs(10.0, fs);
+        outRel = coefForMs(160.0, fs);
+        holdSamples = int(0.11 * fs);
+        scHp.highpass(fs, 350.0);
+        scLp.lowpass(fs, 3200.0);
+        lowLp.lowpass(fs, 220.0);
+        highHp.highpass(fs, 4800.0);
         env = 0.f;
+        floorEnv = 0.f;
+        outEnv = 0.f;
         g = floorGain;
         holdLeft = 0;
         open = false;
@@ -117,19 +132,47 @@ struct NoiseGate {
 
     void setThresholdDb(float db) {
         openThr = dbToLin(db);
-        closeThr = dbToLin(db - 6.0);
+        closeThr = dbToLin(db - 5.5);
     }
 
     inline float process(float x) {
         if (!enabled) { open = true; g = 1.f; return x; }
-        // Band-limit detector ONLY (300-3500 Hz vocal formants) so kick/bass/hi-hats don't trigger gate!
+        // 1. Vocal formant band (350-3200 Hz)
         const float sc = scLp.process(scHp.process(x));
         const float a = std::fabs(sc);
         env = a > env ? (atk * env + (1.f - atk) * a) : (rel * env + (1.f - rel) * a);
-        if (env > openThr) {
+
+        float effOpen = openThr;
+        float effClose = closeThr;
+        bool spectralOk = true;
+
+        if (musicReject) {
+            // 2. Out-of-band music energy (<220 Hz bass/kick + >4800 Hz hi-hats/cymbals)
+            const float o = std::fabs(lowLp.process(x)) + std::fabs(highHp.process(x));
+            outEnv = o > outEnv ? (outAtk * outEnv + (1.f - outAtk) * o)
+                                : (outRel * outEnv + (1.f - outRel) * o);
+
+            // 3. Slow ambient music-floor tracker (tracks steady cabin music even if gate opened
+            //    initially, while rising slowly enough during speech that vocals stay +9 dB above)
+            if (env < floorEnv) {
+                floorEnv = floorFall * floorEnv + (1.f - floorFall) * env;
+            } else {
+                const float rCoef = open ? floorRiseOpen : floorRise;
+                floorEnv = rCoef * floorEnv + (1.f - rCoef) * env;
+            }
+
+            const float adaptOpen = floorEnv * adaptiveMarginLin;
+            if (adaptOpen > effOpen) {
+                effOpen = adaptOpen;
+                effClose = adaptOpen * dbToLin(-5.5);
+            }
+            spectralOk = (env >= outEnv * bandRatioMin);
+        }
+
+        if (env > effOpen && spectralOk) {
             open = true;
             holdLeft = holdSamples;
-        } else if (env < closeThr) {
+        } else if (env < effClose || (!spectralOk && env < effOpen * 1.4f)) {
             if (holdLeft > 0) --holdLeft;
             else open = false;
         } else if (open) {
@@ -451,6 +494,7 @@ struct VocalChain {
             eqPres.peaking(fs_, 3200.0, p.eqPresDb.load(std::memory_order_relaxed), 0.9);
             eqAir.highShelf(fs_, 10000.0, p.eqAirDb.load(std::memory_order_relaxed));
             gate.enabled = p.gateEnabled.load(std::memory_order_relaxed);
+            gate.musicReject = mf;
             gate.setThresholdDb(p.gateThrDb.load(std::memory_order_relaxed) + (mf ? 4.f : 0.f));
 
             comp.enabled = p.compEnabled.load(std::memory_order_relaxed);

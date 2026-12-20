@@ -181,6 +181,44 @@ int main() {
         std::printf("[Test 7] Chirp live-ring pause/resume OK\n");
     }
 
+    // 8. Adaptive music-rejecting gate: stays closed on steady loud cabin music bleed
+    //    (bass + mids + hi-hats), snaps open on close-miked vocal, then closes cleanly.
+    {
+        vox::NoiseGate g;
+        g.prepare(48000.0);
+        g.musicReject = true;
+        g.setThresholdDb(-30.0f);
+        auto musicSample = [](int i) {
+            double t = i / 48000.0;
+            return float(0.08 * std::sin(2 * M_PI * 100.0 * t)
+                       + 0.05 * std::sin(2 * M_PI * 900.0 * t)
+                       + 0.06 * std::sin(2 * M_PI * 7000.0 * t));
+        };
+        // Let ambient floor adapt to 2.5s of music bleed
+        float musicTailMax = 0.f;
+        for (int i = 0; i < 48000 * 2 + 24000; ++i) {
+            float y = g.process(musicSample(i));
+            if (i > 48000 * 2) musicTailMax = std::max(musicTailMax, std::fabs(y));
+        }
+        assert(!g.open && musicTailMax < 0.002f);
+
+        // Layer close-miked vocal (+14 dB over music mid-band) for 0.4s -> must snap open
+        float vocalPeak = 0.f;
+        for (int i = 0; i < 19200; ++i) {
+            double t = i / 48000.0;
+            float vox = float(0.28 * std::sin(2 * M_PI * 520.0 * t) + 0.14 * std::sin(2 * M_PI * 1560.0 * t));
+            float y = g.process(musicSample(i) + vox);
+            if (i > 2400) vocalPeak = std::max(vocalPeak, std::fabs(y));
+        }
+        assert(g.open && vocalPeak > 0.25f);
+
+        // Vocal stops -> must close back down within 0.35s
+        for (int i = 0; i < 16800; ++i) g.process(musicSample(i));
+        assert(!g.open);
+        std::printf("[Test 8] Adaptive music-reject gate OK (musicTailMax=%.5f vocalPeak=%.3f)\n",
+                    musicTailMax, vocalPeak);
+    }
+
     std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");
     return 0;
 }
