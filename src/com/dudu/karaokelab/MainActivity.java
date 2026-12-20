@@ -39,6 +39,7 @@ import android.widget.Toast;
 import android.widget.ViewFlipper;
 import com.dudu.karaokelab.audio.EngineConfig;
 import com.dudu.karaokelab.audio.JavaAudioEngine;
+import com.dudu.karaokelab.audio.MusicSessionDucker;
 import com.dudu.karaokelab.audio.NativeAudioEngine;
 import com.dudu.karaokelab.audio.PlaybackCaptureBridge;
 import com.dudu.karaokelab.audio.SweepRunner;
@@ -82,15 +83,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean syncingSliders = false;
     private double lastMeasuredRtMs = -1.0;
 
-    // Vocal DSP state (defaults = "Car Karaoke" preset, clean low-echo tuned for wireless/USB mic over car music)
+    // Vocal DSP state (defaults = "Car Karaoke" preset, dry/zero-echo tuned for 2 wireless mics over car music)
     private boolean bypassVocalDsp = false;
-    private float spotifyLevelPct = 65f; // ducks STREAM_MUSIC (Spotify) while Karaoke vocal stays 100% on STREAM_SYSTEM
-    private int savedMusicVol = -1;
+    private MusicSessionDucker musicDucker;
+    private float spotifyLevelPct = 55f; // ducks Spotify/YouTube via per-session DynamicsProcessing (-11.2 dB default)
     private float micGainDb = 14f;
     private float masterGainDb = 0f;
     private float dryGainDb = 0f;
-    private float reverbWet = 0.05f;
-    private float reverbRoom = 0.30f;
+    private float reverbWet = 0.0f;
+    private float reverbRoom = 0.25f;
     private float slapbackWet = 0.0f;
     private float slapDelayMs = 95.0f;
     private float slapFeedback = 0.18f;
@@ -514,7 +515,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (sweepRunner != null) sweepRunner.cancel();
         fastMixerWatcherActive = false;
         stopAndCloseAllEngines();
-        applySpotifyDuck(false);
+        if (musicDucker != null) musicDucker.unregister();
         if (carMode != null) {
             carMode.exit(this, null);
         }
@@ -940,14 +941,18 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         sv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f));
         LinearLayout col3 = UiKit.card(this);
         col3.addView(UiKit.label(this, "VOCAL MIX & EFFECTS (0-SAMPLE DRY)", 13, UiKit.SUBTEXT, true));
+        if (musicDucker == null) {
+            musicDucker = new MusicSessionDucker(this);
+            musicDucker.register();
+        }
         spotifyLevelPct = getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
-            .getFloat("spotify_level_pct", 65f);
+            .getFloat("spotify_level_pct", 55f);
         col3.addView(UiKit.sliderRow(this, "Spotify / Music Level", 10f, 100f, 5f, spotifyLevelPct, "%", v -> {
             if (!syncingSliders) {
                 spotifyLevelPct = v;
                 getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
                     .edit().putFloat("spotify_level_pct", v).apply();
-                if (karaokeOn) applySpotifyDuck(true);
+                if (musicDucker != null) musicDucker.setLevelPct(v);
             }
         }));
         col3.addView(UiKit.sliderRow(this, "Mic Digital Gain", -12f, 36f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); } }));
@@ -978,10 +983,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             hpfHz = 150f; eqPresDb = 1f; eqAirDb = 0f; gateThrDb = -26f;
             compThrDb = -22f; compRatio = 2.8f; compMakeupDb = 4f;
             reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
-        } else if (idx == 1) { // Car Karaoke (default: low-echo, feedback-safe, strong music reject)
+        } else if (idx == 1) { // Car Karaoke (default: dry/zero-echo for 2 mics, feedback-safe, strong music reject)
             hpfHz = 170f; eqPresDb = 1.5f; eqAirDb = 0f; gateThrDb = -24f;
             compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 5f;
-            reverbWet = 0.05f; reverbRoom = 0.30f; slapbackWet = 0f; dryGainDb = 0f;
+            reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 2) { // Hall Echo
             hpfHz = 160f; eqPresDb = 1.5f; eqAirDb = 0f; gateThrDb = -24f;
             compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 5f;
@@ -1539,28 +1544,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     }
 
     private void applySpotifyDuck(boolean active) {
-        try {
-            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-            if (am == null) return;
-            if (active) {
-                int maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                int curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                if (savedMusicVol < 0) savedMusicVol = curMusic;
-                int maxSys = am.getStreamMaxVolume(AudioManager.STREAM_SYSTEM);
-                if (am.getStreamVolume(AudioManager.STREAM_SYSTEM) < maxSys) {
-                    am.setStreamVolume(AudioManager.STREAM_SYSTEM, maxSys, 0);
-                }
-                int target = Math.max(0, Math.min(maxMusic, Math.round(maxMusic * (spotifyLevelPct / 100f))));
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
-                Log.i(TAG, "Spotify duck ON: STREAM_MUSIC " + curMusic + " -> " + target + "/" + maxMusic
-                    + " (" + Math.round(spotifyLevelPct) + "%), STREAM_SYSTEM=" + maxSys);
-            } else if (savedMusicVol >= 0) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, savedMusicVol, 0);
-                Log.i(TAG, "Spotify duck OFF: restored STREAM_MUSIC=" + savedMusicVol);
-                savedMusicVol = -1;
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "applySpotifyDuck failed: " + t.getMessage());
+        if (musicDucker != null) {
+            musicDucker.setActive(active, spotifyLevelPct);
         }
     }
 

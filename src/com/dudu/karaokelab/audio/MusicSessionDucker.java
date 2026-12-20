@@ -1,0 +1,212 @@
+package com.dudu.karaokelab.audio;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.media.audiofx.AudioEffect;
+import android.media.audiofx.DynamicsProcessing;
+import android.os.Build;
+import android.os.Process;
+import android.util.Log;
+
+import com.dudu.karaokelab.mode.LocalAdbClient;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Ducks background music apps (Spotify, YouTube, etc.) independently of Karaoke Lab's FastMixer F1
+ * track on DUDU7 — where FYT hard-locks STREAM_MUSIC to 36/36 on speaker.
+ *
+ * Attaches a lightweight gain-only {@link DynamicsProcessing} effect directly to each active
+ * STREAM_MUSIC audio session (never Session 0, never Karaoke Lab's own session), leaving
+ * FastMixer F1 untouched at ~5-6 ms.
+ */
+public final class MusicSessionDucker {
+    private static final String TAG = "DUDU_DUCK";
+
+    // Matches AudioFlinger track rows like:
+    //   62  no  7382  129593  23 P 0x600 00000005 00000003 44100  3  1  2 ...
+    // Groups: (1) clientPid, (2) sessionId, (3) streamType
+    private static final Pattern AF_TRACK_ROW = Pattern.compile(
+        "^\\s*(?:F\\d+\\s+)?\\d+\\s+(?:yes|no)\\s+(\\d+)\\s+(\\d+)\\s+\\d+\\s+\\S+\\s+0x[0-9a-fA-F]+\\s+[0-9a-fA-F]+\\s+[0-9a-fA-F]+\\s+\\d+\\s+(\\d+)\\s+",
+        Pattern.MULTILINE);
+
+    private final Context appCtx;
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final Object lock = new Object();
+    private final Set<Integer> knownSessions = new HashSet<>();
+    private final Map<Integer, DynamicsProcessing> attached = new HashMap<>();
+
+    private boolean registered = false;
+    private volatile boolean active = false;
+    private volatile float levelPct = 55f; // 10..100%
+
+    private final BroadcastReceiver sessionReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            int sid = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, 0);
+            String pkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME);
+            if (sid <= 0 || appCtx.getPackageName().equals(pkg)) return;
+            String act = intent.getAction();
+            if (AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION.equals(act)) {
+                synchronized (lock) {
+                    knownSessions.add(sid);
+                    if (active) attachOrUpdateLocked(sid, pctToDb(levelPct));
+                }
+                Log.i(TAG, "Observed music session open: sid=" + sid + " pkg=" + pkg);
+            } else if (AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION.equals(act)) {
+                synchronized (lock) {
+                    knownSessions.remove(sid);
+                    releaseOneLocked(sid);
+                }
+            }
+        }
+    };
+
+    public MusicSessionDucker(Context ctx) {
+        this.appCtx = ctx.getApplicationContext();
+    }
+
+    public void register() {
+        if (registered) return;
+        IntentFilter f = new IntentFilter();
+        f.addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION);
+        f.addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
+        appCtx.registerReceiver(sessionReceiver, f);
+        registered = true;
+    }
+
+    public void unregister() {
+        setActive(false, levelPct);
+        if (registered) {
+            try { appCtx.unregisterReceiver(sessionReceiver); } catch (Throwable ignored) {}
+            registered = false;
+        }
+    }
+
+    public static float pctToDb(float pct) {
+        float clamped = Math.max(0f, Math.min(100f, pct));
+        // 100% -> 0.0 dB, 60% -> -10.0 dB, 20% -> -20.0 dB, 0% -> -30.0 dB
+        return (clamped - 100f) * 0.25f;
+    }
+
+    public void setLevelPct(float pct) {
+        this.levelPct = Math.max(0f, Math.min(100f, pct));
+        if (!active) return;
+        final float db = pctToDb(this.levelPct);
+        synchronized (lock) {
+            for (int sid : knownSessions) {
+                attachOrUpdateLocked(sid, db);
+            }
+        }
+        // Also refresh active sessions asynchronously in case Spotify started a new track/session
+        discoverAndApplyAsync();
+    }
+
+    public void setActive(boolean on, float pct) {
+        this.levelPct = Math.max(0f, Math.min(100f, pct));
+        this.active = on;
+        if (on) {
+            final float db = pctToDb(this.levelPct);
+            synchronized (lock) {
+                for (int sid : knownSessions) {
+                    attachOrUpdateLocked(sid, db);
+                }
+            }
+            discoverAndApplyAsync();
+        } else {
+            synchronized (lock) {
+                for (DynamicsProcessing dp : attached.values()) {
+                    try {
+                        dp.setInputGainAllChannelsTo(0f);
+                        dp.setEnabled(false);
+                        dp.release();
+                    } catch (Throwable ignored) {}
+                }
+                attached.clear();
+            }
+            Log.i(TAG, "Music ducking OFF (all DynamicsProcessing effects released)");
+        }
+    }
+
+    private void discoverAndApplyAsync() {
+        io.execute(() -> {
+            if (!active) return;
+            Set<Integer> discovered = queryMusicSessionsViaLocalAdb();
+            if (discovered.isEmpty() || !active) return;
+            final float db = pctToDb(levelPct);
+            synchronized (lock) {
+                if (!active) return;
+                for (int sid : discovered) {
+                    knownSessions.add(sid);
+                    attachOrUpdateLocked(sid, db);
+                }
+            }
+        });
+    }
+
+    private Set<Integer> queryMusicSessionsViaLocalAdb() {
+        Set<Integer> out = new HashSet<>();
+        int myPid = Process.myPid();
+        try {
+            // Works as uid=2000 shell (no root needed for dumpsys media.audio_flinger)
+            String dump = LocalAdbClient.runShell("dumpsys media.audio_flinger | grep -A 20 'Type     Id Active Client'");
+            Matcher m = AF_TRACK_ROW.matcher(dump);
+            while (m.find()) {
+                int pid = Integer.parseInt(m.group(1));
+                int sid = Integer.parseInt(m.group(2));
+                int st = Integer.parseInt(m.group(3));
+                // Only attach to STREAM_MUSIC (3) tracks belonging to other apps (Spotify, YouTube, etc.)
+                if (st == 3 && sid > 0 && pid != myPid) {
+                    out.add(sid);
+                }
+            }
+            if (!out.isEmpty()) {
+                Log.i(TAG, "Discovered STREAM_MUSIC sessions via local ADB: " + out);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Session discovery via local ADB skipped: " + t.getMessage());
+        }
+        return out;
+    }
+
+    private void attachOrUpdateLocked(int sessionId, float gainDb) {
+        if (Build.VERSION.SDK_INT < 28 || sessionId <= 0) return;
+        try {
+            DynamicsProcessing dp = attached.get(sessionId);
+            if (dp == null) {
+                DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                    2, false, 0, false, 0, false, 0, false).build();
+                dp = new DynamicsProcessing(0, sessionId, cfg);
+                attached.put(sessionId, dp);
+            }
+            dp.setInputGainAllChannelsTo(gainDb);
+            dp.setEnabled(gainDb < -0.1f);
+            Log.i(TAG, "Applied music duck sid=" + sessionId + " gain=" + String.format("%.1f dB", gainDb));
+        } catch (Throwable t) {
+            Log.w(TAG, "DynamicsProcessing attach failed for sid=" + sessionId + ": " + t.getMessage());
+            releaseOneLocked(sessionId);
+        }
+    }
+
+    private void releaseOneLocked(int sessionId) {
+        DynamicsProcessing dp = attached.remove(sessionId);
+        if (dp != null) {
+            try {
+                dp.setInputGainAllChannelsTo(0f);
+                dp.setEnabled(false);
+                dp.release();
+            } catch (Throwable ignored) {}
+        }
+    }
+}

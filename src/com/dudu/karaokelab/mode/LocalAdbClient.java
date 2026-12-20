@@ -123,6 +123,16 @@ public final class LocalAdbClient implements Closeable {
         try { socket.close(); } catch (IOException ignored) {}
     }
 
+    /** Connects without escalating to root and runs a single shell command (fast, ~30 ms). */
+    public static String runShell(String shellCmd) throws IOException {
+        LocalAdbClient c = connect();
+        try {
+            return c.openServiceAndRead("shell:" + shellCmd);
+        } finally {
+            c.close();
+        }
+    }
+
     /**
      * Connects, escalates adbd to root (reconnecting if adbd restarts), verifies uid=0 and runs the
      * shell commands in order on the same connection. Returns the concatenated output.
