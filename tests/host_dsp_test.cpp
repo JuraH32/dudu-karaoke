@@ -5,6 +5,33 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <chrono>
+#include <thread>
+#include <vector>
+
+// Hann-windowed DTFT magnitude (dB) of x at an arbitrary frequency (fine spectral probe).
+static double dtftDb(const std::vector<float>& x, double f, double fs) {
+    const size_t n = x.size();
+    const double w = 2.0 * M_PI * f / fs;
+    double re = 0.0, im = 0.0, sw = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double win = 0.5 - 0.5 * std::cos(2.0 * M_PI * double(i) / double(n));
+        re += win * x[i] * std::cos(w * double(i));
+        im -= win * x[i] * std::sin(w * double(i));
+        sw += win;
+    }
+    return 20.0 * std::log10(2.0 * std::sqrt(re * re + im * im) / sw + 1e-15);
+}
+
+// Frequency of the strongest DTFT bin in [f0, f1] (0.05 Hz grid).
+static double peakHz(const std::vector<float>& x, double f0, double f1, double fs) {
+    double best = -1e9, bf = f0;
+    for (double f = f0; f <= f1; f += 0.05) {
+        const double d = dtftDb(x, f, fs);
+        if (d > best) { best = d; bf = f; }
+    }
+    return bf;
+}
 
 int main() {
     // 1. Digital & synthetic car-cabin deconvolution self-test
@@ -221,6 +248,165 @@ int main() {
         assert(!g.open);
         std::printf("[Test 8] Adaptive music-reject gate OK (musicTailMax=%.5f vocalPeak=%.3f)\n",
                     musicTailMax, vocalPeak);
+    }
+
+
+    // 9. FeedbackShifter (Niemitalo Hilbert SSB): +4 Hz full-band, image rejection, split-band pitch safety
+    {
+        const double fs = 48000.0;
+        const int nSkip = 24000, nAna = 96000; // skip 0.5 s crossfade/settle, analyse 2 s (0.5 Hz bins)
+        auto run = [&](int mode, const std::vector<std::pair<double, double>>& tones) {
+            vox::FeedbackShifter sh;
+            sh.prepare(fs);
+            sh.set(mode, 4.0);
+            std::vector<float> out;
+            out.reserve(nAna);
+            for (int i = 0; i < nSkip + nAna; ++i) {
+                double x = 0.0;
+                for (auto& t : tones) x += t.second * std::sin(2.0 * M_PI * t.first * i / fs);
+                const float y = sh.process(float(x));
+                if (i >= nSkip) out.push_back(y);
+            }
+            return out;
+        };
+        auto full = run(1, {{1000.0, 0.5}});
+        const double pk = peakHz(full, 990.0, 1010.0, fs);
+        const double imgRej = dtftDb(full, pk, fs) - dtftDb(full, 996.0, fs);
+        const double carrierRej = dtftDb(full, pk, fs) - dtftDb(full, 1000.0, fs);
+        std::printf("[Test 9a] Full-band +4 Hz: 1000 Hz -> peak %.2f Hz | 996 Hz image -%.1f dB | 1000 Hz residual -%.1f dB\n",
+                    pk, imgRej, carrierRej);
+        assert(std::fabs(pk - 1004.0) < 0.3);
+        assert(imgRej >= 45.0);
+
+        auto split = run(2, {{200.0, 0.3}, {1500.0, 0.3}});
+        const double pkLo = peakHz(split, 190.0, 210.0, fs);
+        const double pkHi = peakHz(split, 1490.0, 1510.0, fs);
+        const double loKeep = dtftDb(split, 200.0, fs) - dtftDb(split, 204.0, fs);
+        const double hiShift = dtftDb(split, 1504.0, fs) - dtftDb(split, 1500.0, fs);
+        const double loLevel = dtftDb(split, 200.0, fs);
+        std::printf("[Test 9b] Split-band: 200 Hz -> peak %.2f Hz (204 Hz -%.1f dB, level %.1f dBFS) | 1500 Hz -> peak %.2f Hz (1500 Hz -%.1f dB)\n",
+                    pkLo, loKeep, loLevel, pkHi, hiShift);
+        assert(std::fabs(pkLo - 200.0) < 0.3);
+        assert(loKeep >= 20.0);
+        assert(std::fabs(loLevel - 20.0 * std::log10(0.3)) < 1.5);
+        assert(std::fabs(pkHi - 1504.0) < 0.3);
+        assert(hiShift >= 30.0);
+
+        // OFF path is bit-exact passthrough, and toggling never produces a click (|dy| bounded)
+        vox::FeedbackShifter sh;
+        sh.prepare(fs);
+        sh.set(0, 4.0);
+        bool exact = true;
+        for (int i = 0; i < 4800; ++i) { float x = 0.3f * std::sin(0.05f * i); exact &= (sh.process(x) == x); }
+        assert(exact);
+        float prev = 0.f, maxStep = 0.f;
+        for (int i = 0; i < 48000; ++i) {
+            if (i == 9600) sh.set(1, 4.0);
+            if (i == 19200) sh.set(2, 6.0);
+            if (i == 28800) sh.set(0, 6.0);
+            const float y = sh.process(0.3f * std::sin(2.0f * float(M_PI) * 440.f * i / 48000.f));
+            if (i > 0) maxStep = std::max(maxStep, std::fabs(y - prev));
+            prev = y;
+        }
+        std::printf("[Test 9c] OFF bit-exact=%d | toggle max |dy|=%.4f (440 Hz sine max 0.0173)\n", exact, maxStep);
+        assert(maxStep < 0.03f);
+    }
+
+    // 10. AfsDetector + NotchBank: catch a pure 2400 Hz ring fast, never notch a harmonic sung vowel
+    {
+        const double fs = 48000.0;
+        const int blk = 480; // 10 ms callbacks
+        vox::AfsDetector afs;
+        afs.configure(fs);
+        vox::NotchBank bank;
+        bank.prepare(fs);
+        double detectT = -1.0;
+        double sIn = 0.0, sOut = 0.0;
+        const int nBlocks = 100; // 1 s
+        for (int b = 0; b < nBlocks; ++b) {
+            for (int i = 0; i < blk; ++i) {
+                const int n = b * blk + i;
+                const float x = 0.3f * std::sin(2.0f * float(M_PI) * 2400.f * float(n) / 48000.f);
+                afs.tap.push(x);
+                const float y = bank.process(x);
+                if (b >= nBlocks - 10) { sIn += double(x) * x; sOut += double(y) * y; }
+            }
+            afs.pump();
+            bank.poll(afs.cmd);
+            if (detectT < 0.0 && afs.detections.load() > 0) detectT = (b + 1) * blk / fs;
+        }
+        const double attDb = 10.0 * std::log10(sOut / sIn);
+        const std::string summ = afs.getActiveNotchesSummary();
+        std::printf("[Test 10a] 2400 Hz ring: detected @ %.0f ms (%.1f Hz) | 2400 Hz attenuation %.1f dB | notches: %s\n",
+                    detectT * 1000.0, afs.lastDetectHz.load(), attDb, summ.c_str());
+        assert(detectT > 0.0 && detectT <= 0.25);
+        assert(std::fabs(afs.lastDetectHz.load() - 2400.f) < 3.f);
+        assert(attDb <= -8.0);
+        assert(afs.activeNotchCount() == 1);
+
+        // Reset clears everything; the bank fades back to unity quickly.
+        afs.resetNotches();
+        bank.poll(afs.cmd);
+        for (int i = 0; i < 48000 / 4; ++i) bank.process(0.f);
+        assert(afs.activeNotchCount() == 0 && bank.liveCount == 0);
+        assert(afs.getActiveNotchesSummary() == "None");
+
+        // Harmonic vocal tone (300/600/900/1200 Hz) with slight vibrato: must NOT be notched.
+        vox::AfsDetector afs2;
+        afs2.configure(fs);
+        double ph = 0.0;
+        for (int b = 0; b < 300; ++b) { // 3 s
+            for (int i = 0; i < blk; ++i) {
+                const int n = b * blk + i;
+                const double f0 = 300.0;
+                ph += 2.0 * M_PI * f0 / fs;
+                (void)n;
+                const float x = float(0.12 * (std::sin(ph) + std::sin(2 * ph) + std::sin(3 * ph) + std::sin(4 * ph)));
+                afs2.tap.push(x);
+            }
+            afs2.pump();
+        }
+        std::printf("[Test 10b] Harmonic vowel 300+600+900+1200 Hz (3 s): detections=%d notches=%s frames=%lld\n",
+                    afs2.detections.load(), afs2.getActiveNotchesSummary().c_str(),
+                    (long long)afs2.framesAnalyzed.load());
+        assert(afs2.detections.load() == 0 && afs2.activeNotchCount() == 0);
+        assert(afs2.framesAnalyzed.load() > 250);
+
+        // Threaded lifecycle: real worker thread detects in (near) real time, stop() never hangs.
+        vox::AfsDetector afs3;
+        for (int k = 0; k < 20; ++k) { assert(afs3.start(fs)); afs3.stop(); }
+        assert(afs3.start(fs) && afs3.isRunning());
+        int n3 = 0;
+        for (int b = 0; b < 60 && afs3.detections.load() == 0; ++b) {
+            for (int i = 0; i < blk; ++i, ++n3)
+                afs3.tap.push(0.3f * std::sin(2.0f * float(M_PI) * 1250.f * float(n3) / 48000.f));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        afs3.stop();
+        const double stopMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("[Test 10c] Worker thread: detections=%d (%s) | stop() took %.2f ms\n",
+                    afs3.detections.load(), afs3.getActiveNotchesSummary().c_str(), stopMs);
+        assert(afs3.detections.load() >= 1 && !afs3.isRunning() && stopMs < 100.0);
+
+        // VocalChain integration: tap/notch wired post-HPF and driven through syncParams.
+        vox::VocalChain vc10;
+        vc10.prepare(fs);
+        vox::VocalParams vp10;
+        vp10.enabled.store(true);
+        vp10.howlGuardOn.store(false);
+        vp10.freqShiftMode.store(0);
+        vp10.dirtySeq.fetch_add(1);
+        vc10.syncParams(vp10);
+        vc10.afs.configure(fs);
+        for (int b = 0; b < 50; ++b) {
+            for (int i = 0; i < blk; ++i)
+                vc10.process(0.05f * std::sin(2.0f * float(M_PI) * 3150.f * float(b * blk + i) / 48000.f));
+            vc10.afs.pump();
+            vc10.syncParams(vp10);
+        }
+        std::printf("[Test 10d] VocalChain AFS: %s\n", kl::SharedEngineState::afsStatusString(vc10.afs, true).c_str());
+        assert(vc10.afs.activeNotchCount() == 1 && vc10.notch.liveCount == 1);
     }
 
     std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");

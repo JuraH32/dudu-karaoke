@@ -4,6 +4,8 @@
 #include <cmath>
 #include <vector>
 
+#include "afs_detector.h"
+
 namespace vox {
 
 static constexpr double kPi = 3.14159265358979323846;
@@ -413,6 +415,230 @@ struct Limiter {
     }
 };
 
+// ---------------------------------------------------------------------------------------------
+// Anti-feedback SSB frequency shifter (Niemitalo 4+4 Hilbert all-pass pair). 0 samples of block
+// latency: only frequency-dependent dispersion (<=0.3 ms above 1 kHz, ~1.4 ms at 200 Hz).
+// ---------------------------------------------------------------------------------------------
+
+// y = a2*(x + y[n-2]) - x[n-2]  ==  (a2 - z^-2) / (1 - a2 z^-2)
+struct AP2 {
+    float a2 = 0.f, x1 = 0.f, x2 = 0.f, y1 = 0.f, y2 = 0.f;
+    inline float process(float x) {
+        const float y = a2 * (x + y2) - x2;
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+        return y;
+    }
+    void reset() { x1 = x2 = y1 = y2 = 0.f; }
+};
+
+// 90 +/- 0.7 deg from 50 Hz..20 kHz at both 48 and 96 kHz (verified numerically)
+struct HilbertPair {
+    AP2 a[4], b[4];
+    float aZ1 = 0.f;
+    void init() {
+        static constexpr double ka[4] = {0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737};
+        static constexpr double kb[4] = {0.4021921162426, 0.8561710882420, 0.9722909545651, 0.9952884791278};
+        for (int i = 0; i < 4; ++i) {
+            a[i].a2 = float(ka[i] * ka[i]); a[i].reset();
+            b[i].a2 = float(kb[i] * kb[i]); b[i].reset();
+        }
+        aZ1 = 0.f;
+    }
+    void reset() { for (auto& s : a) s.reset(); for (auto& s : b) s.reset(); aZ1 = 0.f; }
+    // I = in-phase, Q = I lagged by 90 deg  =>  I*cos - Q*sin shifts UP
+    inline void process(float x, float& I, float& Q) {
+        float u = x; for (auto& s : a) u = s.process(u);
+        float v = x; for (auto& s : b) v = s.process(v);
+        Q = aZ1; aZ1 = u; // path A + 1-sample delay
+        I = v;
+    }
+};
+
+struct QuadOsc { // drift-free complex phasor
+    double c = 1.0, s = 0.0, dc = 1.0, ds = 0.0;
+    int n = 0;
+    void setHz(double hz, double fs) { const double w = 2.0 * kPi * hz / fs; dc = std::cos(w); ds = std::sin(w); }
+    inline void step() {
+        const double c2 = c * dc - s * ds;
+        s = s * dc + c * ds;
+        c = c2;
+        if (++n >= 2048) { n = 0; const double g = 1.0 / std::sqrt(c * c + s * s); c *= g; s *= g; }
+    }
+};
+
+// mode 0 = OFF, 1 = Full band, 2 = Split (only content above splitHz is shifted; vocal F0 untouched).
+// Split uses a Linkwitz-Riley 4 crossover (LP+HP sums flat when unshifted).
+// 15 ms click-free crossfade on every toggle; Full<->Split switches fade out, swap, fade in.
+struct FeedbackShifter {
+    HilbertPair hil;
+    QuadOsc osc;
+    Biquad lp1, lp2, hp1, hp2;
+    int mode = 0;    // active processing mode
+    int reqMode = 0; // requested mode
+    double fs_ = 48000.0, shiftHz_ = 4.0, splitHz_ = 400.0;
+    float mix = 0.f, mixTgt = 0.f, mixCoef = 0.f;
+
+    void prepare(double fs) {
+        fs_ = (fs > 0.0) ? fs : 48000.0;
+        hil.init();
+        osc = QuadOsc{};
+        osc.setHz(shiftHz_, fs_);
+        setSplitHz(splitHz_);
+        mixCoef = coefForMs(15.0, fs_);
+        mix = mixTgt = 0.f;
+        mode = 0;
+    }
+    void setSplitHz(double f) {
+        splitHz_ = f;
+        lp1.lowpass(fs_, f); lp2.lowpass(fs_, f);
+        hp1.highpass(fs_, f); hp2.highpass(fs_, f);
+    }
+    void resetState() { hil.reset(); lp1.reset(); lp2.reset(); hp1.reset(); hp2.reset(); }
+    // Audio thread (syncParams). Phase-continuous on shift changes.
+    void set(int m, double shiftHz) {
+        reqMode = std::clamp(m, 0, 2);
+        shiftHz_ = std::clamp(shiftHz, 0.5, 12.0);
+        osc.setHz(shiftHz_, fs_);
+    }
+    inline float process(float x) {
+        if (reqMode != mode) {
+            if (mode == 0) {           // OFF -> on: start from clean state at mix ~ 0
+                resetState();
+                mode = reqMode;
+                mixTgt = 1.f;
+            } else {                   // on -> OFF, or Full <-> Split: fade out first
+                mixTgt = 0.f;
+                if (mix < 1e-3f) {
+                    mode = reqMode;
+                    if (mode != 0) { resetState(); mixTgt = 1.f; }
+                    else mix = 0.f;
+                }
+            }
+        }
+        if (mode == 0) return x;
+        mix = mixCoef * mix + (1.f - mixCoef) * mixTgt;
+        float src = x, lo = 0.f;
+        if (mode == 2) {
+            lo = lp2.process(lp1.process(x));
+            src = hp2.process(hp1.process(x));
+        }
+        float I, Q;
+        hil.process(src, I, Q);
+        float sh = I * float(osc.c) - Q * float(osc.s);
+        osc.step();
+        if (mode == 2) sh += lo;
+        return x + mix * (sh - x);
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Automatic multi-notch feedback suppressor, audio side: 8 peaking biquads (slots 0..2 static,
+// 3..7 dynamic) driven by NotchCmd from AfsDetector. 0 samples latency. Gains ramp every 32
+// samples (attack 240 dB/s, release 2 dB/s, 60 dB/s after resetNotches()).
+// ---------------------------------------------------------------------------------------------
+struct NotchBank {
+    static constexpr int kN = NotchCmd::kN;
+    static constexpr int kRampBlock = 32;
+    struct Slot {
+        float hz = 0.f, q = 30.f, curDb = 0.f, tgtDb = 0.f;
+        double cw = 1.0, sw = 0.0;
+        Biquad bq;
+        bool live = false, fast = false, dirty = false;
+    } s[kN];
+    double fs_ = 48000.0;
+    uint32_t seen_ = 0, seenFlush_ = 0;
+    bool force_ = true;
+    int liveCount = 0, rampCtr = 0;
+    float atkStep = 0.f, relStep = 0.f, fastStep = 0.f;
+    float mix = 1.f, mixTgt = 1.f, mixCoef = 0.f;
+
+    void prepare(double fs) {
+        fs_ = (fs > 0.0) ? fs : 48000.0;
+        for (auto& n : s) n = Slot{};
+        force_ = true;
+        liveCount = 0;
+        rampCtr = 0;
+        const float blocksPerSec = float(fs_ / kRampBlock);
+        atkStep = 240.f / blocksPerSec;
+        relStep = 2.f / blocksPerSec;
+        fastStep = 60.f / blocksPerSec;
+        mixCoef = coefForMs(15.0, fs_);
+        mix = mixTgt;
+    }
+
+    void setEnabled(bool on) {
+        mixTgt = on ? 1.f : 0.f;
+        if (liveCount == 0) mix = mixTgt; // nothing audible to fade
+    }
+
+    // Audio thread, once per callback. Cheap when nothing changed (one acquire load).
+    void poll(const NotchCmd& c) {
+        const uint32_t sq = c.seq.load(std::memory_order_acquire);
+        if (!force_ && sq == seen_) return;
+        force_ = false;
+        seen_ = sq;
+        const uint32_t fl = c.flushSeq.load(std::memory_order_relaxed);
+        const bool flush = (fl != seenFlush_);
+        seenFlush_ = fl;
+        for (int i = 0; i < kN; ++i) {
+            Slot& n = s[i];
+            const float hz = c.hz[i].load(std::memory_order_relaxed);
+            const float tgt = c.tgtDb[i].load(std::memory_order_relaxed);
+            const float q = std::clamp(c.q[i].load(std::memory_order_relaxed), 1.f, 60.f);
+            if (hz > 20.f && hz < fs_ * 0.45 && tgt < -0.01f) {
+                if (!n.live || std::fabs(hz - n.hz) > 0.5f) {
+                    if (!n.live || std::fabs(hz - n.hz) > n.hz * 0.06f) { n.bq.reset(); n.curDb = 0.f; }
+                    n.hz = hz;
+                    const double w = 2.0 * kPi * hz / fs_;
+                    n.cw = std::cos(w);
+                    n.sw = std::sin(w);
+                    n.live = true;
+                    n.dirty = true;
+                }
+                n.tgtDb = std::max(tgt, -30.f);
+                n.fast = false;
+            } else {
+                n.tgtDb = 0.f;
+                if (flush) n.fast = true;
+            }
+            if (q != n.q) { n.q = q; n.dirty = true; }
+        }
+    }
+
+    inline void ramp() {
+        int live = 0;
+        for (auto& n : s) {
+            if (!n.live) continue;
+            const float d = n.tgtDb - n.curDb;
+            if (std::fabs(d) > 0.01f) {
+                n.curDb += (d < 0.f) ? std::max(d, -atkStep) : std::min(d, n.fast ? fastStep : relStep);
+                n.dirty = true;
+            }
+            if (n.tgtDb == 0.f && n.curDb > -0.05f) {
+                n.live = false; n.hz = 0.f; n.curDb = 0.f; n.fast = false; n.bq.reset();
+                continue;
+            }
+            if (n.dirty) {
+                n.dirty = false;
+                const double A = std::pow(10.0, n.curDb / 40.0);
+                const double al = n.sw / (2.0 * n.q);
+                n.bq.set(1.0 + al * A, -2.0 * n.cw, 1.0 - al * A, 1.0 + al / A, -2.0 * n.cw, 1.0 - al / A);
+            }
+            ++live;
+        }
+        liveCount = live;
+    }
+
+    inline float process(float x) {
+        if (--rampCtr <= 0) { rampCtr = kRampBlock; ramp(); }
+        if (liveCount == 0) return x;
+        mix = mixCoef * mix + (1.f - mixCoef) * mixTgt;
+        float y = x;
+        for (auto& n : s) if (n.live) y = n.bq.process(y);
+        return x + mix * (y - x);
+    }
+};
+
 struct VocalParams {
     std::atomic<bool> enabled{false};
     std::atomic<bool> bypassDsp{false};
@@ -437,12 +663,22 @@ struct VocalParams {
     std::atomic<float> compMakeupDb{5.0f};
     std::atomic<bool> musicFriendly{true};
     std::atomic<bool> howlGuardOn{true};
+    // ---- Anti-feedback (car cabin, 0-latency) ----
+    std::atomic<int> freqShiftMode{2};        // 0=OFF, 1=Full band, 2=Split (>400 Hz only)
+    std::atomic<float> freqShiftHz{4.0f};     // 0.5 .. 12 Hz
+    std::atomic<bool> afsEnabled{true};       // automatic dynamic notch bank
+    std::atomic<bool> cabinLpfOn{true};       // tweeter-to-mic howl LPF
+    std::atomic<float> cabinLpfHz{7000.0f};
+    std::atomic<bool> polarityInvert{false};  // x(-1) on input, ramped (click-free)
     std::atomic<uint32_t> dirtySeq{1};
 };
 
 struct VocalChain {
     DcBlocker dc;
-    Biquad hpf, eqLow, eqPres, eqAir;
+    Biquad hpf, hpf2, eqLow, eqPres, eqAir, cabinLpf;
+    NotchBank notch;
+    FeedbackShifter shifter;
+    AfsDetector afs; // owns the tap ring + NotchCmd; thread started/stopped by the engine (jni_bridge)
     NoiseGate gate;
     VocalCompressor comp;
     Reverb rev;
@@ -457,11 +693,22 @@ struct VocalChain {
     float smoothCoef_ = 0.999f;
     bool bypassDsp_ = false;
     bool reverbOn_ = true;
+    bool hpf4_ = false;
+    bool cabinLpfOn_ = false;
+    bool afsOn_ = false;
+
+    double sampleRate() const { return fs_; }
 
     void prepare(double fs) {
         fs_ = (fs > 0.0) ? fs : 48000.0;
         dc.reset();
         hpf.highpass(fs_, 120.0);
+        hpf2.highpass(fs_, 120.0);
+        hpf2.reset();
+        cabinLpf.lowpass(fs_, 7000.0);
+        cabinLpf.reset();
+        notch.prepare(fs_);
+        shifter.prepare(fs_);
         eqLow.peaking(fs_, 250.0, -3.0, 1.0);
         eqPres.peaking(fs_, 3200.0, 4.0, 0.9);
         eqAir.highShelf(fs_, 10000.0, 2.0);
@@ -487,7 +734,9 @@ struct VocalChain {
             howl.duck = 1.f;
         }
         const bool on = p.enabled.load(std::memory_order_relaxed);
-        inGainTgt_ = dbToLin(p.micGainDb.load(std::memory_order_relaxed));
+        // Polarity flip folded into the smoothed input gain: ramps through 0 in ~15 ms (no click, 0 CPU)
+        inGainTgt_ = dbToLin(p.micGainDb.load(std::memory_order_relaxed)) *
+                     (p.polarityInvert.load(std::memory_order_relaxed) ? -1.f : 1.f);
         masterTgt_ = on ? dbToLin(p.masterGainDb.load(std::memory_order_relaxed)) : 0.f;
         dryGain_ = dbToLin(p.dryGainDb.load(std::memory_order_relaxed));
         bypassDsp_ = p.bypassDsp.load(std::memory_order_relaxed);
@@ -497,7 +746,28 @@ struct VocalChain {
             appliedSeq_ = seq;
             const bool mf = p.musicFriendly.load(std::memory_order_relaxed);
             const float hpfFreq = std::max(p.hpfHz.load(std::memory_order_relaxed), mf ? 120.f : 60.f);
-            hpf.highpass(fs_, hpfFreq);
+            if (mf) {
+                // 4th-order Butterworth (24 dB/oct) vs car sub bass & handheld proximity boom
+                if (!hpf4_) hpf2.reset();
+                hpf.highpass(fs_, hpfFreq, 0.54119610);
+                hpf2.highpass(fs_, hpfFreq, 1.30656296);
+            } else {
+                hpf.highpass(fs_, hpfFreq);
+            }
+            hpf4_ = mf;
+
+            const bool lpfOn = p.cabinLpfOn.load(std::memory_order_relaxed);
+            if (lpfOn) {
+                if (!cabinLpfOn_) cabinLpf.reset();
+                const float lpHz = std::clamp(p.cabinLpfHz.load(std::memory_order_relaxed), 2000.f, 18000.f);
+                cabinLpf.lowpass(fs_, lpHz);
+            }
+            cabinLpfOn_ = lpfOn;
+
+            shifter.set(p.freqShiftMode.load(std::memory_order_relaxed),
+                        p.freqShiftHz.load(std::memory_order_relaxed));
+            afsOn_ = p.afsEnabled.load(std::memory_order_relaxed);
+            notch.setEnabled(afsOn_);
             eqPres.peaking(fs_, 3200.0, p.eqPresDb.load(std::memory_order_relaxed), 0.9);
             eqAir.highShelf(fs_, 10000.0, p.eqAirDb.load(std::memory_order_relaxed));
             gate.enabled = p.gateEnabled.load(std::memory_order_relaxed);
@@ -523,6 +793,7 @@ struct VocalChain {
             howl.enabled = p.howlGuardOn.load(std::memory_order_relaxed);
             howl.musicFriendly = mf;
         }
+        notch.poll(afs.cmd);
     }
 
     void resetHowl() { howl.reset(); }
@@ -538,10 +809,16 @@ struct VocalChain {
         if (bypassDsp_) {
             return limiter.process(howl.process(x * inGainCur_) * masterCur_);
         }
-        float d = gate.process(hpf.process(dc.process(x * inGainCur_)));
+        float h = hpf.process(dc.process(x * inGainCur_));
+        if (hpf4_) h = hpf2.process(h);
+        if (afsOn_) afs.tap.push(h);  // post-HPF, pre-notch analysis tap
+        h = notch.process(h);
+        float d = gate.process(h);
         d = eqAir.process(eqPres.process(eqLow.process(d)));
+        if (cabinLpfOn_) d = cabinLpf.process(d);
         d = comp.process(d);
         float y = d * dryGain_ + (reverbOn_ ? rev.process(d) : 0.f);
+        y = shifter.process(y);
         return limiter.process(howl.process(y) * masterCur_);
     }
 };

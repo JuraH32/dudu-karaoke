@@ -173,6 +173,21 @@ struct SharedEngineState {
         vocalChain.prepare(fsOut > 0.0 ? fsOut : 48000.0);
     }
 
+    // ---- AFS (automatic feedback suppressor) analysis thread lifecycle ----
+    // Called from JNI control threads only (never from the audio thread). stop() wakes and joins the
+    // worker immediately; the worker never takes gMutex/telMutex, so this cannot deadlock.
+    bool startAfs() { return vocalChain.afs.start(vocalChain.sampleRate()); }
+    void stopAfs() { vocalChain.afs.stop(); }
+
+    // "0 notches" or "2 notches: 215Hz(-9dB), 3180Hz(-12dB)" (+ " [AFS off]" when disabled)
+    static std::string afsStatusString(const vox::AfsDetector& afs, bool enabled) {
+        const int n = afs.activeNotchCount();
+        std::string s = std::to_string(n) + (n == 1 ? " notch" : " notches");
+        if (n > 0) s += ": " + afs.getActiveNotchesSummary();
+        if (!enabled) s += " [AFS off]";
+        return s;
+    }
+
     inline void updateInMeters(const float* mono, int n) {
         float pk = 0.f, s2 = 0.f;
         for (int i = 0; i < n; ++i) {

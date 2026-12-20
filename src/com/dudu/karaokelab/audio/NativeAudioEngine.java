@@ -62,6 +62,24 @@ public class NativeAudioEngine {
         boolean compEnabled, float compThrDb, float compRatio, float compMakeupDb,
         boolean musicFriendly, boolean howlGuardOn
     );
+    /**
+     * Car-cabin anti-feedback A/B controls (all zero added latency).
+     * @param freqShiftMode  0 = OFF, 1 = full-band, 2 = split-band (only >400 Hz shifted; F0 pitch kept)
+     * @param freqShiftHz    SSB shift, 0.5 .. 12 Hz (default 4)
+     * @param afsEnabled     automatic dynamic notch feedback suppressor (5 dynamic notches)
+     * @param cabinLpfOn     cabin low-pass (tweeter-to-mic howl), default on
+     * @param cabinLpfHz     cabin low-pass corner, 2000 .. 18000 Hz (default 7000)
+     * @param polarityInvert flip mic polarity (ramped, click-free)
+     */
+    public static native void nativeSetAntiFeedbackParams(
+        int freqShiftMode, float freqShiftHz, boolean afsEnabled,
+        boolean cabinLpfOn, float cabinLpfHz, boolean polarityInvert
+    );
+    /** Clears every AFS notch (static + dynamic). Safe while audio runs. */
+    public static native void nativeResetAfsNotches();
+    /** e.g. "0 notches" or "2 notches: 215Hz(-9dB), 3180Hz(-12dB)" (+ " [AFS off]" when disabled). */
+    public static native String nativeGetAfsStatus();
+
     public static native void nativePanicMute();
     public static native void nativeResetHowl();
 

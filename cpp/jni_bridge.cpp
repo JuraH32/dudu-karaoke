@@ -16,6 +16,12 @@ kl::SharedEngineState gState;
 std::shared_ptr<kl::IAudioBackend> gBackend;
 vox::VocalChain gJavaVocalChain;
 std::atomic<bool> gUsingJavaVocal{false};
+
+// Stops every AFS analysis thread (engine chain + Java-path chain). Control threads only.
+void stopAllAfs() {
+    gState.stopAfs();
+    gJavaVocalChain.afs.stop();
+}
 } // namespace
 
 extern "C" {
@@ -35,6 +41,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     jint bufferFrames, jboolean exactBufferBursts) {
 
     std::lock_guard<std::mutex> lock(gMutex);
+    stopAllAfs();
     if (gBackend) {
         gBackend->close();
         gBackend.reset();
@@ -127,18 +134,22 @@ JNIEXPORT jboolean JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeStart(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(gMutex);
     if (!gBackend) return JNI_FALSE;
-    return gBackend->start() ? JNI_TRUE : JNI_FALSE;
+    const bool ok = gBackend->start();
+    if (ok && !gState.startAfs()) KLOGE("AFS analysis thread failed to start (notches disabled)");
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeStop(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(gMutex);
+    stopAllAfs();
     if (gBackend) gBackend->stop();
 }
 
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeClose(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(gMutex);
+    stopAllAfs();
     if (gBackend) {
         gBackend->close();
         gBackend.reset();
@@ -187,6 +198,39 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetVocalParams(
     p.musicFriendly.store(musicFriendly == JNI_TRUE, std::memory_order_relaxed);
     p.howlGuardOn.store(howlGuardOn == JNI_TRUE, std::memory_order_relaxed);
     p.dirtySeq.fetch_add(1, std::memory_order_release);
+}
+
+// Car-cabin anti-feedback A/B controls (all 0-latency). Applied on the audio thread at its next callback.
+JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetAntiFeedbackParams(
+    JNIEnv*, jclass,
+    jint freqShiftMode, jfloat freqShiftHz, jboolean afsEnabled,
+    jboolean cabinLpfOn, jfloat cabinLpfHz, jboolean polarityInvert) {
+    auto& p = gState.vocalParams;
+    const float shiftHz = std::isfinite(freqShiftHz) ? std::clamp(float(freqShiftHz), 0.5f, 12.0f) : 4.0f;
+    const float lpfHz = std::isfinite(cabinLpfHz) ? std::clamp(float(cabinLpfHz), 2000.0f, 18000.0f) : 7000.0f;
+    p.freqShiftMode.store(std::clamp(int(freqShiftMode), 0, 2), std::memory_order_relaxed);
+    p.freqShiftHz.store(shiftHz, std::memory_order_relaxed);
+    p.afsEnabled.store(afsEnabled == JNI_TRUE, std::memory_order_relaxed);
+    p.cabinLpfOn.store(cabinLpfOn == JNI_TRUE, std::memory_order_relaxed);
+    p.cabinLpfHz.store(lpfHz, std::memory_order_relaxed);
+    p.polarityInvert.store(polarityInvert == JNI_TRUE, std::memory_order_relaxed);
+    p.dirtySeq.fetch_add(1, std::memory_order_release);
+}
+
+// Clears all AFS notches (static + dynamic) on both chains; lock-free, safe while running.
+JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeResetAfsNotches(JNIEnv*, jclass) {
+    gState.vocalChain.afs.resetNotches();
+    gJavaVocalChain.afs.resetNotches();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGetAfsStatus(JNIEnv* env, jclass) {
+    const auto& vc = gUsingJavaVocal.load(std::memory_order_relaxed) ? gJavaVocalChain : gState.vocalChain;
+    const std::string s = kl::SharedEngineState::afsStatusString(
+        vc.afs, gState.vocalParams.afsEnabled.load(std::memory_order_relaxed));
+    return env->NewStringUTF(s.c_str());
 }
 
 // P1-7: Lock-free, race-free panic mute (audio thread consumes panicPending & clears reverb safely!)
@@ -336,7 +380,10 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeAnalyzeExternalCapture(
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativePrepareJavaVocal(JNIEnv*, jclass, jdouble fs) {
     gUsingJavaVocal.store(true, std::memory_order_relaxed);
+    gJavaVocalChain.afs.stop();
     gJavaVocalChain.prepare(fs);
+    if (!gJavaVocalChain.afs.start(gJavaVocalChain.sampleRate()))
+        KLOGE("AFS analysis thread (Java path) failed to start");
 }
 
 JNIEXPORT void JNICALL
