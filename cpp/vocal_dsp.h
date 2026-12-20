@@ -112,12 +112,12 @@ struct NoiseGate {
         rel = coefForMs(85.0, fs);
         gOpen = coefForMs(1.5, fs);
         gClose = coefForMs(95.0, fs);
-        floorRise = coefForMs(600.0, fs);
-        floorRiseOpen = coefForMs(1800.0, fs); // settles on steady music without chopping held vocal phrases
+        floorRise = coefForMs(500.0, fs);
+        floorRiseOpen = coefForMs(15000.0, fs); // near-frozen while singing so 2-mic choruses never cut off
         floorFall = coefForMs(150.0, fs);
         outAtk = coefForMs(10.0, fs);
         outRel = coefForMs(160.0, fs);
-        holdSamples = int(0.24 * fs);
+        holdSamples = int(0.35 * fs); // smooth 350 ms hold across breaths & 2-singer handoffs
         scHp.highpass(fs, 280.0);
         scLp.lowpass(fs, 3500.0);
         lowLp.lowpass(fs, 110.0);   // true car sub/kick bass only (keeps 120-280 Hz chest voice safe!)
@@ -152,13 +152,20 @@ struct NoiseGate {
             outEnv = o > outEnv ? (outAtk * outEnv + (1.f - outAtk) * o)
                                 : (outRel * outEnv + (1.f - outRel) * o);
 
-            // 3. Slow ambient music-floor tracker (tracks steady cabin music even if gate opened
-            //    initially, while rising slowly enough during speech that vocals stay +9 dB above)
+            // 3. Slow ambient music-floor tracker:
+            //    When gate is closed, adapt cleanly to cabin music bleed.
+            //    When gate is open (singing), cap floorEnv near openThr unless signal is quiet/steady
+            //    so continuous 2-mic singing NEVER pulls the threshold up and cuts out mid-song!
             if (env < floorEnv) {
                 floorEnv = floorFall * floorEnv + (1.f - floorFall) * env;
+            } else if (!open) {
+                floorEnv = floorRise * floorEnv + (1.f - floorRise) * env;
+            } else if (env < openThr * 2.5f) {
+                // Only settle on moderate steady music bleed that accidentally opened the gate
+                floorEnv = floorRise * floorEnv + (1.f - floorRise) * env;
             } else {
-                const float rCoef = open ? floorRiseOpen : floorRise;
-                floorEnv = rCoef * floorEnv + (1.f - rCoef) * env;
+                const float nextFloor = floorRiseOpen * floorEnv + (1.f - floorRiseOpen) * env;
+                floorEnv = std::min(nextFloor, openThr * 1.25f);
             }
 
             const float adaptOpen = floorEnv * adaptiveMarginLin;
@@ -336,11 +343,11 @@ struct Reverb {
 struct HowlGuard {
     float rmsCoef = 0.f, slowCoef = 0.f, pkRel = 0.f;
     float ms2 = 0.f, slow2 = 0.f, pk = 0.f;
-    float rmsFloorLin = dbToLin(-24.0);
-    float runFloorLin = dbToLin(-10.0);
-    float duckLin = dbToLin(-12.0);
-    float cfRatioNormal = dbToLin(4.2);      // 10^(4.2/20) = 1.622
-    float cfRatioMusic = dbToLin(3.6);       // 10^(3.6/20) = 1.514 (pure feedback sine only, never sung vowels!)
+    float rmsFloorLin = dbToLin(-22.0);
+    float runFloorLin = dbToLin(-8.0);
+    float duckLin = dbToLin(-9.0);
+    float cfRatioNormal = dbToLin(4.0);      // 10^(4.0/20) = 1.585
+    float cfRatioMusic = dbToLin(3.3);       // 10^(3.3/20) = 1.462 (pure mathematical feedback sine only, never 2-mic harmonies!)
     int susHowl = 0, susRun = 0;
     int howlN = 0, runN = 0, cfRunN = 0;
     bool howling = false;
@@ -353,9 +360,9 @@ struct HowlGuard {
         rmsCoef = coefForMs(10.0, fs);
         slowCoef = coefForMs(2000.0, fs);
         pkRel = coefForMs(50.0, fs);
-        howlN = int(0.25 * fs);
-        runN = int(0.30 * fs);
-        cfRunN = int(0.60 * fs);
+        howlN = int(0.35 * fs);
+        runN = int(0.35 * fs);
+        cfRunN = int(0.75 * fs);
         duckCoef = coefForMs(20.0, fs);
         ms2 = slow2 = pk = 0.f;
         susHowl = susRun = 0;
@@ -380,7 +387,7 @@ struct HowlGuard {
         const bool jump = (ms2 > 15.85f * slow2) && (rms > runFloorLin);
         susRun = jump ? (susRun + 1) : 0;
         howling = (susHowl > howlN);
-        if (susRun > runN || (!musicFriendly && susHowl > cfRunN) || (musicFriendly && susHowl > cfRunN * 2)) {
+        if ((!musicFriendly && (susRun > runN || susHowl > cfRunN)) || (musicFriendly && susRun > runN * 2)) {
             muteLatched.store(true, std::memory_order_relaxed);
         }
         duckTarget = muteLatched.load(std::memory_order_relaxed) ? 0.f : (howling ? duckLin : 1.f);

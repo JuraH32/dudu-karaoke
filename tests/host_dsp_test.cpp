@@ -202,10 +202,10 @@ int main() {
         }
         assert(!g.open && musicTailMax < 0.002f);
 
-        // Layer close-miked sustained vocal (+14 dB over music mid-band) for 1.5s -> must stay continuously open!
+        // Layer close-miked sustained 2-mic vocal (+14 dB over music mid-band) for 5.0s -> must stay continuously open!
         float vocalPeak = 0.f;
         int closedDuringVocal = 0;
-        for (int i = 0; i < 72000; ++i) {
+        for (int i = 0; i < 240000; ++i) {
             double t = i / 48000.0;
             float vox = float(0.28 * std::sin(2 * M_PI * 520.0 * t) + 0.14 * std::sin(2 * M_PI * 1560.0 * t));
             float y = g.process(musicSample(i) + vox);
@@ -216,8 +216,8 @@ int main() {
         }
         assert(g.open && closedDuringVocal == 0 && vocalPeak > 0.25f);
 
-        // Vocal stops -> must close back down within 0.5s
-        for (int i = 0; i < 24000; ++i) g.process(musicSample(i));
+        // Vocal stops -> must close back down within 0.7s
+        for (int i = 0; i < 33600; ++i) g.process(musicSample(i));
         assert(!g.open);
         std::printf("[Test 8] Adaptive music-reject gate OK (musicTailMax=%.5f vocalPeak=%.3f)\n",
                     musicTailMax, vocalPeak);

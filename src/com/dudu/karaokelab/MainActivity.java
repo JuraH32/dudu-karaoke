@@ -84,6 +84,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     // Vocal DSP state (defaults = "Car Karaoke" preset, clean low-echo tuned for wireless/USB mic over car music)
     private boolean bypassVocalDsp = false;
+    private float spotifyLevelPct = 65f; // ducks STREAM_MUSIC (Spotify) while Karaoke vocal stays 100% on STREAM_SYSTEM
+    private int savedMusicVol = -1;
     private float micGainDb = 14f;
     private float masterGainDb = 0f;
     private float dryGainDb = 0f;
@@ -512,6 +514,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (sweepRunner != null) sweepRunner.cancel();
         fastMixerWatcherActive = false;
         stopAndCloseAllEngines();
+        applySpotifyDuck(false);
         if (carMode != null) {
             carMode.exit(this, null);
         }
@@ -937,6 +940,16 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         sv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f));
         LinearLayout col3 = UiKit.card(this);
         col3.addView(UiKit.label(this, "VOCAL MIX & EFFECTS (0-SAMPLE DRY)", 13, UiKit.SUBTEXT, true));
+        spotifyLevelPct = getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
+            .getFloat("spotify_level_pct", 65f);
+        col3.addView(UiKit.sliderRow(this, "Spotify / Music Level", 10f, 100f, 5f, spotifyLevelPct, "%", v -> {
+            if (!syncingSliders) {
+                spotifyLevelPct = v;
+                getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
+                    .edit().putFloat("spotify_level_pct", v).apply();
+                if (karaokeOn) applySpotifyDuck(true);
+            }
+        }));
         col3.addView(UiKit.sliderRow(this, "Mic Digital Gain", -12f, 36f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); } }));
         col3.addView(UiKit.sliderRow(this, "Monitor Level", -30f, 12f, 1f, masterGainDb, "dB", v -> { if (!syncingSliders) { masterGainDb = v; pushVocalParams(); } }));
         LinearLayout rRow = UiKit.sliderRow(this, "Reverb Wet", 0f, 1f, 0.05f, reverbWet, "", v -> { if (!syncingSliders) { reverbWet = v; pushVocalParams(); } });
@@ -1503,6 +1516,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 }
             }
             KaraokeService.startOrUpdate(this, activeConfig.shortSummary(), true);
+            applySpotifyDuck(true);
             if (!engineOpen) {
                 applyActiveEngineAsync(true);
                 return;
@@ -1513,6 +1527,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         } else {
             if (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST) javaEngine.setKaraokeEnabled(false);
             else NativeAudioEngine.nativeSetKaraokeEnabled(false);
+            applySpotifyDuck(false);
             if (carMode != null && carMode.isActive()) {
                 int prevPreset = carMode.exit(this, this::refreshCarModeUi);
                 if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);
@@ -1523,10 +1538,37 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         updateKaraokeUi();
     }
 
+    private void applySpotifyDuck(boolean active) {
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null) return;
+            if (active) {
+                int maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                int curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                if (savedMusicVol < 0) savedMusicVol = curMusic;
+                int maxSys = am.getStreamMaxVolume(AudioManager.STREAM_SYSTEM);
+                if (am.getStreamVolume(AudioManager.STREAM_SYSTEM) < maxSys) {
+                    am.setStreamVolume(AudioManager.STREAM_SYSTEM, maxSys, 0);
+                }
+                int target = Math.max(0, Math.min(maxMusic, Math.round(maxMusic * (spotifyLevelPct / 100f))));
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+                Log.i(TAG, "Spotify duck ON: STREAM_MUSIC " + curMusic + " -> " + target + "/" + maxMusic
+                    + " (" + Math.round(spotifyLevelPct) + "%), STREAM_SYSTEM=" + maxSys);
+            } else if (savedMusicVol >= 0) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, savedMusicVol, 0);
+                Log.i(TAG, "Spotify duck OFF: restored STREAM_MUSIC=" + savedMusicVol);
+                savedMusicVol = -1;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "applySpotifyDuck failed: " + t.getMessage());
+        }
+    }
+
     private void triggerPanicMute() {
         karaokeOn = false;
         NativeAudioEngine.nativePanicMute();
         javaEngine.setKaraokeEnabled(false);
+        applySpotifyDuck(false);
         if (carMode != null && carMode.isActive()) {
             int prevPreset = carMode.exit(this, this::refreshCarModeUi);
             if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);

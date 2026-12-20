@@ -57,7 +57,7 @@ public class EngineConfig {
     public int sharingMode = SHARING_EXCLUSIVE;
     public int mmapPolicy = MMAP_AUTO;
     public int inputPreset = PRESET_VOICE_PERFORMANCE;
-    public int outputUsage = USAGE_GAME;
+    public int outputUsage = USAGE_NAV_GUIDANCE; // STREAM_SYSTEM in STRATEGY_MEDIA -> independent of Spotify STREAM_MUSIC!
     public int sampleRate = 0;
     public int nativeRate = 48000;
     public int nativeBurst = 192;
