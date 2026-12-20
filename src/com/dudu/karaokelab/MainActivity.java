@@ -82,25 +82,25 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean syncingSliders = false;
     private double lastMeasuredRtMs = -1.0;
 
-    // Vocal DSP state (defaults = "Car Karaoke" preset, tuned for wireless/USB mic over car music)
+    // Vocal DSP state (defaults = "Car Karaoke" preset, clean low-echo tuned for wireless/USB mic over car music)
     private boolean bypassVocalDsp = false;
-    private float micGainDb = 18f;
+    private float micGainDb = 14f;
     private float masterGainDb = 0f;
     private float dryGainDb = 0f;
-    private float reverbWet = 0.18f;
-    private float reverbRoom = 0.50f;
+    private float reverbWet = 0.05f;
+    private float reverbRoom = 0.30f;
     private float slapbackWet = 0.0f;
     private float slapDelayMs = 95.0f;
     private float slapFeedback = 0.18f;
-    private float hpfHz = 160f;
-    private float gateThrDb = -30f;
+    private float hpfHz = 170f;
+    private float gateThrDb = -24f;
     private boolean gateEnabled = true;
-    private float eqPresDb = 4f;
-    private float eqAirDb = 2f;
+    private float eqPresDb = 1.5f;
+    private float eqAirDb = 0f;
     private boolean compEnabled = true;
-    private float compThrDb = -24f;
-    private float compRatio = 3.8f;
-    private float compMakeupDb = 8.0f;
+    private float compThrDb = -22f;
+    private float compRatio = 3.2f;
+    private float compMakeupDb = 5.0f;
     private boolean musicFriendly = true;
     private boolean howlGuardOn = true;
     private int activePresetIdx = 1; // 0=Clean, 1=Car Karaoke, 2=Hall Echo, 3=Echo Mask
@@ -961,18 +961,18 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     private void applyVocalPreset(int idx, boolean showToast) {
         activePresetIdx = idx;
-        if (idx == 0) { // Clean Vocal
-            hpfHz = 140f; eqPresDb = 2f; eqAirDb = 1f; gateThrDb = -34f;
-            compThrDb = -22f; compRatio = 3.0f; compMakeupDb = 6f;
-            reverbWet = 0.08f; reverbRoom = 0.40f; slapbackWet = 0f; dryGainDb = 0f;
-        } else if (idx == 1) { // Car Karaoke (default, tuned for car speakers + USB/wireless mic)
-            hpfHz = 160f; eqPresDb = 4f; eqAirDb = 2f; gateThrDb = -30f;
-            compThrDb = -24f; compRatio = 3.8f; compMakeupDb = 8f;
-            reverbWet = 0.18f; reverbRoom = 0.50f; slapbackWet = 0f; dryGainDb = 0f;
+        if (idx == 0) { // Clean Vocal (dry)
+            hpfHz = 150f; eqPresDb = 1f; eqAirDb = 0f; gateThrDb = -26f;
+            compThrDb = -22f; compRatio = 2.8f; compMakeupDb = 4f;
+            reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
+        } else if (idx == 1) { // Car Karaoke (default: low-echo, feedback-safe, strong music reject)
+            hpfHz = 170f; eqPresDb = 1.5f; eqAirDb = 0f; gateThrDb = -24f;
+            compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 5f;
+            reverbWet = 0.05f; reverbRoom = 0.30f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 2) { // Hall Echo
-            hpfHz = 150f; eqPresDb = 3f; eqAirDb = 2f; gateThrDb = -30f;
-            compThrDb = -24f; compRatio = 3.8f; compMakeupDb = 8f;
-            reverbWet = 0.34f; reverbRoom = 0.80f; slapbackWet = 0.16f; slapDelayMs = 110f; slapFeedback = 0.25f; dryGainDb = 0f;
+            hpfHz = 160f; eqPresDb = 1.5f; eqAirDb = 0f; gateThrDb = -24f;
+            compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 5f;
+            reverbWet = 0.24f; reverbRoom = 0.72f; slapbackWet = 0.10f; slapDelayMs = 110f; slapFeedback = 0.20f; dryGainDb = 0f;
         } else { // Echo Mask (30-65 ms latency!)
             hpfHz = 160f; eqPresDb = 2f; eqAirDb = 0f; gateThrDb = -32f;
             compThrDb = -20f; compRatio = 3.0f; compMakeupDb = 3f;

@@ -93,11 +93,11 @@ struct DcBlocker {
 // out-of-band music energy (<220 Hz bass/kick + >4800 Hz cymbals/hats) so Spotify bleed stays muted
 // even when digital mic gain is boosted high (+18..+24 dB).
 struct NoiseGate {
-    float openThr = dbToLin(-28.0);
-    float closeThr = dbToLin(-33.5);
+    float openThr = dbToLin(-24.0);
+    float closeThr = dbToLin(-29.5);
     float floorGain = dbToLin(-60.0);
-    float adaptiveMarginLin = dbToLin(9.0); // voice must exceed tracked music floor by +9 dB
-    float bandRatioMin = 0.85f;             // vocal mid-band must rival out-of-band music energy
+    float adaptiveMarginLin = dbToLin(10.5); // voice must exceed tracked music floor by +10.5 dB
+    float bandRatioMin = 1.05f;              // vocal mid-band must clearly exceed out-of-band music energy
     float atk = 0.f, rel = 0.f, gOpen = 0.f, gClose = 0.f;
     float floorRise = 0.f, floorRiseOpen = 0.f, floorFall = 0.f, outAtk = 0.f, outRel = 0.f;
     float env = 0.f, floorEnv = 0.f, outEnv = 0.f, g = 0.f;
@@ -123,7 +123,7 @@ struct NoiseGate {
         lowLp.lowpass(fs, 220.0);
         highHp.highpass(fs, 4800.0);
         env = 0.f;
-        floorEnv = 0.f;
+        floorEnv = openThr * 0.5f;
         outEnv = 0.f;
         g = floorGain;
         holdLeft = 0;
@@ -336,11 +336,11 @@ struct Reverb {
 struct HowlGuard {
     float rmsCoef = 0.f, slowCoef = 0.f, pkRel = 0.f;
     float ms2 = 0.f, slow2 = 0.f, pk = 0.f;
-    float rmsFloorLin = dbToLin(-28.0);
-    float runFloorLin = dbToLin(-12.0);
-    float duckLin = dbToLin(-12.0);
+    float rmsFloorLin = dbToLin(-32.0);
+    float runFloorLin = dbToLin(-14.0);
+    float duckLin = dbToLin(-18.0);
     float cfRatioNormal = dbToLin(5.0);      // 10^(5/20) = 1.778
-    float cfRatioMusic = dbToLin(4.2);       // 10^(4.2/20) = 1.622
+    float cfRatioMusic = dbToLin(4.5);       // 10^(4.5/20) = 1.679
     int susHowl = 0, susRun = 0;
     int howlN = 0, runN = 0, cfRunN = 0;
     bool howling = false;
@@ -353,9 +353,9 @@ struct HowlGuard {
         rmsCoef = coefForMs(10.0, fs);
         slowCoef = coefForMs(2000.0, fs);
         pkRel = coefForMs(50.0, fs);
-        howlN = int(0.15 * fs);
-        runN = int(0.25 * fs);
-        cfRunN = int(0.45 * fs);
+        howlN = int(0.09 * fs);
+        runN = int(0.20 * fs);
+        cfRunN = int(0.35 * fs);
         duckCoef = coefForMs(20.0, fs);
         ms2 = slow2 = pk = 0.f;
         susHowl = susRun = 0;
