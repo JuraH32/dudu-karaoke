@@ -19,18 +19,20 @@ import java.util.List;
 /**
  * Reversible, crash-safe "Car Karaoke Mode" manager for DUDU7.
  *
- * When Live Karaoke starts (with Auto Car Mode ON), this snapshots and temporarily
- * disables latency-adding car/system features, then cleanly restores everything when
- * Live Karaoke stops, panics, exits, or recovers after a crash / ACC power cut:
+ * When Live Karaoke starts (with Auto Car Mode ON), this makes the MINIMUM set of reversible
+ * changes, then restores them exactly when Live Karaoke stops (Simple UI, Advanced UI, floating
+ * overlay, notification, panic mute, activity teardown) or after a crash / ACC power cut:
  *
- *  1. AK7739 Time Alignment (C=32, 6 channels only -> 0 ms, ~4 ms saved; NEVER touches C=68/C=69/EQ)
- *  2. AK7739 Hardware Mic Preamp gain (C=93 -> restored to original on exit)
- *  3. Sustained Performance CPU mode (Window.setSustainedPerformanceMode)
- *  4. DuduOS Session-0 Visualizer / Ambient-Light audio-rhythm hook (~13-15 ms FastMixer unlock)
- *     - Pluggable hook ready for the exact com.dudu.autoui setting/broadcast verified on-car
- *     - Broadcasts ACTION_KARAOKE_MODE_CHANGED so companion scripts/Tasker/DuduOS hooks can react
- *  5. Smart preset & USB-mic preferences (auto-prefer Direct USB UAC, auto Echo Mask at 30-75 ms)
- *  6. Background mic listener check (detects "Hey Google" HOTWORD locking built-in mic to 16 kHz)
+ *  1. AK7739 Time Alignment REBASE (C=32 only): subtracts the common minimum delay of the 4 main
+ *     speakers (~4 ms saved) while keeping every inter-speaker difference, so stereo imaging is kept.
+ *     The exact live C=32 values are saved first (an existing saved original is never overwritten)
+ *     and restored via SyuDspClient.restoreBackup(). NEVER touches EQ (C=1), Balance/Fader (C=3),
+ *     Surround (C=30/31), Speaker Gains (C=53), CSAuto (C=68), Delay Mixer (C=69) or Mic Preamp (C=93).
+ *  2. Sustained Performance CPU mode (Window.setSustainedPerformanceMode)
+ *  3. DuduOS Session-0 Visualizer / Ambient-Light hook (broadcast only; restored on exit)
+ *  4. Optional, OFF by default: Hey Google hotword pause, auto Echo Mask preset switch
+ *     (no echo/reverb is ever switched on automatically unless the user enables it).
+ *  5. Restores the AK7739 HW mic preamp (C=93) on exit only if the user changed it in the app.
  */
 public class CarKaraokeModeManager {
     private static final String TAG = "CarKaraokeMode";
@@ -80,6 +82,7 @@ public class CarKaraokeModeManager {
     public boolean isAutoCarMode() { return prefs.getBoolean(KEY_AUTO, true); }
     public void setAutoCarMode(boolean v) { prefs.edit().putBoolean(KEY_AUTO, v).apply(); }
 
+    /** "Rebase TA -4ms (Exact Restore)": imaging-preserving C=32 rebase, default ON. */
     public boolean isZeroTaEnabled() { return prefs.getBoolean(KEY_ZERO_TA, true); }
     public void setZeroTaEnabled(boolean v) { prefs.edit().putBoolean(KEY_ZERO_TA, v).apply(); }
 
@@ -98,7 +101,8 @@ public class CarKaraokeModeManager {
     public boolean isSustainedPerfEnabled() { return prefs.getBoolean(KEY_SUSTAINED, true); }
     public void setSustainedPerfEnabled(boolean v) { prefs.edit().putBoolean(KEY_SUSTAINED, v).apply(); }
 
-    public boolean isAutoEchoMaskEnabled() { return prefs.getBoolean(KEY_AUTO_ECHO_MASK, true); }
+    /** Default OFF: with <42 ms on the 4 ms HAL no echo/reverb should ever be switched on automatically. */
+    public boolean isAutoEchoMaskEnabled() { return prefs.getBoolean(KEY_AUTO_ECHO_MASK, false); }
     public void setAutoEchoMaskEnabled(boolean v) { prefs.edit().putBoolean(KEY_AUTO_ECHO_MASK, v).apply(); }
 
     public boolean isPreferUsbMicEnabled() { return prefs.getBoolean(KEY_PREFER_USB, true); }
@@ -109,6 +113,24 @@ public class CarKaraokeModeManager {
 
     public boolean isActive() { return active; }
     public boolean isTaZeroedByMode() { return taZeroedByMode; }
+
+    /** True once the TA rebase has actually been written (false if pending, skipped or restored). */
+    public boolean isTaRebaseApplied() {
+        return taZeroedByMode && dspClient != null && dspClient.isNeutralActive();
+    }
+
+    /** e.g. "TA Rebased (-4.0ms, auto-restore)" / "TA Normal". */
+    public String taStatusLabel() {
+        if (isTaRebaseApplied()) {
+            float ms = dspClient.getLastRebaseSavedMs();
+            return ms > 0f
+                ? String.format(java.util.Locale.US, "TA Rebased (-%.1fms, auto-restore)", ms)
+                : "TA Rebased (-4ms, auto-restore)";
+        }
+        if (taZeroedByMode) return "TA Rebase skipped (already minimal / unknown)";
+        if (dspClient != null && dspClient.isNeutralActive()) return "TA Override active (restores on exit)";
+        return "TA Normal";
+    }
     public boolean isVisualizerHookPaused() { return visualizerHookPaused; }
 
     /**
@@ -130,7 +152,7 @@ public class CarKaraokeModeManager {
     }
 
     /**
-     * Enters Car Karaoke Mode: snapshots state, zeroes AK7739 TA (safe 6-channel only),
+     * Enters Car Karaoke Mode: rebases AK7739 TA (C=32 only, exact snapshot saved first),
      * pauses Hey Google voice_interaction_service (when on built-in mic & WRITE_SECURE_SETTINGS granted),
      * engages Sustained Performance Mode, and fires the Visualizer/Ambient-Light pause hook.
      */
@@ -164,11 +186,12 @@ public class CarKaraokeModeManager {
         // 4. Notify listeners / companion automations
         broadcastModeChanged(true, visualizerHookPaused);
 
-        // 5. AK7739 Time Alignment -> 0 ms (6 channels only; safe & reversible!)
+        // 5. AK7739 Time Alignment rebase (C=32 ONLY; stereo imaging kept; exact snapshot saved first,
+        //    an already-saved original is never overwritten; restored exactly in exit()).
         if (isZeroTaEnabled() && dspClient != null && dspClient.isConnected() && !dspClient.isNeutralActive()) {
             taZeroedByMode = true;
-            dspClient.applyNeutralMinLatency(() -> {
-                Log.i(TAG, "Car Karaoke Mode ACTIVE (AK7739 TA=0 applied)");
+            dspClient.applyRebasedMinLatency(() -> {
+                Log.i(TAG, "Car Karaoke Mode ACTIVE (" + taStatusLabel() + ")");
                 notifyListener();
                 if (onReady != null) onReady.run();
             });
@@ -210,7 +233,8 @@ public class CarKaraokeModeManager {
         // 3. Broadcast clean exit
         broadcastModeChanged(false, false);
 
-        // 4. Restore AK7739 HW Mic Preamp & Time Alignment
+        // 4. Restore AK7739 HW Mic Preamp & the exact saved pre-karaoke C=32 Time Alignment.
+        //    (If the DSP service is disconnected, SyuDspClient keeps the backup flag and restores on reconnect.)
         if (dspClient != null && dspClient.isConnected()) {
             if (isRestoreMicGainEnabled()) {
                 dspClient.restoreMicPreampGain();
@@ -219,7 +243,7 @@ public class CarKaraokeModeManager {
                 taZeroedByMode = false;
                 dspClient.restoreBackup(() -> {
                     prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
-                    Log.i(TAG, "Car Karaoke Mode EXITED (AK7739 TA restored)");
+                    Log.i(TAG, "Car Karaoke Mode EXITED (exact pre-karaoke AK7739 C=32 TA restored)");
                     notifyListener();
                     if (onRestored != null) onRestored.run();
                 });
@@ -343,7 +367,7 @@ public class CarKaraokeModeManager {
     public String buildStatusSummary(boolean usbDirectActive, boolean engineRunning, String telemetryJsonRaw) {
         StringBuilder sb = new StringBuilder();
         sb.append(active ? "CAR MODE: ON" : "CAR MODE: STANDBY");
-        sb.append("  |  TA: ").append(taZeroedByMode ? "0ms" : "Normal");
+        sb.append("  |  ").append(taStatusLabel());
         Boolean fast = isFastMixerGranted(telemetryJsonRaw);
         if (fast != null) {
             sb.append("  |  FastMixer: ").append(fast ? "ACTIVE" : "BLOCKED (Visualizer)");

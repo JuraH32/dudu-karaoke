@@ -20,6 +20,8 @@
     <!-- Loopback socket to the device's own adbd (127.0.0.1:5555) for the laptop-free 4 ms HAL enabler -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Draggable floating 🎤 ON/OFF quick toggle over Spotify / YouTube / Maps (TYPE_APPLICATION_OVERLAY) -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />

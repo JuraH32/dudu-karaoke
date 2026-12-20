@@ -119,6 +119,7 @@ public class SyuDspClient implements ServiceConnection {
 
     public boolean isConnected() { return remote != null; }
     public boolean isNeutralActive() { return neutralActive; }
+    private volatile float lastRebaseSavedMs = 0f;
     public DspSnapshot captureCurrent() { return liveSnapshot.copy(); }
 
     @Override
@@ -296,38 +297,54 @@ public class SyuDspClient implements ServiceConnection {
                 if (next[4 + i] >= 0) { sendCmd(32, new int[] { TA_AUX[i], next[4 + i] }); sleepQuiet(8); }
             }
             neutralActive = true;
+            lastRebaseSavedMs = (cur[0] - next[0]) * 0.08f;
             Log.i(TAG, "Applied imaging-preserving TA rebase " + Arrays.toString(cur) + " -> " + Arrays.toString(next)
                 + String.format(java.util.Locale.US, " (saves %.1f ms)", (cur[0] - next[0]) * 0.08));
             if (onDone != null) mainHandler.post(onDone);
         });
     }
 
+    /**
+     * Restores the exact pre-override C=32 Time Alignment saved by saveTaBackupIfNeeded() (TA only).
+     * The backup is read on the writer thread, so a restore queued right after a rebase always sees the
+     * backup that rebase saved (never a stale one). If the DSP service is not connected, the backup and
+     * the "override active" flag are KEPT so onServiceConnected() restores it on the next connect.
+     */
     public void restoreBackup(Runnable onDone) {
-        String raw = prefs.getString(KEY_BACKUP, null);
-        if (remote == null || raw == null || raw.isEmpty()) {
-            neutralActive = false;
-            prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).apply();
+        if (remote == null) {
+            if (prefs.getString(KEY_BACKUP, null) == null) {
+                neutralActive = false;
+                prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).apply();
+            }
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
-        final DspSnapshot target = DspSnapshot.fromJson(raw);
         writerExec.execute(() -> {
-            TreeMap<Integer, Integer> ta = target.indexed.get(34);
-            if (ta != null) {
-                for (int mask : TA_MASKS) {
-                    Integer val = ta.get(mask);
-                    if (val != null) {
-                        sendCmd(32, new int[] { mask, val });
-                        sleepQuiet(8);
+            String raw = prefs.getString(KEY_BACKUP, null);
+            boolean overrideActive = prefs.getBoolean(KEY_BYPASS_ACTIVE, false);
+            if (raw != null && !raw.isEmpty() && (overrideActive || neutralActive)) {
+                DspSnapshot target = DspSnapshot.fromJson(raw);
+                TreeMap<Integer, Integer> ta = target.indexed.get(34);
+                if (ta != null) {
+                    for (int mask : TA_MASKS) {
+                        Integer val = ta.get(mask);
+                        if (val != null) {
+                            sendCmd(32, new int[] { mask, val });
+                            sleepQuiet(8);
+                        }
                     }
                 }
+                Log.i(TAG, "Restored exact pre-karaoke AK7739 Time Alignment (C=32 only)");
             }
             neutralActive = false;
+            lastRebaseSavedMs = 0f;
             prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).apply();
-            Log.i(TAG, "Restored AK7739 Time Alignment (6 channels)");
             if (onDone != null) mainHandler.post(onDone);
         });
     }
+
+    /** ms of latency removed by the last applyRebasedMinLatency() (0 if none / restored). */
+    public float getLastRebaseSavedMs() { return lastRebaseSavedMs; }
 
     /**
      * One-tap speaker repair: restores Balance/Fader center, all 4 speaker gains,

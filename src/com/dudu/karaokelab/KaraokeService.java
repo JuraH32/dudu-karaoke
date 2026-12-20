@@ -12,12 +12,17 @@ import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 import com.dudu.karaokelab.audio.NativeAudioEngine;
+import com.dudu.karaokelab.ui.FloatingKaraokeOverlay;
 
 /**
  * Foreground service (microphone | mediaPlayback) so Android 13 never silences
  * mic monitoring when you switch to YouTube Karaoke / Spotify / KaraFun full-screen or split-screen!
  * While E3 music capture (AudioPlaybackCapture) is active it additionally runs with the
  * mediaProjection type, and reverts to microphone | mediaPlayback when capture stops.
+ *
+ * It also owns the draggable {@link FloatingKaraokeOverlay} quick toggle, so the 🎤 ON/OFF pill stays
+ * alive over Spotify / YouTube / Maps while MainActivity is backgrounded. When only the overlay is
+ * wanted (karaoke OFF), the service runs as a lightweight mediaPlayback-type foreground service.
  */
 public class KaraokeService extends Service {
     private static final String CHANNEL_ID = "karaoke_live";
@@ -27,6 +32,10 @@ public class KaraokeService extends Service {
     public static final String ACTION_STOP = "com.dudu.karaokelab.SVC_STOP";
     public static final String ACTION_PANIC = "com.dudu.karaokelab.SVC_PANIC";
     public static final String ACTION_TOGGLE_MUTE = "com.dudu.karaokelab.SVC_TOGGLE_MUTE";
+    public static final String ACTION_OVERLAY_SYNC = "com.dudu.karaokelab.SVC_OVERLAY_SYNC";
+    public static final String ACTION_OVERLAY_OFF = "com.dudu.karaokelab.SVC_OVERLAY_OFF";
+    /** Extra for MainActivity: "karaoke_on" | "karaoke_off" | "karaoke_toggle" (overlay tap with no live activity). */
+    public static final String EXTRA_AUTORUN = "autorun";
     public static final String EXTRA_SUMMARY = "summary";
     public static final String EXTRA_MONITOR_ON = "monitor_on";
 
@@ -34,6 +43,10 @@ public class KaraokeService extends Service {
         void onServicePanic();
         void onServiceToggleMute();
         void onServiceStop();
+        /** Floating overlay single tap: toggle Karaoke Mode ON/OFF. */
+        void onServiceToggleKaraoke();
+        /** Floating overlay was hidden from the notification (so the UI can update its button). */
+        void onServiceOverlayChanged(boolean showing);
     }
 
     private static final String TAG = "KaraokeService";
@@ -44,8 +57,14 @@ public class KaraokeService extends Service {
     private static volatile boolean sProjectionRequested = false;
     /** True once startForeground() succeeded WITH the mediaProjection type (safe to getMediaProjection). */
     private static volatile boolean sProjectionForeground = false;
+    /** The floating quick-toggle overlay is enabled (keeps the service alive even with karaoke OFF). */
+    private static volatile boolean sOverlayWanted = false;
+    /** Last Karaoke Mode state pushed by MainActivity (drives the overlay pill). */
+    private static volatile boolean sKaraokeOn = false;
+    private static KaraokeService sInstance; // main thread only
     private String lastSummary = "Low-Latency Mic Monitor";
     private boolean monitorOn = true;
+    private FloatingKaraokeOverlay overlay;
 
     public static void setActionListener(ActionListener l) {
         actionListener = l;
@@ -64,8 +83,8 @@ public class KaraokeService extends Service {
 
     public static void stop(Context ctx) {
         sMicWanted = false;
-        if (sProjectionRequested) {
-            // Music capture still needs a mediaProjection foreground service: keep it, just update it.
+        if (sProjectionRequested || sOverlayWanted) {
+            // Music capture / the floating overlay still need the service: keep it, just update it.
             Intent i = new Intent(ctx, KaraokeService.class);
             i.setAction(ACTION_START);
             i.putExtra(EXTRA_MONITOR_ON, false);
@@ -99,7 +118,7 @@ public class KaraokeService extends Service {
         if (!sProjectionRequested && !sProjectionForeground) return;
         sProjectionRequested = false;
         sProjectionForeground = false;
-        if (sMicWanted) {
+        if (sMicWanted || sOverlayWanted) {
             Intent i = new Intent(ctx, KaraokeService.class);
             i.setAction(ACTION_START);
             try { ctx.startForegroundService(i); } catch (Throwable ignored) {}
@@ -109,6 +128,104 @@ public class KaraokeService extends Service {
     }
 
     public static boolean isProjectionForeground() { return sProjectionForeground; }
+
+    // ==================== Floating quick-toggle overlay ====================
+
+    /**
+     * Shows / hides the floating overlay (persisted as floating_overlay_enabled). Returns false if the
+     * overlay was requested but "Display over other apps" is not granted (the caller should request it).
+     */
+    public static boolean setOverlayEnabled(Context ctx, boolean on) {
+        FloatingKaraokeOverlay.setEnabled(ctx, on);
+        if (on && !FloatingKaraokeOverlay.canDraw(ctx)) {
+            sOverlayWanted = false;
+            return false;
+        }
+        applyOverlayWanted(ctx, on);
+        return true;
+    }
+
+    /** Re-applies the persisted overlay preference (e.g. on app start). */
+    public static void restoreOverlayFromPrefs(Context ctx) {
+        boolean on = FloatingKaraokeOverlay.isEnabled(ctx) && FloatingKaraokeOverlay.canDraw(ctx);
+        if (on && sOverlayWanted && isOverlayShowing()) return; // already up: avoid a service restart per onResume
+        if (on || sOverlayWanted) applyOverlayWanted(ctx, on);
+    }
+
+    private static void applyOverlayWanted(Context ctx, boolean on) {
+        sOverlayWanted = on;
+        KaraokeService svc = sInstance;
+        if (on || svc != null) {
+            if (!on && svc != null && !sMicWanted && !sProjectionRequested) {
+                svc.syncOverlay();
+                try { ctx.stopService(new Intent(ctx, KaraokeService.class)); } catch (Throwable ignored) {}
+                return;
+            }
+            Intent i = new Intent(ctx, KaraokeService.class);
+            i.setAction(ACTION_OVERLAY_SYNC);
+            try {
+                ctx.startForegroundService(i);
+            } catch (Throwable t) {
+                Log.w(TAG, "startForegroundService(overlay) failed: " + t.getMessage());
+            }
+        }
+    }
+
+    public static boolean isOverlayShowing() {
+        KaraokeService svc = sInstance;
+        return svc != null && svc.overlay != null && svc.overlay.isShowing();
+    }
+
+    /** Called by MainActivity whenever karaokeOn changes (app, notification, overlay, panic...). Main thread. */
+    public static void syncKaraokeState(boolean on) {
+        sKaraokeOn = on;
+        KaraokeService svc = sInstance;
+        if (svc != null && svc.overlay != null) svc.overlay.setKaraokeOn(on);
+    }
+
+    private void syncOverlay() {
+        if (sOverlayWanted) {
+            if (overlay == null) {
+                overlay = new FloatingKaraokeOverlay(this, new FloatingKaraokeOverlay.Callback() {
+                    @Override public void onOverlayToggle() { onOverlayTapped(); }
+                    @Override public void onOverlayLongPress() { bringAppToFront(null); }
+                });
+            }
+            overlay.setKaraokeOn(sKaraokeOn);
+            if (!overlay.show()) Log.w(TAG, "Overlay could not be shown (permission revoked?)");
+        } else if (overlay != null) {
+            overlay.hide();
+        }
+    }
+
+    private void onOverlayTapped() {
+        ActionListener l = actionListener;
+        if (l != null) {
+            l.onServiceToggleKaraoke();
+        } else {
+            // MainActivity is gone: relaunch it with an autorun that starts karaoke (it was off).
+            sKaraokeOn = !sKaraokeOn;
+            if (overlay != null) overlay.setKaraokeOn(sKaraokeOn);
+            bringAppToFront(sKaraokeOn ? "karaoke_on" : "karaoke_off");
+        }
+    }
+
+    private void bringAppToFront(String autorun) {
+        try {
+            Intent i = new Intent(this, MainActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            if (autorun != null) i.putExtra(EXTRA_AUTORUN, autorun);
+            startActivity(i);
+        } catch (Throwable t) {
+            Log.w(TAG, "Cannot bring Karaoke Lab to front: " + t.getMessage());
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        sInstance = this;
+    }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -128,11 +245,25 @@ public class KaraokeService extends Service {
             NativeAudioEngine.nativeSetKaraokeEnabled(monitorOn);
             ActionListener l = actionListener;
             if (l != null) l.onServiceToggleMute();
+        } else if (ACTION_OVERLAY_OFF.equals(action)) {
+            // Notification "Hide overlay" (overlay-only mode)
+            FloatingKaraokeOverlay.setEnabled(this, false);
+            sOverlayWanted = false;
+            syncOverlay();
+            ActionListener l = actionListener;
+            if (l != null) l.onServiceOverlayChanged(false);
+            if (!sMicWanted && !sProjectionRequested) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
         } else if (ACTION_STOP.equals(action)) {
-            // Notification "Stop": everything stops (the listener also stops music capture).
+            // Notification "Stop": everything stops, overlay included for this session (the listener also stops music capture).
             sMicWanted = false;
             sProjectionRequested = false;
             sProjectionForeground = false;
+            sOverlayWanted = false;
+            syncOverlay();
             ActionListener l = actionListener;
             if (l != null) l.onServiceStop();
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -143,8 +274,16 @@ public class KaraokeService extends Service {
         Notification notif = buildNotification();
         final boolean wantProjection = sProjectionRequested;
         final int projType = wantProjection ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION : 0;
+        final boolean overlayOnly = sOverlayWanted && !sMicWanted && !sProjectionRequested;
         boolean projOk = false;
-        if (Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30 && overlayOnly) {
+            // Karaoke OFF, only the floating quick toggle: no microphone type needed.
+            try {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } catch (Throwable t) {
+                Log.w(TAG, "startForeground(overlay-only) failed: " + t.getMessage());
+            }
+        } else if (Build.VERSION.SDK_INT >= 30) {
             try {
                 startForeground(NOTIF_ID, notif,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | projType);
@@ -164,6 +303,7 @@ public class KaraokeService extends Service {
             projOk = wantProjection;
         }
         sProjectionForeground = projOk && sProjectionRequested;
+        syncOverlay();
         return START_NOT_STICKY;
     }
 
@@ -178,6 +318,18 @@ public class KaraokeService extends Service {
         Intent openIntent = new Intent(this, MainActivity.class);
         openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent openPi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
+
+        if (sOverlayWanted && !sMicWanted && !sProjectionRequested) {
+            Notification.Builder ob = new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setOngoing(true)
+                .setContentTitle("Karaoke Lab · Quick toggle ready")
+                .setContentText("Tap the floating \uD83C\uDFA4 pill to start karaoke over any app")
+                .setContentIntent(openPi)
+                .addAction(makeAction(ACTION_OVERLAY_OFF, "Hide overlay", 4));
+            if (Build.VERSION.SDK_INT >= 31) ob.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+            return ob.build();
+        }
 
         Notification.Builder b = new Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -209,14 +361,29 @@ public class KaraokeService extends Service {
         sProjectionForeground = false;
         ActionListener l = actionListener;
         if (l != null) l.onServiceStop();
-        stopForeground(STOP_FOREGROUND_REMOVE);
-        stopSelf();
+        if (sOverlayWanted) {
+            // Keep the floating quick toggle alive (overlay-only foreground notification).
+            sKaraokeOn = false;
+            if (overlay != null) overlay.setKaraokeOn(false);
+            try {
+                if (Build.VERSION.SDK_INT >= 30) startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                else startForeground(NOTIF_ID, buildNotification());
+            } catch (Throwable t) {
+                Log.w(TAG, "overlay-only startForeground failed: " + t.getMessage());
+            }
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+        }
         super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
         sProjectionForeground = false;
+        if (overlay != null) overlay.hide();
+        overlay = null;
+        if (sInstance == this) sInstance = null;
         super.onDestroy();
     }
 

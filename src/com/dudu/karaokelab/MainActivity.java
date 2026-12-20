@@ -9,6 +9,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
@@ -28,6 +29,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.AdapterView;
+import android.widget.FrameLayout;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -50,12 +52,16 @@ import com.dudu.karaokelab.mode.CarKaraokeModeManager;
 import com.dudu.karaokelab.mode.LowLatencyHalEnabler;
 import com.dudu.karaokelab.ui.CorrelogramView;
 import com.dudu.karaokelab.ui.DecompositionBarView;
+import com.dudu.karaokelab.ui.FloatingKaraokeOverlay;
 import com.dudu.karaokelab.ui.UiKit;
 import com.dudu.karaokelab.ui.VuMeterView;
 import com.dudu.karaokelab.usb.UsbAudioHelper;
 import org.json.JSONObject;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Locale;
 
 public class MainActivity extends Activity implements SyuDspClient.Listener, KaraokeService.ActionListener {
@@ -107,6 +113,41 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean musicFriendly = true;
     private boolean howlGuardOn = true;
     private int activePresetIdx = 1; // 0=Clean, 1=Car Karaoke, 2=Hall Echo, 3=Echo Mask
+
+    // Car anti-feedback A/B state (0 added latency; persisted; pushed via nativeSetAntiFeedbackParams)
+    private static final String UI_PREFS = "dudu_simple_ui";
+    private static final float CABIN_LPF_HZ = 7000f;
+    private int afShiftHzSel = 4;          // 0 = OFF, else +2 / +4 / +6 Hz
+    private boolean afSplit = true;        // true = split band (>400 Hz only), false = full band
+    private boolean afsEnabled = true;     // auto dynamic notch bank
+    private boolean cabinLpfOn = true;     // 7 kHz cabin low-pass
+    private boolean polarityInvert = false;
+    private final List<LinearLayout> afShiftSegs = new ArrayList<>();
+    private final List<Button> afSplitBtns = new ArrayList<>();
+    private final List<Button> afsBtns = new ArrayList<>();
+    private final List<Button> lpfBtns = new ArrayList<>();
+    private final List<Button> polBtns = new ArrayList<>();
+    private final List<TextView> afsStatusTvs = new ArrayList<>();
+    private String lastAfsStatus = "0 notches";
+    private long lastAfsPollNs = 0;
+    private long lastStatusPillNs = 0;
+
+    // Simple (default) vs Advanced view
+    private boolean advancedMode = false;
+    private View simpleView;
+    private View advancedView;
+    private Button modeToggleBtn;
+    private Button overlayBtn;
+    private Button headerHalBtn;
+    private TextView statusPillTv;
+    private Button simpleKaraokeBtn;
+    private VuMeterView simpleVu;
+    private TextView simpleGateTv;
+    private TextView simpleAfsTv;
+    private final Button[] fxBtns = new Button[3];
+    private SeekBar simpleMicSb, simpleMusicSb, simpleEchoSb, advMicSb, advSpotifySb;
+    private static final Set<String> ENGINEERING_AUTORUNS = new HashSet<>(Arrays.asList(
+        "sweep_full", "sweep_quick", "single", "repair_speakers", "test_car_mode", "usb_perm", "usb_e2", "usb_e3", "advanced"));
 
     // Tester settings
     private double speakerMicDistM = 1.0;
@@ -284,11 +325,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KaraokeLab::Audio");
         }
 
+        loadUserPrefs();
         buildUi();
         registerUsbReceiver();
         dspClient.connect();
         ensurePermissions();
         applyVocalPreset(1, false);
+        applySavedUserMix();
+        pushAntiFeedbackParams();
+        KaraokeService.restoreOverlayFromPrefs(this);
         refreshDevicesAndUsb();
         if (selectedUsbDevice != null) {
             activeConfig.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
@@ -320,7 +365,25 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         String mode = intent.getStringExtra("autorun");
         if (mode == null || mode.isEmpty()) return;
         intent.removeExtra("autorun");
-        if ("sweep_full".equals(mode)) {
+        if (ENGINEERING_AUTORUNS.contains(mode)) setAdvancedMode(true);
+        if ("simple".equals(mode)) {
+            setAdvancedMode(false);
+        } else if ("advanced".equals(mode)) {
+            // already switched above
+        } else if ("overlay_on".equals(mode)) {
+            // adb shell am start -n com.dudu.karaokelab/.MainActivity --es autorun overlay_on
+            mainHandler.postDelayed(() -> setOverlayEnabledFromUi(true), 300);
+        } else if ("overlay_off".equals(mode)) {
+            mainHandler.postDelayed(() -> setOverlayEnabledFromUi(false), 300);
+        } else if ("karaoke_on".equals(mode) || "karaoke_off".equals(mode) || "karaoke_toggle".equals(mode)) {
+            // Also used by the floating overlay when MainActivity had been destroyed.
+            final String m = mode;
+            mainHandler.postDelayed(() -> {
+                boolean want = "karaoke_toggle".equals(m) ? !karaokeOn : "karaoke_on".equals(m);
+                if (sweepActive) { toast("Wait for latency sweep to finish"); updateKaraokeUi(); return; }
+                if (want != karaokeOn) setKaraokeActive(want); else updateKaraokeUi();
+            }, 600);
+        } else if ("sweep_full".equals(mode)) {
             mainHandler.postDelayed(() -> { selectTab(2); startSweep(true); }, 600);
         } else if ("sweep_quick".equals(mode)) {
             mainHandler.postDelayed(() -> { selectTab(2); startSweep(false); }, 600);
@@ -493,6 +556,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         metersActive = true;
         Choreographer.getInstance().postFrameCallback(meterFrameCb);
         refreshHalUi();
+        // Returning from "Display over other apps": show the overlay if it was requested and is now permitted.
+        KaraokeService.restoreOverlayFromPrefs(this);
+        KaraokeService.syncKaraokeState(karaokeOn);
+        refreshOverlayBtn();
+        refreshStatusPill();
     }
 
     @Override
@@ -509,6 +577,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (isChangingConfigurations()) return;
 
         KaraokeService.setActionListener(null);
+        KaraokeService.syncKaraokeState(false); // overlay (if enabled) stays alive; a tap relaunches the app
         if (musicBridge != null) musicBridge.stop("activity destroyed");
         KaraokeService.stopProjection(this);
         KaraokeService.stop(this);
@@ -531,6 +600,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     // Foreground Service notification callbacks
     @Override public void onServicePanic() { mainHandler.post(this::triggerPanicMute); }
     @Override public void onServiceToggleMute() { mainHandler.post(() -> setKaraokeActive(!karaokeOn)); }
+    @Override public void onServiceToggleKaraoke() {
+        mainHandler.post(() -> {
+            if (sweepActive) { toast("Wait for latency sweep to finish"); updateKaraokeUi(); return; }
+            setKaraokeActive(!karaokeOn);
+            toast(karaokeOn ? "Karaoke ON" : "Karaoke OFF");
+        });
+    }
+    @Override public void onServiceOverlayChanged(boolean showing) { mainHandler.post(this::refreshOverlayBtn); }
     @Override public void onServiceStop() {
         mainHandler.post(() -> {
             if (musicBridge != null) musicBridge.stop("notification Stop");
@@ -553,10 +630,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
         root.addView(buildGlobalHeader());
 
+        FrameLayout content = new FrameLayout(this);
+        content.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // ADVANCED: the full 4-tab engineering view (unchanged)
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.HORIZONTAL);
-        body.setLayoutParams(new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        body.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         body.addView(buildNavRail());
 
@@ -567,10 +649,33 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         flipper.addView(buildTabTester());
         flipper.addView(buildTabDiagnostics());
         body.addView(flipper);
+        advancedView = body;
 
-        root.addView(body);
+        // SIMPLE (default): big car-friendly on/off, volumes, echo and anti-feedback A/B
+        simpleView = buildSimpleView();
+        simpleView.setLayoutParams(new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        content.addView(advancedView);
+        content.addView(simpleView);
+        root.addView(content);
         setContentView(root);
         selectTab(0);
+        setAdvancedMode(false); // always start in SIMPLE
+    }
+
+    private Button headerButton(String text, int bg, int fg, int widthDp) {
+        Button b = UiKit.pillButton(this, text, bg, fg);
+        b.setTextSize(13);
+        b.setSingleLine(true);
+        b.setPadding(UiKit.dp(this, 10), 0, UiKit.dp(this, 10), 0);
+        b.setMinHeight(UiKit.dp(this, 44));
+        b.setMinimumHeight(UiKit.dp(this, 44));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            widthDp > 0 ? UiKit.dp(this, widthDp) : LinearLayout.LayoutParams.WRAP_CONTENT, UiKit.dp(this, 48));
+        lp.leftMargin = UiKit.dp(this, 8);
+        b.setLayoutParams(lp);
+        return b;
     }
 
     private View buildGlobalHeader() {
@@ -578,38 +683,489 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         hdr.setBackgroundColor(UiKit.PANEL);
-        int p = UiKit.dp(this, 10);
-        hdr.setPadding(p, p, p, p);
+        int p = UiKit.dp(this, 8);
+        hdr.setPadding(UiKit.dp(this, 12), p, UiKit.dp(this, 10), p);
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
         info.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         headerStatusTv = UiKit.label(this, "KARAOKE LAB  ●  IDLE", 18, UiKit.TEXT, true);
+        headerStatusTv.setSingleLine(true);
+        headerStatusTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         headerEngineTv = UiKit.mono(this, activeConfig.shortSummary() + "  (FGS Split-Screen Ready)", 13, UiKit.SUBTEXT);
+        headerEngineTv.setSingleLine(true);
+        headerEngineTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        statusPillTv = UiKit.mono(this, "Stock HAL · -- · --", 13, UiKit.TEXT);
+        statusPillTv.setSingleLine(true);
+        statusPillTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        statusPillTv.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, UiKit.BORDER, 12));
+        statusPillTv.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 3), UiKit.dp(this, 10), UiKit.dp(this, 3));
+        LinearLayout.LayoutParams splp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        splp.rightMargin = UiKit.dp(this, 4);
+        splp.topMargin = UiKit.dp(this, 3);
+        statusPillTv.setLayoutParams(splp);
         info.addView(headerStatusTv);
         info.addView(headerEngineTv);
+        info.addView(statusPillTv);
         hdr.addView(info);
 
-        headerLatencyBadge = UiKit.mono(this, "  -- ms  ", 22, UiKit.BG);
+        // 1-tap "Enable 4ms HAL" (Simple view only, hidden once the 4 ms HAL is active)
+        headerHalBtn = headerButton("Enable 4ms HAL", UiKit.AMBER, UiKit.BG, 0);
+        headerHalBtn.setOnClickListener(v -> onEnableHalClicked());
+        hdr.addView(headerHalBtn);
+
+        overlayBtn = headerButton("FLOAT OVERLAY", UiKit.PANEL_ALT, UiKit.TEXT, 0);
+        overlayBtn.setOnClickListener(v -> setOverlayEnabledFromUi(!isOverlayOn()));
+        hdr.addView(overlayBtn);
+
+        headerLatencyBadge = UiKit.mono(this, "  -- ms  ", 20, UiKit.BG);
         headerLatencyBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         headerLatencyBadge.setBackground(UiKit.roundedBg(this, UiKit.SUBTEXT, 0, 10));
-        headerLatencyBadge.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 8), UiKit.dp(this, 14), UiKit.dp(this, 8));
+        headerLatencyBadge.setPadding(UiKit.dp(this, 12), UiKit.dp(this, 8), UiKit.dp(this, 12), UiKit.dp(this, 8));
         headerLatencyBadge.setOnClickListener(v -> { selectTab(2); runSingleTestAsync(); });
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        blp.rightMargin = UiKit.dp(this, 12);
+        blp.leftMargin = UiKit.dp(this, 8);
         headerLatencyBadge.setLayoutParams(blp);
         hdr.addView(headerLatencyBadge);
 
-        Button panicBtn = UiKit.pillButton(this, "PANIC MUTE", UiKit.RED, 0xFFFFFFFF);
-        panicBtn.setTextSize(14);
-        panicBtn.setSingleLine(true);
-        panicBtn.setPadding(UiKit.dp(this, 10), 0, UiKit.dp(this, 10), 0);
-        panicBtn.setLayoutParams(new LinearLayout.LayoutParams(UiKit.dp(this, 148), UiKit.dp(this, 56)));
+        Button panicBtn = headerButton("PANIC MUTE", UiKit.RED, 0xFFFFFFFF, 132);
         panicBtn.setOnClickListener(v -> triggerPanicMute());
         hdr.addView(panicBtn);
+
+        modeToggleBtn = headerButton("ADVANCED ›", UiKit.CYAN, UiKit.BG, 0);
+        modeToggleBtn.setOnClickListener(v -> setAdvancedMode(!advancedMode));
+        hdr.addView(modeToggleBtn);
         return hdr;
+    }
+
+    /** SIMPLE (default) <-> ADVANCED (full 4-tab engineering view). Both share the same live state. */
+    private void setAdvancedMode(boolean adv) {
+        advancedMode = adv;
+        if (advancedView != null) advancedView.setVisibility(adv ? View.VISIBLE : View.GONE);
+        if (simpleView != null) simpleView.setVisibility(adv ? View.GONE : View.VISIBLE);
+        if (modeToggleBtn != null) {
+            modeToggleBtn.setText(adv ? "‹ SIMPLE" : "ADVANCED ›");
+            modeToggleBtn.setBackground(UiKit.roundedBg(this, adv ? UiKit.PANEL_ALT : UiKit.CYAN, adv ? UiKit.CYAN : 0, 10));
+            modeToggleBtn.setTextColor(adv ? UiKit.CYAN : UiKit.BG);
+        }
+        if (headerEngineTv != null) headerEngineTv.setVisibility(adv ? View.VISIBLE : View.GONE);
+        if (statusPillTv != null) statusPillTv.setVisibility(adv ? View.GONE : View.VISIBLE);
+        if (headerLatencyBadge != null) headerLatencyBadge.setVisibility(adv ? View.VISIBLE : View.GONE);
+        if (adv) {
+            if (flipper != null) selectTab(currentTab);
+        } else {
+            syncVocalSliders();
+            refreshAntiFeedbackUi();
+            refreshStatusPill();
+        }
+        refreshHalUi();
+    }
+
+    // ---------- SIMPLE VIEW ----------
+
+    private View buildSimpleView() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setBackgroundColor(UiKit.BG);
+        int pad = UiKit.dp(this, 10);
+        row.setPadding(pad, pad, pad, pad);
+
+        // ----- Left column: big ON/OFF, meters, effects presets -----
+        ScrollView lsv = new ScrollView(this);
+        lsv.setFillViewport(true);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        llp.rightMargin = UiKit.dp(this, 10);
+        lsv.setLayoutParams(llp);
+        LinearLayout left = UiKit.card(this);
+        left.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        simpleKaraokeBtn = new Button(this);
+        simpleKaraokeBtn.setAllCaps(false);
+        simpleKaraokeBtn.setTextSize(30);
+        simpleKaraokeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams kbl = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(this, 150));
+        kbl.bottomMargin = UiKit.dp(this, 10);
+        simpleKaraokeBtn.setLayoutParams(kbl);
+        simpleKaraokeBtn.setOnClickListener(v -> toggleKaraokeMonitor());
+        left.addView(simpleKaraokeBtn);
+
+        simpleVu = new VuMeterView(this);
+        simpleVu.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, UiKit.dp(this, 56)));
+        left.addView(simpleVu);
+
+        simpleGateTv = UiKit.mono(this, "GATE: --  ·  HOWL: OK", 14, UiKit.TEXT);
+        simpleGateTv.setPadding(0, UiKit.dp(this, 6), 0, 0);
+        left.addView(simpleGateTv);
+        simpleAfsTv = UiKit.mono(this, "AFS: 0 notches", 13, UiKit.SUBTEXT);
+        simpleAfsTv.setPadding(0, UiKit.dp(this, 2), 0, UiKit.dp(this, 10));
+        left.addView(simpleAfsTv);
+
+        TextView fxHdr = UiKit.label(this, "EFFECTS", 13, UiKit.SUBTEXT, true);
+        fxHdr.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        left.addView(fxHdr);
+        LinearLayout fxRow = new LinearLayout(this);
+        fxRow.setOrientation(LinearLayout.HORIZONTAL);
+        fxRow.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        String[] fxNames = { "Dry", "Light Room", "Hall" };
+        for (int i = 0; i < 3; i++) {
+            final int fx = i;
+            Button b = UiKit.pillButton(this, fxNames[i], UiKit.PANEL_ALT, UiKit.TEXT);
+            b.setTextSize(16);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, UiKit.dp(this, 54), 1f);
+            if (i > 0) lp.leftMargin = UiKit.dp(this, 6);
+            lp.topMargin = UiKit.dp(this, 4);
+            b.setLayoutParams(lp);
+            b.setOnClickListener(v -> applyEffectPreset(fx, true));
+            fxBtns[i] = b;
+            fxRow.addView(b);
+        }
+        left.addView(fxRow);
+        lsv.addView(left);
+        row.addView(lsv);
+
+        // ----- Right column: volumes, echo, anti-feedback A/B -----
+        ScrollView rsv = new ScrollView(this);
+        rsv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.25f));
+        LinearLayout right = UiKit.card(this);
+
+        LinearLayout micRow = UiKit.sliderRow(this, "Mic Volume", -12f, 36f, 1f, micGainDb, "dB", v -> {
+            if (!syncingSliders) { micGainDb = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); }
+        });
+        simpleMicSb = (SeekBar) micRow.getTag();
+        right.addView(micRow);
+
+        LinearLayout musRow = UiKit.sliderRow(this, "Music (Spotify) Volume", 10f, 100f, 5f, spotifyLevelPct, "%", v -> {
+            if (!syncingSliders) { setSpotifyLevel(v); syncVocalSliders(); }
+        });
+        simpleMusicSb = (SeekBar) musRow.getTag();
+        right.addView(musRow);
+
+        LinearLayout echoRow = UiKit.sliderRow(this, "Echo / Reverb", 0f, 60f, 2f, reverbWet * 100f, "%", v -> {
+            if (!syncingSliders) {
+                reverbWet = v / 100f;
+                if (reverbWet <= 0.001f) slapbackWet = 0f; // 0% = truly dry (no leftover Hall slapback)
+                pushVocalParams(); saveUserMix(); syncVocalSliders();
+            }
+        });
+        simpleEchoSb = (SeekBar) echoRow.getTag();
+        right.addView(echoRow);
+
+        right.addView(buildAntiFeedbackCard());
+        rsv.addView(right);
+        row.addView(rsv);
+
+        updateKaraokeUi();
+        return row;
+    }
+
+    /** Compact anti-feedback A/B card (used in Simple and Advanced views; all instances stay in sync). */
+    private View buildAntiFeedbackCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, UiKit.BORDER, 10));
+        int p = UiKit.dp(this, 10);
+        card.setPadding(p, p, p, p);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = UiKit.dp(this, 4);
+        card.setLayoutParams(clp);
+
+        card.addView(UiKit.label(this, "ANTI-FEEDBACK A/B  (0 ms added latency)", 13, UiKit.CYAN, true));
+
+        LinearLayout seg = UiKit.segmentedRow(this, "Freq Shift",
+            new String[] { "OFF", "+2Hz", "+4Hz", "+6Hz" }, new int[] { 0, 2, 4, 6 }, afShiftHzSel, v -> {
+                afShiftHzSel = v;
+                onAntiFeedbackChanged();
+            });
+        ((LinearLayout.LayoutParams) seg.getLayoutParams()).topMargin = UiKit.dp(this, 6);
+        ((LinearLayout.LayoutParams) seg.getLayoutParams()).bottomMargin = UiKit.dp(this, 4);
+        afShiftSegs.add(seg);
+        card.addView(seg);
+
+        Button splitBtn = afToggleBtn(v -> { afSplit = !afSplit; onAntiFeedbackChanged(); });
+        afSplitBtns.add(splitBtn);
+        card.addView(afRow(splitBtn, null));
+
+        Button afsBtn = afToggleBtn(v -> { afsEnabled = !afsEnabled; onAntiFeedbackChanged(); });
+        afsBtns.add(afsBtn);
+        Button clearBtn = afToggleBtn(v -> {
+            NativeAudioEngine.nativeResetAfsNotches();
+            pollAfsStatus(true);
+            toast("AFS notches cleared");
+        });
+        clearBtn.setText("Clear Notches");
+        clearBtn.setBackground(UiKit.roundedBg(this, UiKit.PANEL, UiKit.AMBER, 8));
+        clearBtn.setTextColor(UiKit.AMBER);
+        card.addView(afRow(afsBtn, clearBtn));
+
+        TextView st = UiKit.mono(this, "AFS: " + lastAfsStatus, 12, UiKit.SUBTEXT);
+        st.setPadding(0, UiKit.dp(this, 4), 0, UiKit.dp(this, 2));
+        afsStatusTvs.add(st);
+        card.addView(st);
+
+        Button lpfBtn = afToggleBtn(v -> { cabinLpfOn = !cabinLpfOn; onAntiFeedbackChanged(); });
+        lpfBtns.add(lpfBtn);
+        Button polBtn = afToggleBtn(v -> { polarityInvert = !polarityInvert; onAntiFeedbackChanged(); });
+        polBtns.add(polBtn);
+        card.addView(afRow(lpfBtn, polBtn));
+
+        refreshAntiFeedbackUi();
+        return card;
+    }
+
+    private Button afToggleBtn(View.OnClickListener l) {
+        Button b = UiKit.pillButton(this, "", UiKit.PANEL, UiKit.TEXT);
+        b.setTextSize(13);
+        b.setSingleLine(true);
+        b.setPadding(UiKit.dp(this, 6), 0, UiKit.dp(this, 6), 0);
+        b.setMinHeight(UiKit.dp(this, 44));
+        b.setMinimumHeight(UiKit.dp(this, 44));
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private LinearLayout afRow(Button a, Button b) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = UiKit.dp(this, 5);
+        r.setLayoutParams(rlp);
+        a.setLayoutParams(new LinearLayout.LayoutParams(0, UiKit.dp(this, 44), 1f));
+        r.addView(a);
+        if (b != null) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, UiKit.dp(this, 44), 1f);
+            lp.leftMargin = UiKit.dp(this, 6);
+            b.setLayoutParams(lp);
+            r.addView(b);
+        }
+        return r;
+    }
+
+    private void styleAfToggle(Button b, String text, boolean on) {
+        b.setText(text);
+        b.setBackground(UiKit.roundedBg(this, on ? UiKit.GREEN : UiKit.PANEL, on ? UiKit.GREEN : UiKit.BORDER, 8));
+        b.setTextColor(on ? UiKit.BG : UiKit.TEXT);
+    }
+
+    private void refreshAntiFeedbackUi() {
+        for (LinearLayout seg : afShiftSegs) UiKit.updateSegmented(this, seg, afShiftHzSel);
+        boolean shiftOn = afShiftHzSel > 0;
+        for (Button b : afSplitBtns) {
+            styleAfToggle(b, afSplit ? "Shift band: Split (>400Hz)" : "Shift band: Full", shiftOn);
+            b.setEnabled(shiftOn);
+            b.setAlpha(shiftOn ? 1f : 0.55f);
+        }
+        for (Button b : afsBtns) styleAfToggle(b, "Auto-Notch AFS: " + (afsEnabled ? "ON" : "OFF"), afsEnabled);
+        for (Button b : lpfBtns) styleAfToggle(b, "Cabin LPF 7kHz: " + (cabinLpfOn ? "ON" : "OFF"), cabinLpfOn);
+        for (Button b : polBtns) styleAfToggle(b, "Phase Flip: " + (polarityInvert ? "ON" : "OFF"), polarityInvert);
+    }
+
+    private void onAntiFeedbackChanged() {
+        pushAntiFeedbackParams();
+        saveAntiFeedbackPrefs();
+        refreshAntiFeedbackUi();
+        pollAfsStatus(true);
+    }
+
+    /** Pushes the anti-feedback A/B state to the native engine (safe before/after any engine is open). */
+    private void pushAntiFeedbackParams() {
+        int mode = afShiftHzSel <= 0 ? 0 : (afSplit ? 2 : 1);
+        float hz = afShiftHzSel <= 0 ? 4f : (float) afShiftHzSel;
+        NativeAudioEngine.nativeSetAntiFeedbackParams(mode, hz, afsEnabled, cabinLpfOn, CABIN_LPF_HZ, polarityInvert);
+    }
+
+    /** Reads nativeGetAfsStatus() (throttled to 2x/s unless forced) into every AFS status label. */
+    private void pollAfsStatus(boolean force) {
+        long now = System.nanoTime();
+        if (!force && now - lastAfsPollNs < 500_000_000L) return;
+        lastAfsPollNs = now;
+        String st;
+        try {
+            st = NativeAudioEngine.nativeGetAfsStatus();
+        } catch (Throwable t) {
+            st = null;
+        }
+        if (st == null || st.isEmpty()) st = afsEnabled ? "0 notches" : "0 notches [AFS off]";
+        lastAfsStatus = st;
+        boolean active = afsEnabled && !st.startsWith("0 ");
+        for (TextView tv : afsStatusTvs) {
+            tv.setText("AFS: " + st);
+            tv.setTextColor(active ? UiKit.AMBER : UiKit.SUBTEXT);
+        }
+        if (simpleAfsTv != null) {
+            simpleAfsTv.setText("AFS: " + st);
+            simpleAfsTv.setTextColor(active ? UiKit.AMBER : UiKit.SUBTEXT);
+        }
+    }
+
+    // ---------- Effects presets (Simple view) ----------
+
+    /** 0 = Dry (0% echo, default), 1 = Light Room (~8% reverb), 2 = Hall (~24% reverb + subtle slapback). */
+    private void applyEffectPreset(int fx, boolean showToast) {
+        if (fx == 0) {
+            reverbWet = 0f; reverbRoom = 0.25f; slapbackWet = 0f;
+        } else if (fx == 1) {
+            reverbWet = 0.08f; reverbRoom = 0.35f; slapbackWet = 0f;
+        } else {
+            reverbWet = 0.24f; reverbRoom = 0.72f; slapbackWet = 0.10f; slapDelayMs = 110f; slapFeedback = 0.20f;
+        }
+        syncVocalSliders();
+        pushVocalParams();
+        saveUserMix();
+        if (showToast) toast("Effects: " + (fx == 0 ? "Dry" : fx == 1 ? "Light Room" : "Hall"));
+    }
+
+    /** Which effects pill matches the current echo state (for highlighting). */
+    private int currentEffectIdx() {
+        if (slapbackWet > 0.01f) return 2;
+        if (reverbWet <= 0.001f) return 0;
+        return reverbRoom >= 0.6f ? 2 : 1;
+    }
+
+    private void refreshEffectButtons() {
+        int fx = currentEffectIdx();
+        for (int i = 0; i < fxBtns.length; i++) {
+            if (fxBtns[i] == null) continue;
+            boolean a = (i == fx);
+            fxBtns[i].setBackground(UiKit.roundedBg(this, a ? UiKit.CYAN : UiKit.PANEL_ALT, a ? UiKit.CYAN : UiKit.BORDER, 10));
+            fxBtns[i].setTextColor(a ? UiKit.BG : UiKit.TEXT);
+        }
+    }
+
+    // ---------- Persistence (mic / music / echo / anti-feedback) ----------
+
+    private SharedPreferences uiPrefs() {
+        return getSharedPreferences(UI_PREFS, MODE_PRIVATE);
+    }
+
+    private void loadUserPrefs() {
+        SharedPreferences sp = uiPrefs();
+        micGainDb = sp.getFloat("mic_gain_db", micGainDb);
+        afShiftHzSel = sp.getInt("af_shift_hz", 4);
+        if (afShiftHzSel != 0 && afShiftHzSel != 2 && afShiftHzSel != 4 && afShiftHzSel != 6) afShiftHzSel = 4;
+        afSplit = sp.getBoolean("af_split", true);
+        afsEnabled = sp.getBoolean("af_afs", true);
+        cabinLpfOn = sp.getBoolean("af_cabin_lpf", true);
+        polarityInvert = sp.getBoolean("af_polarity", false);
+        spotifyLevelPct = getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
+            .getFloat("spotify_level_pct", 55f);
+    }
+
+    /** Re-applies the saved echo/effects after the base vocal preset (which resets reverb) on startup. */
+    private void applySavedUserMix() {
+        SharedPreferences sp = uiPrefs();
+        if (sp.contains("fx_reverb_wet")) {
+            reverbWet = Math.max(0f, Math.min(0.6f, sp.getFloat("fx_reverb_wet", 0f)));
+            reverbRoom = sp.getFloat("fx_reverb_room", reverbRoom);
+            slapbackWet = Math.max(0f, Math.min(0.6f, sp.getFloat("fx_slap_wet", 0f)));
+            slapDelayMs = sp.getFloat("fx_slap_delay_ms", slapDelayMs);
+            slapFeedback = sp.getFloat("fx_slap_fb", slapFeedback);
+        }
+        syncVocalSliders();
+        pushVocalParams();
+    }
+
+    private void saveUserMix() {
+        uiPrefs().edit()
+            .putFloat("mic_gain_db", micGainDb)
+            .putFloat("fx_reverb_wet", reverbWet)
+            .putFloat("fx_reverb_room", reverbRoom)
+            .putFloat("fx_slap_wet", slapbackWet)
+            .putFloat("fx_slap_delay_ms", slapDelayMs)
+            .putFloat("fx_slap_fb", slapFeedback)
+            .apply();
+    }
+
+    private void saveAntiFeedbackPrefs() {
+        uiPrefs().edit()
+            .putInt("af_shift_hz", afShiftHzSel)
+            .putBoolean("af_split", afSplit)
+            .putBoolean("af_afs", afsEnabled)
+            .putBoolean("af_cabin_lpf", cabinLpfOn)
+            .putBoolean("af_polarity", polarityInvert)
+            .apply();
+    }
+
+    private void setSpotifyLevel(float v) {
+        spotifyLevelPct = v;
+        getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
+            .edit().putFloat("spotify_level_pct", v).apply();
+        if (musicDucker != null) musicDucker.setLevelPct(v);
+    }
+
+    // ---------- Floating overlay + header status ----------
+
+    private boolean isOverlayOn() {
+        return FloatingKaraokeOverlay.isEnabled(this) && FloatingKaraokeOverlay.canDraw(this);
+    }
+
+    private void setOverlayEnabledFromUi(boolean on) {
+        if (on && !FloatingKaraokeOverlay.canDraw(this)) {
+            FloatingKaraokeOverlay.setEnabled(this, true); // shown automatically in onResume once granted
+            FloatingKaraokeOverlay.requestPermission(this);
+            refreshOverlayBtn();
+            return;
+        }
+        KaraokeService.setOverlayEnabled(this, on);
+        KaraokeService.syncKaraokeState(karaokeOn);
+        refreshOverlayBtn();
+        toast(on ? "Floating 🎤 toggle ON — tap it over Spotify / YouTube / Maps (drag to move, long-press to open)"
+            : "Floating overlay OFF");
+    }
+
+    private void refreshOverlayBtn() {
+        if (overlayBtn == null) return;
+        boolean on = isOverlayOn();
+        overlayBtn.setText(on ? "FLOAT OVERLAY: ON" : "FLOAT OVERLAY");
+        overlayBtn.setBackground(UiKit.roundedBg(this, on ? UiKit.GREEN : UiKit.PANEL_ALT, on ? UiKit.GREEN : UiKit.CYAN, 10));
+        overlayBtn.setTextColor(on ? UiKit.BG : UiKit.TEXT);
+    }
+
+    private boolean isUsbBackend() {
+        return activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
+            || activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX;
+    }
+
+    /** Compact live status for the Simple header, e.g. "4ms HAL · F1 6ms · USB Mic · RT 38ms". */
+    private void refreshStatusPill() {
+        if (statusPillTv == null) return;
+        lastStatusPillNs = System.nanoTime();
+        LowLatencyHalEnabler.HalStatus st = LowLatencyHalEnabler.currentStatus();
+        boolean halOn = st.isLowLatency();
+        StringBuilder sb = new StringBuilder();
+        sb.append(halOn ? String.format(Locale.US, "%.0fms HAL", st.ringMs()) : "Stock HAL");
+        String mixer = "--";
+        if (engineOpen) {
+            try {
+                String raw = (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST)
+                    ? javaEngine.getTelemetryJson() : NativeAudioEngine.nativeGetTelemetryJson();
+                JSONObject a = new JSONObject(raw).optJSONObject("actual");
+                if (a != null) {
+                    int perf = a.optInt("perf_out", 0);
+                    int rate = a.optInt("rate_out", 0);
+                    int buf = a.optInt("buf_out", 0);
+                    String bufMs = (rate > 0 && buf > 0) ? String.format(Locale.US, " %.0fms", buf * 1000.0 / rate) : "";
+                    mixer = (perf == 12 ? "F1" : (perf == 10 ? "Normal mixer" : "Out")) + bufMs;
+                }
+            } catch (Exception ignored) {}
+        } else {
+            mixer = "engine idle";
+        }
+        sb.append(" · ").append(mixer);
+        sb.append(" · ").append(isUsbBackend() ? "USB Mic" : "Built-in Mic");
+        if (lastMeasuredRtMs > 0) sb.append(String.format(Locale.US, " · RT %.0fms", lastMeasuredRtMs));
+        if (carMode != null && carMode.isTaRebaseApplied()) sb.append(" · TA -").append(
+            String.format(Locale.US, "%.0fms", Math.max(0f, dspClient.getLastRebaseSavedMs())));
+        statusPillTv.setText(sb.toString());
+        statusPillTv.setTextColor(halOn ? UiKit.GREEN : UiKit.AMBER);
     }
 
     private View buildNavRail() {
@@ -945,23 +1501,18 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             musicDucker = new MusicSessionDucker(this);
             musicDucker.register();
         }
-        spotifyLevelPct = getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
-            .getFloat("spotify_level_pct", 55f);
-        col3.addView(UiKit.sliderRow(this, "Spotify / Music Level", 10f, 100f, 5f, spotifyLevelPct, "%", v -> {
-            if (!syncingSliders) {
-                spotifyLevelPct = v;
-                getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
-                    .edit().putFloat("spotify_level_pct", v).apply();
-                if (musicDucker != null) musicDucker.setLevelPct(v);
-            }
-        }));
-        col3.addView(UiKit.sliderRow(this, "Mic Digital Gain", -12f, 36f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); } }));
+        LinearLayout spRow = UiKit.sliderRow(this, "Spotify / Music Level", 10f, 100f, 5f, spotifyLevelPct, "%", v -> {
+            if (!syncingSliders) { setSpotifyLevel(v); syncVocalSliders(); }
+        });
+        advSpotifySb = (SeekBar) spRow.getTag(); col3.addView(spRow);
+        LinearLayout mgRow = UiKit.sliderRow(this, "Mic Digital Gain", -12f, 36f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
+        advMicSb = (SeekBar) mgRow.getTag(); col3.addView(mgRow);
         col3.addView(UiKit.sliderRow(this, "Monitor Level", -30f, 12f, 1f, masterGainDb, "dB", v -> { if (!syncingSliders) { masterGainDb = v; pushVocalParams(); } }));
-        LinearLayout rRow = UiKit.sliderRow(this, "Reverb Wet", 0f, 1f, 0.05f, reverbWet, "", v -> { if (!syncingSliders) { reverbWet = v; pushVocalParams(); } });
+        LinearLayout rRow = UiKit.sliderRow(this, "Reverb Wet", 0f, 1f, 0.05f, reverbWet, "", v -> { if (!syncingSliders) { reverbWet = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
         revWetSb = (SeekBar) rRow.getTag(); col3.addView(rRow);
-        LinearLayout swRow = UiKit.sliderRow(this, "Slapback Wet", 0f, 0.6f, 0.05f, slapbackWet, "", v -> { if (!syncingSliders) { slapbackWet = v; pushVocalParams(); } });
+        LinearLayout swRow = UiKit.sliderRow(this, "Slapback Wet", 0f, 0.6f, 0.05f, slapbackWet, "", v -> { if (!syncingSliders) { slapbackWet = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
         slapWetSb = (SeekBar) swRow.getTag(); col3.addView(swRow);
-        LinearLayout sdRow = UiKit.sliderRow(this, "Slapback Delay", 25f, 200f, 5f, slapDelayMs, "ms", v -> { if (!syncingSliders) { slapDelayMs = v; pushVocalParams(); } });
+        LinearLayout sdRow = UiKit.sliderRow(this, "Slapback Delay", 25f, 200f, 5f, slapDelayMs, "ms", v -> { if (!syncingSliders) { slapDelayMs = v; pushVocalParams(); saveUserMix(); } });
         slapDelaySb = (SeekBar) sdRow.getTag(); col3.addView(sdRow);
         LinearLayout hpRow = UiKit.sliderRow(this, "High-Pass Filter", 60f, 180f, 10f, hpfHz, "Hz", v -> { if (!syncingSliders) { hpfHz = v; pushVocalParams(); } });
         hpfSb = (SeekBar) hpRow.getTag(); col3.addView(hpRow);
@@ -971,6 +1522,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         eqPresSb = (SeekBar) epRow.getTag(); col3.addView(epRow);
         LinearLayout eaRow = UiKit.sliderRow(this, "EQ Air (10kHz)", -6f, 9f, 1f, eqAirDb, "dB", v -> { if (!syncingSliders) { eqAirDb = v; pushVocalParams(); } });
         eqAirSb = (SeekBar) eaRow.getTag(); col3.addView(eaRow);
+        col3.addView(buildAntiFeedbackCard());
         sv.addView(col3);
         row.addView(sv);
 
@@ -1005,6 +1557,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         }
         syncVocalSliders();
         pushVocalParams();
+        if (showToast) saveUserMix(); // explicit user choice: remember its echo/effects
         if (showToast) {
             String[] names = { "Clean Vocal", "Car Karaoke", "Hall Echo", "Echo Mask (delay=" + Math.round(slapDelayMs) + "ms)" };
             toast("Preset: " + names[idx]);
@@ -1021,9 +1574,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             setSliderVal(gateSb, -54f, 2f, gateThrDb);
             setSliderVal(eqPresSb, -6f, 1f, eqPresDb);
             setSliderVal(eqAirSb, -6f, 1f, eqAirDb);
+            setSliderVal(advMicSb, -12f, 1f, micGainDb);
+            setSliderVal(simpleMicSb, -12f, 1f, micGainDb);
+            setSliderVal(advSpotifySb, 10f, 5f, spotifyLevelPct);
+            setSliderVal(simpleMusicSb, 10f, 5f, spotifyLevelPct);
+            setSliderVal(simpleEchoSb, 0f, 2f, reverbWet * 100f);
         } finally {
             syncingSliders = false;
         }
+        refreshEffectButtons();
     }
 
     private static void setSliderVal(SeekBar sb, float min, float step, float val) {
@@ -1566,11 +2125,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void showCarModeOptionsDialog() {
         if (carMode == null) return;
         final String[] items = new String[] {
-            "Zero AK7739 Time Alignment (~4 ms saved, auto-restored)",
+            "Rebase TA -4ms (Exact Restore) — C=32 only, stereo imaging kept",
             "Pause Hey Google Hotword on built-in mic (~15 ms, " + (carMode.hasWriteSecureSettings() ? "READY" : "needs ADB pm grant") + ")",
             "Pause DuduOS Dock Visualizer / Ambient Rhythm (auto-restored hook)",
             "Sustained Performance CPU mode (prevents thermal jitter)",
-            "Auto-switch to Echo Mask at 30-75 ms latency (restores preset)",
+            "Auto-switch to Echo Mask at 30-75 ms latency (default OFF; adds echo)",
             "Auto-prefer Direct USB UAC mic when attached & permitted",
             "Auto-restore AK7739 HW Mic Preamp (C=93) on exit"
         };
@@ -1629,7 +2188,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         }
         if (akBypassBtn != null && dspClient != null) {
             boolean n = dspClient.isNeutralActive();
-            akBypassBtn.setText(n ? "AK7739: TA=0" : "AK7739: Normal");
+            akBypassBtn.setText(n ? "AK7739: TA override" : "AK7739: Normal");
             akBypassBtn.setBackground(UiKit.roundedBg(this, n ? UiKit.AMBER : UiKit.PANEL_ALT, 0, 10));
             akBypassBtn.setTextColor(n ? UiKit.BG : UiKit.TEXT);
         }
@@ -1719,6 +2278,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             halBtn.setTextColor(UiKit.BG);
             halBtn.setEnabled(!halBusy);
         }
+        if (headerHalBtn != null) {
+            // Simple view only: compact 1-tap enable, hidden once the low-latency HAL is active.
+            headerHalBtn.setVisibility((!advancedMode && !active) ? View.VISIBLE : View.GONE);
+            headerHalBtn.setText(halBusy ? "4ms HAL…" : String.format(Locale.US, "Enable %.0fms HAL",
+                target * 2 * 1000.0 / LowLatencyHalEnabler.HAL_RATE));
+            headerHalBtn.setEnabled(!halBusy);
+        }
+        refreshStatusPill();
         if (halDiagTv != null) {
             halDiagTv.setText("HAL: " + st.summary());
             halDiagTv.setTextColor(active ? UiKit.GREEN : UiKit.SUBTEXT);
@@ -1858,6 +2425,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             mainHandler.post(() -> {
                 if (ok) {
                     pushVocalParams();
+                    pushAntiFeedbackParams();
                     updateKaraokeUi();
                     refreshTelemetryUi();
                     toast("FastMixer LOCKED ON (~59 ms)! Ready to sing!");
@@ -1874,6 +2442,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     }
 
     private void updateKaraokeUi() {
+        // Keep the floating overlay pill in sync with every karaokeOn change (app, notification, overlay, panic...)
+        KaraokeService.syncKaraokeState(karaokeOn);
+        if (simpleKaraokeBtn != null) {
+            simpleKaraokeBtn.setText(karaokeOn ? "KARAOKE  ● ON" : "KARAOKE  OFF");
+            simpleKaraokeBtn.setBackground(UiKit.roundedBg(this, karaokeOn ? UiKit.GREEN : UiKit.PANEL_ALT,
+                karaokeOn ? UiKit.GREEN : UiKit.CYAN, 24));
+            simpleKaraokeBtn.setTextColor(karaokeOn ? UiKit.BG : UiKit.TEXT);
+        }
+        if (bigKaraokeBtn == null || headerStatusTv == null) return;
         bigKaraokeBtn.setText(karaokeOn ? "MIC MONITOR\n● ON" : "MIC MONITOR\nOFF");
         bigKaraokeBtn.setBackground(UiKit.roundedBg(this, karaokeOn ? UiKit.GREEN : UiKit.PANEL_ALT,
             karaokeOn ? UiKit.GREEN : UiKit.CYAN, 85));
@@ -1882,6 +2459,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         headerEngineTv.setText(activeConfig.shortSummary());
         syncUsbHwGainUi();
         refreshCarModeUi();
+        refreshStatusPill();
     }
 
     private void syncUsbHwGainUi() {
@@ -1975,6 +2553,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 recoveringDisconnect = false;
                 if (finalOk) {
                     pushVocalParams();
+                    pushAntiFeedbackParams();
                     karaokeOn = enableKaraokeAfter;
                     if (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST) javaEngine.setKaraokeEnabled(enableKaraokeAfter);
                     else NativeAudioEngine.nativeSetKaraokeEnabled(enableKaraokeAfter);
@@ -2255,7 +2834,20 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             mainHandler.postDelayed(() -> applyActiveEngineAsync(karaokeOn), 250);
         }
 
-        if (currentTab == 0 && vuMeterView != null) {
+        if (!advancedMode) {
+            if (simpleVu != null) simpleVu.setLevels(meterBuf[0], meterBuf[2]);
+            if (simpleGateTv != null) {
+                boolean gOpen = meterBuf[4] > 0.5f;
+                boolean howl = meterBuf[5] > 0.5f;
+                boolean mute = meterBuf[6] > 0.5f;
+                simpleGateTv.setText("GATE: " + (gOpen ? "OPEN" : "shut") + "  ·  HOWL: " + (mute ? "MUTED" : (howl ? "DUCK!" : "OK")));
+                simpleGateTv.setTextColor(mute ? UiKit.RED : (howl ? UiKit.AMBER : (gOpen ? UiKit.GREEN : UiKit.TEXT)));
+            }
+            if (System.nanoTime() - lastStatusPillNs > 1_500_000_000L) refreshStatusPill();
+        }
+        pollAfsStatus(false);
+
+        if (advancedMode && currentTab == 0 && vuMeterView != null) {
             vuMeterView.setLevels(meterBuf[0], meterBuf[2]);
             boolean gateOpen = meterBuf[4] > 0.5f;
             boolean howling = meterBuf[5] > 0.5f;
