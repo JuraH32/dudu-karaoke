@@ -93,11 +93,11 @@ struct DcBlocker {
 // out-of-band music energy (<220 Hz bass/kick + >4800 Hz cymbals/hats) so Spotify bleed stays muted
 // even when digital mic gain is boosted high (+18..+24 dB).
 struct NoiseGate {
-    float openThr = dbToLin(-24.0);
-    float closeThr = dbToLin(-29.5);
+    float openThr = dbToLin(-28.0);
+    float closeThr = dbToLin(-36.0);
     float floorGain = dbToLin(-60.0);
-    float adaptiveMarginLin = dbToLin(10.5); // voice must exceed tracked music floor by +10.5 dB
-    float bandRatioMin = 1.05f;              // vocal mid-band must clearly exceed out-of-band music energy
+    float adaptiveMarginLin = dbToLin(8.0);  // voice must exceed tracked music floor by +8.0 dB to open
+    float bandRatioMin = 0.60f;              // reject pure sub-bass (<110Hz) / cymbal (>5.5kHz) bleed without cutting chest voice
     float atk = 0.f, rel = 0.f, gOpen = 0.f, gClose = 0.f;
     float floorRise = 0.f, floorRiseOpen = 0.f, floorFall = 0.f, outAtk = 0.f, outRel = 0.f;
     float env = 0.f, floorEnv = 0.f, outEnv = 0.f, g = 0.f;
@@ -109,21 +109,21 @@ struct NoiseGate {
 
     void prepare(double fs) {
         atk = coefForMs(1.5, fs);
-        rel = coefForMs(55.0, fs);
+        rel = coefForMs(85.0, fs);
         gOpen = coefForMs(1.5, fs);
-        gClose = coefForMs(65.0, fs);
-        floorRise = coefForMs(700.0, fs);
-        floorRiseOpen = coefForMs(1600.0, fs);
-        floorFall = coefForMs(120.0, fs);
+        gClose = coefForMs(95.0, fs);
+        floorRise = coefForMs(600.0, fs);
+        floorRiseOpen = coefForMs(1800.0, fs); // settles on steady music without chopping held vocal phrases
+        floorFall = coefForMs(150.0, fs);
         outAtk = coefForMs(10.0, fs);
         outRel = coefForMs(160.0, fs);
-        holdSamples = int(0.11 * fs);
-        scHp.highpass(fs, 350.0);
-        scLp.lowpass(fs, 3200.0);
-        lowLp.lowpass(fs, 220.0);
-        highHp.highpass(fs, 4800.0);
+        holdSamples = int(0.24 * fs);
+        scHp.highpass(fs, 280.0);
+        scLp.lowpass(fs, 3500.0);
+        lowLp.lowpass(fs, 110.0);   // true car sub/kick bass only (keeps 120-280 Hz chest voice safe!)
+        highHp.highpass(fs, 5500.0);
         env = 0.f;
-        floorEnv = openThr * 0.5f;
+        floorEnv = openThr * 0.4f;
         outEnv = 0.f;
         g = floorGain;
         holdLeft = 0;
@@ -132,7 +132,7 @@ struct NoiseGate {
 
     void setThresholdDb(float db) {
         openThr = dbToLin(db);
-        closeThr = dbToLin(db - 5.5);
+        closeThr = dbToLin(db - 8.0);
     }
 
     inline float process(float x) {
@@ -164,7 +164,7 @@ struct NoiseGate {
             const float adaptOpen = floorEnv * adaptiveMarginLin;
             if (adaptOpen > effOpen) {
                 effOpen = adaptOpen;
-                effClose = adaptOpen * dbToLin(-5.5);
+                effClose = adaptOpen * dbToLin(-5.0); // stays +3 dB above tracked music floor so steady music closes cleanly
             }
             spectralOk = (env >= outEnv * bandRatioMin);
         }
@@ -172,7 +172,7 @@ struct NoiseGate {
         if (env > effOpen && spectralOk) {
             open = true;
             holdLeft = holdSamples;
-        } else if (env < effClose || (!spectralOk && env < effOpen * 1.4f)) {
+        } else if (env < effClose) {
             if (holdLeft > 0) --holdLeft;
             else open = false;
         } else if (open) {
@@ -336,11 +336,11 @@ struct Reverb {
 struct HowlGuard {
     float rmsCoef = 0.f, slowCoef = 0.f, pkRel = 0.f;
     float ms2 = 0.f, slow2 = 0.f, pk = 0.f;
-    float rmsFloorLin = dbToLin(-32.0);
-    float runFloorLin = dbToLin(-14.0);
-    float duckLin = dbToLin(-18.0);
-    float cfRatioNormal = dbToLin(5.0);      // 10^(5/20) = 1.778
-    float cfRatioMusic = dbToLin(4.5);       // 10^(4.5/20) = 1.679
+    float rmsFloorLin = dbToLin(-24.0);
+    float runFloorLin = dbToLin(-10.0);
+    float duckLin = dbToLin(-12.0);
+    float cfRatioNormal = dbToLin(4.2);      // 10^(4.2/20) = 1.622
+    float cfRatioMusic = dbToLin(3.6);       // 10^(3.6/20) = 1.514 (pure feedback sine only, never sung vowels!)
     int susHowl = 0, susRun = 0;
     int howlN = 0, runN = 0, cfRunN = 0;
     bool howling = false;
@@ -353,9 +353,9 @@ struct HowlGuard {
         rmsCoef = coefForMs(10.0, fs);
         slowCoef = coefForMs(2000.0, fs);
         pkRel = coefForMs(50.0, fs);
-        howlN = int(0.09 * fs);
-        runN = int(0.20 * fs);
-        cfRunN = int(0.35 * fs);
+        howlN = int(0.25 * fs);
+        runN = int(0.30 * fs);
+        cfRunN = int(0.60 * fs);
         duckCoef = coefForMs(20.0, fs);
         ms2 = slow2 = pk = 0.f;
         susHowl = susRun = 0;

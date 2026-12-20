@@ -194,26 +194,30 @@ int main() {
                        + 0.05 * std::sin(2 * M_PI * 900.0 * t)
                        + 0.06 * std::sin(2 * M_PI * 7000.0 * t));
         };
-        // Let ambient floor adapt to 2.5s of music bleed
+        // Let ambient floor adapt to 3.0s of music bleed, verify tail is muted
         float musicTailMax = 0.f;
-        for (int i = 0; i < 48000 * 2 + 24000; ++i) {
+        for (int i = 0; i < 48000 * 3; ++i) {
             float y = g.process(musicSample(i));
-            if (i > 48000 * 2) musicTailMax = std::max(musicTailMax, std::fabs(y));
+            if (i > 48000 * 2 + 38400) musicTailMax = std::max(musicTailMax, std::fabs(y));
         }
         assert(!g.open && musicTailMax < 0.002f);
 
-        // Layer close-miked vocal (+14 dB over music mid-band) for 0.4s -> must snap open
+        // Layer close-miked sustained vocal (+14 dB over music mid-band) for 1.5s -> must stay continuously open!
         float vocalPeak = 0.f;
-        for (int i = 0; i < 19200; ++i) {
+        int closedDuringVocal = 0;
+        for (int i = 0; i < 72000; ++i) {
             double t = i / 48000.0;
             float vox = float(0.28 * std::sin(2 * M_PI * 520.0 * t) + 0.14 * std::sin(2 * M_PI * 1560.0 * t));
             float y = g.process(musicSample(i) + vox);
-            if (i > 2400) vocalPeak = std::max(vocalPeak, std::fabs(y));
+            if (i > 2400) {
+                vocalPeak = std::max(vocalPeak, std::fabs(y));
+                if (!g.open) ++closedDuringVocal;
+            }
         }
-        assert(g.open && vocalPeak > 0.25f);
+        assert(g.open && closedDuringVocal == 0 && vocalPeak > 0.25f);
 
-        // Vocal stops -> must close back down within 0.35s
-        for (int i = 0; i < 16800; ++i) g.process(musicSample(i));
+        // Vocal stops -> must close back down within 0.5s
+        for (int i = 0; i < 24000; ++i) g.process(musicSample(i));
         assert(!g.open);
         std::printf("[Test 8] Adaptive music-reject gate OK (musicTailMax=%.5f vocalPeak=%.3f)\n",
                     musicTailMax, vocalPeak);
