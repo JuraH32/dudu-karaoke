@@ -1,4 +1,5 @@
 #include "engine_base.h"
+#include "vocal_remover.h"
 #include <jni.h>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,14 @@ kl::SharedEngineState gState;
 std::shared_ptr<kl::IAudioBackend> gBackend;
 vox::VocalChain gJavaVocalChain;
 std::atomic<bool> gUsingJavaVocal{false};
+
+// Live vocal remover for the separate 48 kHz replay path (VocalRemoverSession worker thread).
+// Never touched by any F1 / mic callback. gVrMutex serializes process() vs reset().
+std::mutex gVrMutex;
+vr::VocalRemover& vocalRemover() {
+    static vr::VocalRemover* inst = new vr::VocalRemover(); // allocated once, never freed
+    return *inst;
+}
 
 // Stops every AFS analysis thread (engine chain + Java-path chain). Control threads only.
 void stopAllAfs() {
@@ -424,6 +433,47 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeReattachUsbDriver(JNIEnv*
 JNIEXPORT jboolean JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeHasMMapApi(JNIEnv*, jclass) {
     return kl::AAudioTestingApi::get().isMMapUsed != nullptr ? JNI_TRUE : JNI_FALSE;
+}
+
+// ---------------- Live vocal remover (separate 48 kHz replay path; 0 ms on F1) ----------------
+
+JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeVocalRemoverReset(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(gVrMutex);
+    vocalRemover().reset();
+}
+
+JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeVocalRemoverSetPct(JNIEnv*, jclass, jfloat pct) {
+    vocalRemover().setPct(pct); // lock-free
+}
+
+JNIEXPORT jint JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeVocalRemoverProcess(
+    JNIEnv* env, jclass, jshortArray inStereo, jint inFrames, jshortArray outStereo) {
+    if (!inStereo || !outStereo || inFrames < 0) return 0;
+    const jsize inLen = env->GetArrayLength(inStereo);
+    const jsize outLen = env->GetArrayLength(outStereo);
+    const int frames = std::min<int>(inFrames, inLen / 2);
+    const int outCap = outLen / 2;
+    std::lock_guard<std::mutex> lock(gVrMutex);
+    auto* in = static_cast<jshort*>(env->GetPrimitiveArrayCritical(inStereo, nullptr));
+    if (!in) return 0;
+    auto* out = static_cast<jshort*>(env->GetPrimitiveArrayCritical(outStereo, nullptr));
+    if (!out) {
+        env->ReleasePrimitiveArrayCritical(inStereo, in, JNI_ABORT);
+        return 0;
+    }
+    const int n = vocalRemover().processInterleavedI16(
+        reinterpret_cast<const int16_t*>(in), frames, reinterpret_cast<int16_t*>(out), outCap);
+    env->ReleasePrimitiveArrayCritical(outStereo, out, 0);
+    env->ReleasePrimitiveArrayCritical(inStereo, in, JNI_ABORT);
+    return n;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeVocalRemoverIsMonoBypassed(JNIEnv*, jclass) {
+    return vocalRemover().isMonoBypassed() ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

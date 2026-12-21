@@ -30,6 +30,10 @@
         <package android:name="com.syu.ms" />
         <package android:name="com.syu.eq" />
         <package android:name="com.dudu.autoui" />
+        <!-- Live vocal removal: resolve the music players' UIDs (capture filter + AppOps mute) -->
+        <package android:name="com.spotify.music" />
+        <package android:name="com.google.android.youtube" />
+        <package android:name="com.google.android.apps.youtube.music" />
         <intent>
             <action android:name="com.syu.ms.sound" />
         </intent>

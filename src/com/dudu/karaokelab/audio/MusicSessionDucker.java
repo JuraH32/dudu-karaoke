@@ -28,6 +28,12 @@ import java.util.regex.Pattern;
  * Attaches a lightweight gain-only {@link DynamicsProcessing} effect directly to each active
  * STREAM_MUSIC audio session (never Session 0, never Karaoke Lab's own session), leaving
  * FastMixer F1 untouched at ~5-6 ms.
+ *
+ * Two extra exclusive states used by {@link VocalRemoverSession}:
+ *  - replay-exclusive: ordinary ducking is paused (released) because the vocal-removed replay
+ *    AudioTrack carries the music level itself;
+ *  - deep mute: fallback source mute (-90 dB) on the music sessions when AppOps PLAY_AUDIO
+ *    cannot be used. The effect handles die with our process, so there is nothing to recover.
  */
 public final class MusicSessionDucker {
     private static final String TAG = "DUDU_DUCK";
@@ -44,10 +50,19 @@ public final class MusicSessionDucker {
     private final Object lock = new Object();
     private final Set<Integer> knownSessions = new HashSet<>();
     private final Map<Integer, DynamicsProcessing> attached = new HashMap<>();
+    /** Sessions known to belong to the deep-mute target package (broadcast package or pidof match). */
+    private final Set<Integer> deepTargetSessions = new HashSet<>();
 
     private boolean registered = false;
     private volatile boolean active = false;
     private volatile float levelPct = 55f; // 10..100%
+    /** VocalRemoverSession owns the music level (ordinary ducking paused). */
+    private volatile boolean replayExclusive = false;
+    /** Fallback source mute for VocalRemoverSession when AppOps PLAY_AUDIO is unavailable. */
+    private volatile boolean deepMute = false;
+    /** Package whose sessions get the deep mute (null = every other app's music session). */
+    private volatile String deepMutePkg = null;
+    public static final float DEEP_MUTE_DB = -90f;
 
     private final BroadcastReceiver sessionReceiver = new BroadcastReceiver() {
         @Override
@@ -60,12 +75,15 @@ public final class MusicSessionDucker {
             if (AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION.equals(act)) {
                 synchronized (lock) {
                     knownSessions.add(sid);
-                    if (active) attachOrUpdateLocked(sid, pctToDb(levelPct));
+                    String target = deepMutePkg;
+                    if (target != null && target.equals(pkg)) deepTargetSessions.add(sid);
+                    applySessionLocked(sid);
                 }
                 Log.i(TAG, "Observed music session open: sid=" + sid + " pkg=" + pkg);
             } else if (AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION.equals(act)) {
                 synchronized (lock) {
                     knownSessions.remove(sid);
+                    deepTargetSessions.remove(sid);
                     releaseOneLocked(sid);
                 }
             }
@@ -86,6 +104,8 @@ public final class MusicSessionDucker {
     }
 
     public void unregister() {
+        deepMute = false;
+        replayExclusive = false;
         setActive(false, levelPct);
         if (registered) {
             try { appCtx.unregisterReceiver(sessionReceiver); } catch (Throwable ignored) {}
@@ -95,18 +115,91 @@ public final class MusicSessionDucker {
 
     public static float pctToDb(float pct) {
         float clamped = Math.max(0f, Math.min(100f, pct));
-        // 100% -> 0.0 dB, 60% -> -10.0 dB, 20% -> -20.0 dB, 0% -> -30.0 dB
+        // 100% -> 0.0 dB, 60% -> -10.0 dB, 20% -> -20.0 dB, 10% (slider min) -> -22.5 dB, 0% -> -25.0 dB
         return (clamped - 100f) * 0.25f;
+    }
+
+    private boolean ordinaryDuckOn() {
+        return active && !replayExclusive;
+    }
+
+    /** Ordinary ducking or deep mute currently wants effects attached to music sessions. */
+    private boolean wantsEffects() {
+        return deepMute || ordinaryDuckOn();
+    }
+
+    private boolean isDeepTargetLocked(int sid) {
+        return deepMute && (deepMutePkg == null || deepTargetSessions.contains(sid));
+    }
+
+    /** Applies the right state to one session: deep mute, ordinary duck, or no effect. */
+    private void applySessionLocked(int sid) {
+        if (isDeepTargetLocked(sid)) attachOrUpdateLocked(sid, DEEP_MUTE_DB);
+        else if (ordinaryDuckOn()) attachOrUpdateLocked(sid, pctToDb(levelPct));
+        else releaseOneLocked(sid);
+    }
+
+    public boolean isDeepMuted() { return deepMute; }
+    public boolean isReplayExclusive() { return replayExclusive; }
+
+    /**
+     * Fallback source mute (-90 dB DynamicsProcessing) used by {@link VocalRemoverSession} when AppOps
+     * PLAY_AUDIO is not available. Only the sessions of {@code targetPkg} are muted (identified by the
+     * effect-control broadcast package or by {@code pidof}); null targets every other app's music
+     * session. Thread-safe.
+     */
+    public void setDeepMute(boolean mute, String targetPkg) {
+        if (mute && deepMute && (targetPkg == null ? deepMutePkg == null : targetPkg.equals(deepMutePkg))) {
+            discoverAndApplyAsync();
+            return;
+        }
+        if (!mute && !deepMute) return;
+        synchronized (lock) {
+            deepMute = mute;
+            deepMutePkg = mute ? targetPkg : null;
+            deepTargetSessions.clear();
+        }
+        Log.i(TAG, "Deep mute " + (mute ? "ON (-90 dB) for " + (targetPkg == null ? "all music sessions" : targetPkg) : "OFF"));
+        reapply();
+    }
+
+    public void setDeepMute(boolean mute) {
+        setDeepMute(mute, mute ? deepMutePkg : null);
+    }
+
+    /**
+     * Pauses ordinary ducking while the vocal-removal replay owns the music level (its AudioTrack
+     * applies the Music slider directly). On release the prior ordinary duck is re-applied.
+     */
+    public void setReplayExclusive(boolean exclusive) {
+        if (replayExclusive == exclusive) return;
+        replayExclusive = exclusive;
+        Log.i(TAG, "Replay-exclusive " + (exclusive ? "ON (ordinary ducking paused)" : "OFF"));
+        reapply();
+    }
+
+    /** Re-scans music sessions (new Spotify session after a track change, etc.). */
+    public void refresh() {
+        if (wantsEffects()) discoverAndApplyAsync();
+    }
+
+    private void reapply() {
+        synchronized (lock) {
+            for (int sid : knownSessions) applySessionLocked(sid);
+            // Drop effects on sessions we no longer track.
+            for (Integer sid : new HashSet<>(attached.keySet())) {
+                if (!knownSessions.contains(sid)) releaseOneLocked(sid);
+            }
+        }
+        if (wantsEffects()) discoverAndApplyAsync();
+        else Log.i(TAG, "Music ducking OFF (all DynamicsProcessing effects released)");
     }
 
     public void setLevelPct(float pct) {
         this.levelPct = Math.max(0f, Math.min(100f, pct));
-        if (!active) return;
-        final float db = pctToDb(this.levelPct);
+        if (!ordinaryDuckOn()) return;
         synchronized (lock) {
-            for (int sid : knownSessions) {
-                attachOrUpdateLocked(sid, db);
-            }
+            for (int sid : knownSessions) applySessionLocked(sid);
         }
         // Also refresh active sessions asynchronously in case Spotify started a new track/session
         discoverAndApplyAsync();
@@ -115,47 +208,45 @@ public final class MusicSessionDucker {
     public void setActive(boolean on, float pct) {
         this.levelPct = Math.max(0f, Math.min(100f, pct));
         this.active = on;
-        if (on) {
-            final float db = pctToDb(this.levelPct);
-            synchronized (lock) {
-                for (int sid : knownSessions) {
-                    attachOrUpdateLocked(sid, db);
-                }
-            }
-            discoverAndApplyAsync();
-        } else {
-            synchronized (lock) {
-                for (DynamicsProcessing dp : attached.values()) {
-                    try {
-                        dp.setInputGainAllChannelsTo(0f);
-                        dp.setEnabled(false);
-                        dp.release();
-                    } catch (Throwable ignored) {}
-                }
-                attached.clear();
-            }
-            Log.i(TAG, "Music ducking OFF (all DynamicsProcessing effects released)");
-        }
+        reapply();
     }
 
     private void discoverAndApplyAsync() {
         io.execute(() -> {
-            if (!active) return;
-            Set<Integer> discovered = queryMusicSessionsViaLocalAdb();
-            if (discovered.isEmpty() || !active) return;
-            final float db = pctToDb(levelPct);
+            if (!wantsEffects()) return;
+            Map<Integer, Integer> discovered = queryMusicSessionsViaLocalAdb(); // sid -> client pid
+            if (discovered.isEmpty() || !wantsEffects()) return;
+            final String target = deepMutePkg;
+            Set<Integer> targetPids = (deepMute && target != null) ? pidsOf(target) : new HashSet<Integer>();
             synchronized (lock) {
-                if (!active) return;
-                for (int sid : discovered) {
+                if (!wantsEffects()) return;
+                for (Map.Entry<Integer, Integer> e : discovered.entrySet()) {
+                    int sid = e.getKey();
                     knownSessions.add(sid);
-                    attachOrUpdateLocked(sid, db);
+                    if (deepMute && target != null && target.equals(deepMutePkg) && targetPids.contains(e.getValue())) {
+                        deepTargetSessions.add(sid);
+                    }
+                    applySessionLocked(sid);
                 }
             }
         });
     }
 
-    private Set<Integer> queryMusicSessionsViaLocalAdb() {
+    private static Set<Integer> pidsOf(String pkg) {
         Set<Integer> out = new HashSet<>();
+        try {
+            String r = LocalAdbClient.runShell("pidof " + pkg);
+            for (String tok : r.trim().split("\\s+")) {
+                if (tok.matches("\\d+")) out.add(Integer.parseInt(tok));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "pidof " + pkg + " failed: " + t.getMessage());
+        }
+        return out;
+    }
+
+    private Map<Integer, Integer> queryMusicSessionsViaLocalAdb() {
+        Map<Integer, Integer> out = new HashMap<>();
         int myPid = Process.myPid();
         try {
             // Works as uid=2000 shell (no root needed for dumpsys media.audio_flinger)
@@ -167,11 +258,11 @@ public final class MusicSessionDucker {
                 int st = Integer.parseInt(m.group(3));
                 // Only attach to STREAM_MUSIC (3) tracks belonging to other apps (Spotify, YouTube, etc.)
                 if (st == 3 && sid > 0 && pid != myPid) {
-                    out.add(sid);
+                    out.put(sid, pid);
                 }
             }
             if (!out.isEmpty()) {
-                Log.i(TAG, "Discovered STREAM_MUSIC sessions via local ADB: " + out);
+                Log.i(TAG, "Discovered STREAM_MUSIC sessions via local ADB: " + out.keySet());
             }
         } catch (Throwable t) {
             Log.w(TAG, "Session discovery via local ADB skipped: " + t.getMessage());

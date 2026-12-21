@@ -45,6 +45,7 @@ import com.dudu.karaokelab.audio.MusicSessionDucker;
 import com.dudu.karaokelab.audio.NativeAudioEngine;
 import com.dudu.karaokelab.audio.PlaybackCaptureBridge;
 import com.dudu.karaokelab.audio.SweepRunner;
+import com.dudu.karaokelab.audio.VocalRemoverSession;
 import com.dudu.karaokelab.diag.AudioDiagnostics;
 import com.dudu.karaokelab.dsp.DspSnapshot;
 import com.dudu.karaokelab.dsp.SyuDspClient;
@@ -68,6 +69,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private static final String TAG = "KaraokeLabUI";
     private static final int REQ_PERMISSIONS = 42;
     private static final int REQ_MEDIA_PROJECTION = 43;
+    private static final int REQ_VR_PROJECTION = 44;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
@@ -182,6 +184,19 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private PlaybackCaptureBridge musicBridge;
     private boolean musicCaptureStarting = false;
     private long lastMusicUiNs = 0;
+    // Live vocal removal (separate 48 kHz replay path; never touches the F1 mic path)
+    private VocalRemoverSession vocalRemover;
+    private float vocalRemovalPct = 0f; // 0 = OFF
+    private boolean vrProjectionPending = false;
+    private SeekBar simpleVrSb;
+    private TextView simpleVrStatusTv;
+    private TextView vrDiagTv;
+    private long lastVrUiNs = 0;
+    private final Runnable vrStopDebounce = () -> {
+        if (vocalRemovalPct <= 0f && vocalRemover != null && vocalRemover.isRunning()) {
+            vocalRemover.stop("slider 0%");
+        }
+    };
     private volatile boolean fastMixerWatcherActive = false;
     private VuMeterView vuMeterView;
     private TextView liveGateHowlTv;
@@ -304,11 +319,30 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         musicBridge = new PlaybackCaptureBridge(this);
         musicBridge.setListener((running, reason) -> {
             if (!running) {
-                KaraokeService.stopProjection(this);
+                if (!isVocalRemovalProjectionBusy()) KaraokeService.stopProjection(this);
                 if (!isFinishing()) toast("Music capture stopped: " + reason);
             }
             updateMusicCaptureUi();
         });
+        // Never leave Spotify / YouTube muted after a crash: restore any journaled AppOps mute first.
+        VocalRemoverSession.recoverPendingMuteRestoreAsync(this);
+        if (musicDucker == null) {
+            musicDucker = new MusicSessionDucker(this);
+            musicDucker.register();
+        }
+        vocalRemover = VocalRemoverSession.get(this);
+        vocalRemover.setDucker(musicDucker);
+        vocalRemover.setListener((running, status) -> {
+            if (!running) {
+                mainHandler.removeCallbacks(vrStopDebounce);
+                if (!vrProjectionPending && (musicBridge == null || !musicBridge.isRunning())) {
+                    KaraokeService.stopProjection(this);
+                }
+                if (status.startsWith("ERROR") && !isFinishing()) toast("Vocal Removal " + status);
+            }
+            updateVocalRemovalUi();
+        });
+        if (vocalRemover.isRunning()) vocalRemovalPct = vocalRemover.getPct(); // activity re-created
 
         // Read native AudioManager rate & burst so OpenSL & AAudio match HAL period!
         AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -579,6 +613,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         KaraokeService.setActionListener(null);
         KaraokeService.syncKaraokeState(false); // overlay (if enabled) stays alive; a tap relaunches the app
         if (musicBridge != null) musicBridge.stop("activity destroyed");
+        mainHandler.removeCallbacks(vrStopDebounce);
+        if (vocalRemover != null) {
+            vocalRemover.setListener(null);
+            vocalRemover.stop("activity destroyed"); // fades replay out + restores Spotify (AppOps journal)
+        }
         KaraokeService.stopProjection(this);
         KaraokeService.stop(this);
         if (sweepRunner != null) sweepRunner.cancel();
@@ -847,6 +886,16 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         simpleMusicSb = (SeekBar) musRow.getTag();
         right.addView(musRow);
 
+        // Live Vocal Removal (separate 48 kHz replay of Spotify/YouTube; 0 ms added to the mic path)
+        LinearLayout vrRow = UiKit.sliderRow(this, "Vocal Removal", 0f, 100f, 5f, vocalRemovalPct, "%", v -> {
+            if (!syncingSliders) onVocalRemovalSlider(v);
+        });
+        simpleVrSb = (SeekBar) vrRow.getTag();
+        simpleVrStatusTv = UiKit.mono(this, "OFF", 13, UiKit.SUBTEXT);
+        simpleVrStatusTv.setPadding(UiKit.dp(this, 6), 0, UiKit.dp(this, 10), 0);
+        ((LinearLayout) vrRow.getChildAt(0)).addView(simpleVrStatusTv, 1); // right next to the label
+        right.addView(vrRow);
+
         LinearLayout echoRow = UiKit.sliderRow(this, "Echo / Reverb", 0f, 60f, 2f, reverbWet * 100f, "%", v -> {
             if (!syncingSliders) {
                 reverbWet = v / 100f;
@@ -1098,6 +1147,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         spotifyLevelPct = v;
         getSharedPreferences(LowLatencyHalEnabler.PREFS, MODE_PRIVATE)
             .edit().putFloat("spotify_level_pct", v).apply();
+        // Vocal Removal ON: the replay AudioTrack carries the music level (ducker is paused, but keeps the
+        // value for when removal stops). OFF: ordinary per-session DynamicsProcessing ducking.
+        if (vocalRemover != null) vocalRemover.setMusicLevelPct(v);
         if (musicDucker != null) musicDucker.setLevelPct(v);
     }
 
@@ -1957,6 +2009,24 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         addWithGap(halRow, halRestoreBtn, 6);
         root.addView(halRow);
 
+        // Live vocal removal safety: 1-tap force-unmute of Spotify / YouTube (AppOps PLAY_AUDIO allow)
+        LinearLayout vrDiagRow = new LinearLayout(this);
+        vrDiagRow.setOrientation(LinearLayout.HORIZONTAL);
+        vrDiagRow.setGravity(Gravity.CENTER_VERTICAL);
+        vrDiagRow.setBackground(UiKit.roundedBg(this, UiKit.PANEL, UiKit.BORDER, 8));
+        vrDiagRow.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 6), UiKit.dp(this, 10), UiKit.dp(this, 6));
+        LinearLayout.LayoutParams vrlp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        vrlp.topMargin = UiKit.dp(this, 6);
+        vrDiagRow.setLayoutParams(vrlp);
+        vrDiagTv = UiKit.mono(this, "Vocal Removal: OFF", 12, UiKit.SUBTEXT);
+        vrDiagTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button vrRestoreBtn = UiKit.pillButton(this, "Restore Spotify Audio (AppOps)", UiKit.PANEL_ALT, UiKit.AMBER);
+        vrRestoreBtn.setOnClickListener(v -> forceRestoreMusicAudio());
+        vrDiagRow.addView(vrDiagTv);
+        addWithGap(vrDiagRow, vrRestoreBtn, 10);
+        root.addView(vrDiagRow);
+
         // E-2: Built-in FYT BusKtv FM-Karaoke Mode (switches AK7739 to FM IN1 + TwII2s Android mix!)
         LinearLayout fmRow = new LinearLayout(this);
         fmRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2111,6 +2181,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void triggerPanicMute() {
         karaokeOn = false;
         NativeAudioEngine.nativePanicMute();
+        setVocalRemovalSliderSilently(0f);
+        vrProjectionPending = false;
+        if (vocalRemover != null) vocalRemover.stop("panic mute"); // also restores Spotify's own playback
         javaEngine.setKaraokeEnabled(false);
         applySpotifyDuck(false);
         if (carMode != null && carMode.isActive()) {
@@ -2820,6 +2893,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     // ==================== METERS, AUTO-RECOVERY & DIAGNOSTICS ====================
 
     private void updateLiveMeters() {
+        if (vocalRemover != null && vocalRemover.isRunning() && System.nanoTime() - lastVrUiNs > 500_000_000L) {
+            lastVrUiNs = System.nanoTime();
+            updateVocalRemovalUi();
+        }
         if (musicBridge != null && musicBridge.isRunning() && System.nanoTime() - lastMusicUiNs > 250_000_000L) {
             lastMusicUiNs = System.nanoTime();
             updateMusicCaptureUi();
@@ -2862,6 +2939,168 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         }
     }
 
+    // ==================== LIVE VOCAL REMOVAL (capture -> native STFT center-cut -> 48 kHz replay) ====================
+
+    /** True while the vocal remover holds (or is about to hold) the MediaProjection foreground type. */
+    private boolean isVocalRemovalProjectionBusy() {
+        return vrProjectionPending || (vocalRemover != null && vocalRemover.isRunning());
+    }
+
+    private void setVocalRemovalSliderSilently(float pct) {
+        vocalRemovalPct = pct;
+        mainHandler.removeCallbacks(vrStopDebounce);
+        boolean prev = syncingSliders;
+        syncingSliders = true;
+        try {
+            setSliderVal(simpleVrSb, 0f, 5f, pct);
+        } finally {
+            syncingSliders = prev;
+        }
+        updateVocalRemovalUi();
+    }
+
+    private void onVocalRemovalSlider(float v) {
+        vocalRemovalPct = v;
+        mainHandler.removeCallbacks(vrStopDebounce);
+        if (vocalRemover == null) return;
+        vocalRemover.setPct(v);
+        if (v <= 0f) {
+            // Native output is already the exact original at 0 %; stop (and un-mute Spotify) once the
+            // slider rests at 0 so a quick drag through 0 does not toggle routing.
+            if (vocalRemover.isRunning()) mainHandler.postDelayed(vrStopDebounce, 600);
+        } else if (!vocalRemover.isRunning() && !vrProjectionPending) {
+            requestVocalRemovalProjection();
+        }
+        updateVocalRemovalUi();
+    }
+
+    private void requestVocalRemovalProjection() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            toast("Vocal Removal needs the microphone/recording permission");
+            ensurePermissions();
+            setVocalRemovalSliderSilently(0f);
+            return;
+        }
+        if (musicBridge != null && (musicBridge.isRunning() || musicCaptureStarting)) {
+            musicBridge.stop("vocal removal");
+            toast("E3 Music Capture stopped (Vocal Removal uses the capture)");
+        }
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (mpm == null) {
+            toast("MediaProjection not available");
+            setVocalRemovalSliderSilently(0f);
+            return;
+        }
+        try {
+            vrProjectionPending = true;
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_VR_PROJECTION);
+        } catch (Exception e) {
+            vrProjectionPending = false;
+            toast("Cannot request capture: " + e.getMessage());
+            setVocalRemovalSliderSilently(0f);
+        }
+        updateVocalRemovalUi();
+    }
+
+    private void onVocalRemovalProjectionResult(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null) {
+            vrProjectionPending = false;
+            toast("Vocal Removal needs the audio-capture permission");
+            setVocalRemovalSliderSilently(0f);
+            return;
+        }
+        if (vocalRemovalPct <= 0f) { // slider went back to 0 while the consent dialog was up
+            vrProjectionPending = false;
+            updateVocalRemovalUi();
+            return;
+        }
+        // Android requires a foreground service of type mediaProjection BEFORE getMediaProjection().
+        KaraokeService.startForProjection(this, activeConfig.shortSummary());
+        final long deadline = System.currentTimeMillis() + 3000;
+        final Intent resultData = new Intent(data);
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (!vrProjectionPending) return; // cancelled (panic / E3 / destroy)
+                if (!KaraokeService.isProjectionForeground()) {
+                    if (System.currentTimeMillis() < deadline) {
+                        mainHandler.postDelayed(this, 50);
+                        return;
+                    }
+                    vrProjectionPending = false;
+                    if (musicBridge == null || !musicBridge.isRunning()) KaraokeService.stopProjection(MainActivity.this);
+                    toast("Vocal Removal: projection service did not start");
+                    setVocalRemovalSliderSilently(0f);
+                    return;
+                }
+                startVocalRemoval(resultCode, resultData);
+            }
+        });
+    }
+
+    private void startVocalRemoval(int resultCode, Intent data) {
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        MediaProjection mp = null;
+        try {
+            if (mpm != null) mp = mpm.getMediaProjection(resultCode, data);
+        } catch (Exception e) {
+            Log.e("DUDU_VR", "getMediaProjection failed (projection FGS=" + KaraokeService.isProjectionForeground() + ")", e);
+        }
+        boolean ok = mp != null && vocalRemover.start(mp, vocalRemovalPct, spotifyLevelPct);
+        vrProjectionPending = false;
+        if (!ok) {
+            if (musicBridge == null || !musicBridge.isRunning()) KaraokeService.stopProjection(this);
+            toast("Vocal Removal failed: " + (mp == null ? "no MediaProjection" : vocalRemover.getStatus()));
+            setVocalRemovalSliderSilently(0f);
+        }
+        updateVocalRemovalUi();
+    }
+
+    private void updateVocalRemovalUi() {
+        String st = vocalRemover != null ? vocalRemover.getStatus() : "OFF";
+        if (vrDiagTv != null) {
+            vrDiagTv.setText("Vocal Removal: " + (vocalRemover != null ? vocalRemover.statusSummary() : "OFF")
+                + (VocalRemoverSession.hasPendingMuteRestore(this)
+                    ? "  · journal: " + VocalRemoverSession.getPendingMutedPackage(this) + " muted" : ""));
+        }
+        if (simpleVrStatusTv == null) return;
+        String txt;
+        int col;
+        if (vrProjectionPending) {
+            txt = "ALLOW CAPTURE…";
+            col = UiKit.AMBER;
+        } else if (st.startsWith("ACTIVE")) {
+            txt = "ACTIVE · " + Math.round(vocalRemover.getPct()) + "%";
+            col = UiKit.GREEN;
+        } else if (st.startsWith("MONO")) {
+            txt = "MONO BYPASS";
+            col = UiKit.AMBER;
+        } else if (st.startsWith("WAITING")) {
+            txt = "WAITING FOR MUSIC…";
+            col = UiKit.AMBER;
+        } else if (st.startsWith("MUTING")) {
+            txt = "STARTING…";
+            col = UiKit.AMBER;
+        } else if (st.startsWith("ERROR") && vocalRemovalPct > 0f) {
+            txt = "ERROR";
+            col = UiKit.RED;
+        } else {
+            txt = "OFF";
+            col = UiKit.SUBTEXT;
+        }
+        simpleVrStatusTv.setText(txt);
+        simpleVrStatusTv.setTextColor(col);
+    }
+
+    private void forceRestoreMusicAudio() {
+        setVocalRemovalSliderSilently(0f);
+        vrProjectionPending = false;
+        toast("Restoring Spotify / YouTube audio...");
+        VocalRemoverSession.forceRestoreAllAsync(this, (ok, msg) -> {
+            toast((ok ? "Music audio restored: " : "Restore incomplete: ") + msg);
+            updateVocalRemovalUi();
+        });
+    }
+
     // ==================== E3 MUSIC CAPTURE (AudioPlaybackCapture -> USB OUT / DUDU7 AUX) ====================
 
     private void onMusicCaptureClicked() {
@@ -2869,6 +3108,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (musicBridge.isRunning()) {
             musicBridge.stop("user");
             return;
+        }
+        if (vocalRemover != null && (vocalRemover.isRunning() || vrProjectionPending)) {
+            setVocalRemovalSliderSilently(0f);
+            vrProjectionPending = false;
+            vocalRemover.stop("E3 music capture");
+            toast("Vocal Removal turned OFF (E3 Music Capture uses the same capture)");
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ensurePermissions();
@@ -2889,6 +3134,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_VR_PROJECTION) {
+            onVocalRemovalProjectionResult(resultCode, data);
+            return;
+        }
         if (requestCode != REQ_MEDIA_PROJECTION) return;
         if (resultCode != RESULT_OK || data == null) {
             toast("Music capture permission denied");

@@ -106,4 +106,18 @@ public class NativeAudioEngine {
     public static native String nativeRunDigitalSelfTest();
     public static native int nativeReattachUsbDriver(int fd, int ifaceNum);
     public static native boolean nativeHasMMapApi();
+    // ---------------- Live vocal remover (separate 48 kHz replay path; 0 ms added to F1) ----------------
+
+    /** Clears all STFT / mask / mono-guard state (keeps the slider position). */
+    public static native void nativeVocalRemoverReset();
+    /** Removal amount 0..100 % (0 = exact delayed original; lock-free, any thread). */
+    public static native void nativeVocalRemoverSetPct(float pct);
+    /**
+     * Processes interleaved 48 kHz stereo PCM16. Accepts any chunk size (e.g. 480 frames); output lags
+     * the input by 1536 frames (+ hop accumulation). outStereo should hold >= inFrames + 512 frames.
+     * @return number of stereo frames written to outStereo
+     */
+    public static native int nativeVocalRemoverProcess(short[] inStereo, int inFrames, short[] outStereo);
+    /** True while the mono safeguard bypasses removal (source is effectively mono). */
+    public static native boolean nativeVocalRemoverIsMonoBypassed();
 }

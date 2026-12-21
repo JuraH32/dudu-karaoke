@@ -2,10 +2,13 @@
 #include "../cpp/latency_dsp.h"
 #include "../cpp/vocal_dsp.h"
 #include "../cpp/engine_base.h"
+#include "../cpp/vocal_remover.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <chrono>
+#include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -407,6 +410,142 @@ int main() {
         }
         std::printf("[Test 10d] VocalChain AFS: %s\n", kl::SharedEngineState::afsStatusString(vc10.afs, true).c_str());
         assert(vc10.afs.activeNotchCount() == 1 && vc10.notch.liveCount == 1);
+    }
+
+    // 11. Real-time STFT center-cut vocal remover (separate 48 kHz replay path, never F1).
+    {
+        using vr::VocalRemover;
+        const double fs = 48000.0;
+        const int lat = VocalRemover::kLatencyFrames;
+        // Runs interleaved int16 input through the remover in (possibly varying) chunk sizes.
+        auto runChunks = [](VocalRemover& v, const std::vector<int16_t>& in, const std::vector<int>& chunks) {
+            const int frames = int(in.size() / 2);
+            std::vector<int16_t> out;
+            out.reserve(in.size());
+            std::vector<int16_t> buf(size_t(8192 + VocalRemover::kH) * 2);
+            int pos = 0, ci = 0;
+            while (pos < frames) {
+                const int n = std::min(frames - pos, chunks[size_t(ci++ % int(chunks.size()))]);
+                const int got = v.processInterleavedI16(in.data() + size_t(pos) * 2, n, buf.data(), int(buf.size() / 2));
+                out.insert(out.end(), buf.begin(), buf.begin() + size_t(got) * 2);
+                pos += n;
+            }
+            return out;
+        };
+        auto chan = [](const std::vector<int16_t>& x, int c, size_t from, size_t to) {
+            std::vector<float> y;
+            for (size_t i = from; i < to && 2 * i + 1 < x.size(); ++i) y.push_back(float(x[2 * i + size_t(c)]) / 32768.f);
+            return y;
+        };
+        auto toI16 = [](double v) { return int16_t(std::lrint(std::max(-32768.0, std::min(32767.0, v * 32768.0)))); };
+
+        // 11a. WOLA unity + exact 0 % bypass (delayed original, bit-exact, chunk-size invariant).
+        const double wolaErr = VocalRemover::wolaUnityMaxError();
+        std::mt19937 rng(1234);
+        std::normal_distribution<double> gn(0.0, 0.15);
+        const int nA = 48000 * 2;
+        std::vector<int16_t> xa(size_t(nA) * 2);
+        for (int i = 0; i < nA; ++i) {
+            const double t = i / fs;
+            xa[size_t(2 * i)] = toI16(0.3 * std::sin(2 * M_PI * 440 * t) + gn(rng));
+            xa[size_t(2 * i + 1)] = toI16(0.3 * std::sin(2 * M_PI * 440 * t + 0.4) + gn(rng));
+        }
+        auto vA = std::make_unique<VocalRemover>();
+        vA->setPct(0.f);
+        vA->reset();
+        auto ya = runChunks(*vA, xa, {480, 317, 1, 1024, 2000, 480});
+        const int outA = int(ya.size() / 2);
+        long long mism = 0;
+        for (int i = 0; i < outA; ++i)
+            if (ya[size_t(2 * i)] != xa[size_t(2 * i)] || ya[size_t(2 * i + 1)] != xa[size_t(2 * i + 1)]) ++mism;
+        // Chunk-size invariance at 100 %: 480-frame reads vs odd-sized reads give identical output.
+        auto vB = std::make_unique<VocalRemover>();
+        auto vC = std::make_unique<VocalRemover>();
+        vB->setPct(100.f); vB->reset();
+        vC->setPct(100.f); vC->reset();
+        auto yb = runChunks(*vB, xa, {480});
+        auto yc = runChunks(*vC, xa, {317, 29, 1500});
+        const bool chunkInv = (yb == yc) && !yb.empty();
+        std::printf("[Test 11a] VocalRemover WOLA unity err=%.2e | 0%% bypass: %d frames out (lat %d), mismatches=%lld | chunk-invariant=%d\n",
+                    wolaErr, outA, lat, mism, int(chunkInv));
+        assert(wolaErr < 1e-12);
+        assert(outA >= nA - lat - VocalRemover::kH && outA <= nA - lat && mism == 0);
+        assert(chunkInv);
+
+        // 11b. Dry centered vocal (1 kHz) + centered bass (100 Hz) + L-only 600 Hz + R-only 1800 Hz @ 100 %.
+        const int nB = 48000 * 4;
+        std::vector<int16_t> xb(size_t(nB) * 2);
+        for (int i = 0; i < nB; ++i) {
+            const double t = i / fs;
+            const double vocal = 0.20 * std::sin(2 * M_PI * 1000 * t);
+            const double bass = 0.20 * std::sin(2 * M_PI * 100 * t);
+            const double gl = 0.15 * std::sin(2 * M_PI * 600 * t);
+            const double gr = 0.15 * std::sin(2 * M_PI * 1800 * t);
+            xb[size_t(2 * i)] = toI16(vocal + bass + gl);
+            xb[size_t(2 * i + 1)] = toI16(vocal + bass + gr);
+        }
+        auto vD = std::make_unique<VocalRemover>();
+        vD->setPct(100.f);
+        vD->reset();
+        auto yd = runChunks(*vD, xb, {480});
+        const size_t m0 = size_t(48000 * 2), m1 = m0 + 48000; // measure 2..3 s (output timeline == input timeline)
+        auto inL = chan(xb, 0, m0, m1), inR = chan(xb, 1, m0, m1);
+        auto outL = chan(yd, 0, m0, m1), outR = chan(yd, 1, m0, m1);
+        assert(outL.size() == inL.size());
+        const double vocL = dtftDb(outL, 1000, fs) - dtftDb(inL, 1000, fs);
+        const double vocR = dtftDb(outR, 1000, fs) - dtftDb(inR, 1000, fs);
+        const double bassL = dtftDb(outL, 100, fs) - dtftDb(inL, 100, fs);
+        const double bassR = dtftDb(outR, 100, fs) - dtftDb(inR, 100, fs);
+        const double g600 = dtftDb(outL, 600, fs) - dtftDb(inL, 600, fs);
+        const double g1800 = dtftDb(outR, 1800, fs) - dtftDb(inR, 1800, fs);
+        std::printf("[Test 11b] Center 1 kHz vocal: L %.1f dB R %.1f dB | bass 100 Hz: L %+.2f R %+.2f dB | L-only 600 Hz %+.2f dB | R-only 1800 Hz %+.2f dB | mono=%d rho=%.2f\n",
+                    vocL, vocR, bassL, bassR, g600, g1800, int(vD->isMonoBypassed()), vD->monoRho());
+        assert(vocL <= -18.0 && vocR <= -18.0);
+        assert(std::fabs(bassL) <= 2.0 && std::fabs(bassR) <= 2.0);
+        assert(std::fabs(g600) <= 2.0 && std::fabs(g1800) <= 2.0);
+        assert(!vD->isMonoBypassed());
+
+        // 11c. Mono safeguard: pure mono (L == R) for 1.5 s -> bypass, output stays audible (dry).
+        auto monoSample = [](double t) {
+            return 0.15 * std::sin(2 * M_PI * 300 * t) + 0.15 * std::sin(2 * M_PI * 1000 * t) + 0.1 * std::sin(2 * M_PI * 2500 * t);
+        };
+        const int nM = int(48000 * 1.5);
+        std::vector<int16_t> xm(size_t(nM) * 2);
+        for (int i = 0; i < nM; ++i) xm[size_t(2 * i)] = xm[size_t(2 * i + 1)] = toI16(monoSample(i / fs));
+        auto vE = std::make_unique<VocalRemover>();
+        vE->setPct(100.f);
+        vE->reset();
+        auto ym = runChunks(*vE, xm, {480});
+        const bool monoBypass = vE->isMonoBypassed();
+        const size_t e0 = size_t(48000 * 0.7), e1 = ym.size() / 2;
+        const double lvl1k = dtftDb(chan(ym, 0, e0, e1), 1000, fs) - dtftDb(chan(xm, 0, e0, e1), 1000, fs);
+        // Stereo (2 s) -> mono (2.5 s): engaged removal must hand over to bypass and become audible again.
+        const int nS = 48000 * 2, nT = nS + 48000 * 5 / 2;
+        std::vector<int16_t> xt(size_t(nT) * 2);
+        for (int i = 0; i < nT; ++i) {
+            const double t = i / fs;
+            if (i < nS) {
+                xt[size_t(2 * i)] = toI16(0.2 * std::sin(2 * M_PI * 1000 * t) + 0.15 * std::sin(2 * M_PI * 600 * t));
+                xt[size_t(2 * i + 1)] = toI16(0.2 * std::sin(2 * M_PI * 1000 * t) + 0.15 * std::sin(2 * M_PI * 1800 * t));
+            } else {
+                xt[size_t(2 * i)] = xt[size_t(2 * i + 1)] = toI16(monoSample(t));
+            }
+        }
+        auto vF = std::make_unique<VocalRemover>();
+        vF->setPct(100.f);
+        vF->reset();
+        std::vector<int16_t> xs(xt.begin(), xt.begin() + size_t(nS) * 2);
+        std::vector<int16_t> xr(xt.begin() + size_t(nS) * 2, xt.end());
+        auto ys = runChunks(*vF, xs, {480});
+        const bool stereoEngaged = !vF->isMonoBypassed();
+        auto yr = runChunks(*vF, xr, {480});
+        ys.insert(ys.end(), yr.begin(), yr.end());
+        const size_t t0 = size_t(nT - 48000 / 2 - lat), t1 = ys.size() / 2;
+        const double lvlT = dtftDb(chan(ys, 0, t0, t1), 1000, fs) - dtftDb(chan(xt, 0, t0, t1), 1000, fs);
+        std::printf("[Test 11c] Mono 1.5 s: bypass=%d rho=%.3f 1 kHz level %+.2f dB | stereo->mono: engaged=%d -> bypass=%d, 1 kHz %+.2f dB\n",
+                    int(monoBypass), vE->monoRho(), lvl1k, int(stereoEngaged), int(vF->isMonoBypassed()), lvlT);
+        assert(monoBypass && std::fabs(lvl1k) <= 1.0);
+        assert(stereoEngaged && vF->isMonoBypassed() && std::fabs(lvlT) <= 1.0);
     }
 
     std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");
