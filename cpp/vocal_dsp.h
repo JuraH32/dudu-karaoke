@@ -101,8 +101,9 @@ struct NoiseGate {
     float adaptiveMarginLin = dbToLin(8.0);  // voice must exceed tracked music floor by +8.0 dB to open
     float bandRatioMin = 0.60f;              // reject pure sub-bass (<110Hz) / cymbal (>5.5kHz) bleed without cutting chest voice
     float atk = 0.f, rel = 0.f, gOpen = 0.f, gClose = 0.f;
-    float floorRise = 0.f, floorRiseOpen = 0.f, floorFall = 0.f, outAtk = 0.f, outRel = 0.f;
+    float floorRise = 0.f, floorFall = 0.f, outAtk = 0.f, outRel = 0.f, voiceDomCoef = 0.f;
     float env = 0.f, floorEnv = 0.f, outEnv = 0.f, g = 0.f;
+    float voiceDom = 0.f; // ~120 ms smoothed fraction of samples where the voice band dominates
     int holdSamples = 0, holdLeft = 0;
     bool open = false;
     bool enabled = true;
@@ -115,10 +116,10 @@ struct NoiseGate {
         gOpen = coefForMs(1.5, fs);
         gClose = coefForMs(95.0, fs);
         floorRise = coefForMs(500.0, fs);
-        floorRiseOpen = coefForMs(15000.0, fs); // near-frozen while singing so 2-mic choruses never cut off
         floorFall = coefForMs(150.0, fs);
         outAtk = coefForMs(10.0, fs);
         outRel = coefForMs(160.0, fs);
+        voiceDomCoef = coefForMs(120.0, fs);
         holdSamples = int(0.35 * fs); // smooth 350 ms hold across breaths & 2-singer handoffs
         scHp.highpass(fs, 280.0);
         scLp.lowpass(fs, 3500.0);
@@ -127,6 +128,7 @@ struct NoiseGate {
         env = 0.f;
         floorEnv = openThr * 0.4f;
         outEnv = 0.f;
+        voiceDom = 0.f;
         g = floorGain;
         holdLeft = 0;
         open = false;
@@ -154,28 +156,35 @@ struct NoiseGate {
             outEnv = o > outEnv ? (outAtk * outEnv + (1.f - outAtk) * o)
                                 : (outRel * outEnv + (1.f - outRel) * o);
 
+            // In-band (voice) vs out-of-band (bass/cymbal) balance. Computed BEFORE the floor update:
+            // it decides whether an open gate is being held by a singer or by music bleed.
+            spectralOk = (env >= outEnv * bandRatioMin);
+            voiceDom = voiceDomCoef * voiceDom + (1.f - voiceDomCoef) * (spectralOk ? 1.f : 0.f);
+
             // 3. Slow ambient music-floor tracker:
-            //    When gate is closed, adapt cleanly to cabin music bleed.
-            //    When gate is open (singing), cap floorEnv near openThr unless signal is quiet/steady
-            //    so continuous 2-mic singing NEVER pulls the threshold up and cuts out mid-song!
+            //    - below the floor: decay smoothly (floorFall);
+            //    - closed gate: adapt cleanly upward to cabin music bleed (floorRise);
+            //    - open gate held by out-of-band-dominated content (music bleed): keep adapting;
+            //    - open gate on voice (spectralOk): FREEZE. The floor must never learn the singers,
+            //      otherwise it ratchets the close threshold above a sustained 2-mic duet and cuts it.
             if (env < floorEnv) {
                 floorEnv = floorFall * floorEnv + (1.f - floorFall) * env;
-            } else if (!open) {
+            } else if (!open || !spectralOk) {
                 floorEnv = floorRise * floorEnv + (1.f - floorRise) * env;
-            } else if (env < openThr * 2.5f) {
-                // Only settle on moderate steady music bleed that accidentally opened the gate
-                floorEnv = floorRise * floorEnv + (1.f - floorRise) * env;
-            } else {
-                const float nextFloor = floorRiseOpen * floorEnv + (1.f - floorRiseOpen) * env;
-                floorEnv = std::min(nextFloor, openThr * 1.25f);
             }
 
             const float adaptOpen = floorEnv * adaptiveMarginLin;
             if (adaptOpen > effOpen) {
                 effOpen = adaptOpen;
-                effClose = adaptOpen * dbToLin(-5.0); // stays +3 dB above tracked music floor so steady music closes cleanly
+                // +3 dB above the tracked music floor so steady music closes cleanly. While the
+                // voice band dominates, the close threshold may NEVER exceed the configured open
+                // threshold: no ratchet above the singers. Only bleed whose out-of-band energy
+                // (bass/cymbals) dominates most of the time (voiceDom low) keeps the uncapped
+                // floor+3 dB, so loud steady music that slipped the gate open still closes it.
+                // (voiceDom is smoothed because spectralOk flickers on borderline music.)
+                const float adaptClose = adaptOpen * dbToLin(-5.0);
+                effClose = (voiceDom > 0.75f) ? std::min(adaptClose, openThr) : adaptClose;
             }
-            spectralOk = (env >= outEnv * bandRatioMin);
         }
 
         if (env > effOpen && spectralOk) {
@@ -370,6 +379,7 @@ struct HowlGuard {
         susHowl = susRun = 0;
         howling = false;
         duck = 1.f;
+        muteLatched.store(false, std::memory_order_relaxed); // a latched mute never survives a stream reopen
     }
 
     inline float process(float x) {
@@ -466,7 +476,7 @@ struct QuadOsc { // drift-free complex phasor
     }
 };
 
-// mode 0 = OFF, 1 = Full band, 2 = Split (only content above splitHz is shifted; vocal F0 untouched).
+// mode 0 = OFF, 1 = Full band, 2 = Split (only content above splitHz (1.1 kHz) is shifted; vocal F0 untouched).
 // Split uses a Linkwitz-Riley 4 crossover (LP+HP sums flat when unshifted).
 // 15 ms click-free crossfade on every toggle; Full<->Split switches fade out, swap, fade in.
 struct FeedbackShifter {
@@ -475,7 +485,10 @@ struct FeedbackShifter {
     Biquad lp1, lp2, hp1, hp2;
     int mode = 0;    // active processing mode
     int reqMode = 0; // requested mode
-    double fs_ = 48000.0, shiftHz_ = 4.0, splitHz_ = 400.0;
+    // 1.1 kHz split: above sung F0s / male 2nd harmonics (no 4 Hz LR4 crossover beating on held
+    // notes, which nulled a 400 Hz note by 27 dB at the old 400 Hz split), and right where car
+    // tweeter feedback clusters (1-4 kHz).
+    double fs_ = 48000.0, shiftHz_ = 4.0, splitHz_ = 1100.0;
     float mix = 0.f, mixTgt = 0.f, mixCoef = 0.f;
 
     void prepare(double fs) {
@@ -501,7 +514,11 @@ struct FeedbackShifter {
         osc.setHz(shiftHz_, fs_);
     }
     inline float process(float x) {
-        if (reqMode != mode) {
+        if (reqMode == mode) {
+            // Re-assert the target: a request that was reverted mid fade-out (e.g. Split -> OFF ->
+            // Split within 50 ms) must fade back in instead of staying silently stuck at mix = 0.
+            mixTgt = (mode == 0) ? 0.f : 1.f;
+        } else {
             if (mode == 0) {           // OFF -> on: start from clean state at mix ~ 0
                 resetState();
                 mode = reqMode;
@@ -532,9 +549,9 @@ struct FeedbackShifter {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Automatic multi-notch feedback suppressor, audio side: 8 peaking biquads (slots 0..2 static,
-// 3..7 dynamic) driven by NotchCmd from AfsDetector. 0 samples latency. Gains ramp every 32
-// samples (attack 240 dB/s, release 2 dB/s, 60 dB/s after resetNotches()).
+// Automatic multi-notch feedback suppressor, audio side: 11 peaking biquads (slots 0..2 static,
+// 3..10 dynamic) driven by NotchCmd from AfsDetector. 0 samples latency. Gains ramp every 32
+// samples (attack 240 dB/s, release 2 dB/s, 100 dB/s after resetNotches()).
 // ---------------------------------------------------------------------------------------------
 struct NotchBank {
     static constexpr int kN = NotchCmd::kN;
@@ -561,7 +578,7 @@ struct NotchBank {
         const float blocksPerSec = float(fs_ / kRampBlock);
         atkStep = 240.f / blocksPerSec;
         relStep = 2.f / blocksPerSec;
-        fastStep = 60.f / blocksPerSec;
+        fastStep = 100.f / blocksPerSec; // flush: a maxed -20 dB notch is gone in 0.2 s
         mixCoef = coefForMs(15.0, fs_);
         mix = mixTgt;
     }
@@ -664,7 +681,7 @@ struct VocalParams {
     std::atomic<bool> musicFriendly{true};
     std::atomic<bool> howlGuardOn{true};
     // ---- Anti-feedback (car cabin, 0-latency) ----
-    std::atomic<int> freqShiftMode{2};        // 0=OFF, 1=Full band, 2=Split (>400 Hz only)
+    std::atomic<int> freqShiftMode{2};        // 0=OFF, 1=Full band, 2=Split (>1.1 kHz only)
     std::atomic<float> freqShiftHz{4.0f};     // 0.5 .. 12 Hz
     std::atomic<bool> afsEnabled{true};       // automatic dynamic notch bank
     std::atomic<bool> cabinLpfOn{true};       // tweeter-to-mic howl LPF

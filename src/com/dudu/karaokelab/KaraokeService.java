@@ -242,6 +242,8 @@ public class KaraokeService extends Service {
             if (l != null) l.onServicePanic();
         } else if (ACTION_TOGGLE_MUTE.equals(action)) {
             monitorOn = !monitorOn;
+            // Unmuting must never leave a latched HowlGuard mute (from a panic/runaway) silencing the mic.
+            if (monitorOn) NativeAudioEngine.nativeResetHowl();
             NativeAudioEngine.nativeSetKaraokeEnabled(monitorOn);
             ActionListener l = actionListener;
             if (l != null) l.onServiceToggleMute();

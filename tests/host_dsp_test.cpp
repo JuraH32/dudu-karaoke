@@ -3,7 +3,9 @@
 #include "../cpp/vocal_dsp.h"
 #include "../cpp/engine_base.h"
 #include "../cpp/vocal_remover.h"
+#include <array>
 #include <cassert>
+#include <initializer_list>
 #include <cmath>
 #include <cstdio>
 #include <chrono>
@@ -34,6 +36,78 @@ static double peakHz(const std::vector<float>& x, double f0, double f1, double f
         if (d > best) { best = d; bf = f; }
     }
     return bf;
+}
+
+// Car Karaoke preset as pushed by MainActivity.pushVocalParams() (mic +14 dB, HPF 170, Spotify Mix ON,
+// Split +4 Hz shifter, AFS, cabin LPF). gateThr/makeup/presence vary between the old and new defaults.
+static void carPreset(vox::VocalParams& p, float gateThrDb, float makeupDb, float presDb) {
+    p.enabled.store(true);
+    p.micGainDb.store(14.f);
+    p.masterGainDb.store(0.f);
+    p.dryGainDb.store(0.f);
+    p.reverbWet.store(0.f);
+    p.slapbackWet.store(0.f);
+    p.hpfHz.store(170.f);
+    p.gateThrDb.store(gateThrDb);
+    p.gateEnabled.store(true);
+    p.eqPresDb.store(presDb);
+    p.eqAirDb.store(0.f);
+    p.compEnabled.store(true);
+    p.compThrDb.store(-22.f);
+    p.compRatio.store(3.2f);
+    p.compMakeupDb.store(makeupDb);
+    p.musicFriendly.store(true);
+    p.howlGuardOn.store(true);
+    p.freqShiftMode.store(2);
+    p.freqShiftHz.store(4.f);
+    p.afsEnabled.store(true);
+    p.cabinLpfOn.store(true);
+    p.cabinLpfHz.store(7000.f);
+    p.dirtySeq.fetch_add(1);
+}
+
+struct GateRun { double firstOpenS; long closedSamples; double minGain; int notches; };
+
+// Runs `src` through a fresh 96 kHz VocalChain with E2 pacing (96-frame syncParams, AFS pump every
+// 1440 samples) and reports gate closures / minimum gate gain from `measureFromS` on.
+template <class Src>
+static GateRun runCarChain(float gateThrDb, float makeupDb, float presDb, double seconds, double measureFromS, Src src) {
+    const double fs = 96000.0;
+    auto vc = std::make_unique<vox::VocalChain>();
+    vc->prepare(fs);
+    vox::VocalParams p;
+    carPreset(p, gateThrDb, makeupDb, presDb);
+    vc->syncParams(p);
+    vc->afs.configure(fs);
+    GateRun r{-1.0, 0, 1.0, 0};
+    const int n = int(seconds * fs);
+    for (int i = 0; i < n; ++i) {
+        if (i % 96 == 0) vc->syncParams(p);
+        if (i % 1440 == 0) vc->afs.pump();
+        vc->process(src(double(i) / fs));
+        if (r.firstOpenS < 0.0 && vc->gate.open) r.firstOpenS = double(i) / fs;
+        if (double(i) / fs >= measureFromS) {
+            if (!vc->gate.open) ++r.closedSamples;
+            r.minGain = std::min(r.minGain, double(vc->gate.g));
+        }
+    }
+    r.notches = vc->afs.activeNotchCount();
+    return r;
+}
+
+// Feeds a sequence of {Hz, seconds, amplitude} sine segments (phase-continuous) into an AFS tap,
+// pumping every 10 ms like the worker thread would.
+static void afsPlayTones(vox::AfsDetector& a, double fs, std::initializer_list<std::array<double, 3>> seq, double& ph) {
+    const int blk = int(fs / 100.0);
+    for (const auto& sg : seq) {
+        const int n = int(sg[1] * fs);
+        for (int i = 0; i < n; ++i) {
+            ph += 2.0 * M_PI * sg[0] / fs;
+            a.tap.push(float(sg[2] * std::sin(ph)));
+            if ((i + 1) % blk == 0) a.pump();
+        }
+        a.pump();
+    }
 }
 
 int main() {
@@ -132,6 +206,14 @@ int main() {
     vp.resetHowlPending.store(true);
     vc.syncParams(vp);
     assert(!vc.isMuted());
+
+    // 4d. A latched mute must never survive a stream reopen (VocalChain::prepare -> HowlGuard::prepare).
+    vp.panicPending.store(true);
+    vc.syncParams(vp);
+    assert(vc.isMuted());
+    vc.prepare(48000.0);
+    assert(!vc.isMuted());
+    std::printf("[Test 4d] Latched mute cleared by prepare() (stream reopen): muted=%d\n", vc.isMuted());
 
     // 5. Adaptive ring-margin decay: an underrun-grown margin must decay back to baseMargin
     //    (hold 10 s with zero underruns, then -4 frames per clean second, floored at baseMargin).
@@ -253,6 +335,50 @@ int main() {
                     musicTailMax, vocalPeak);
     }
 
+    // 8b. REGRESSION (duet gate ratchet): the music-floor tracker learned the singers' own voice
+    //     while the gate was open and pushed effClose ABOVE the configured threshold, cutting both
+    //     mics mid-note. Astra's exact steady synthetic duet (old code: closed ~1 s in, 70-73 % of
+    //     the time, -56 dB) and Opus's loud 4 s chorus -> soft verse (old code: verse 87 % gated).
+    {
+        auto duet = [](double a) {
+            return [a](double t) {
+                const double w = 2.0 * M_PI * t;
+                return float(a * (std::sin(w * 220) + std::sin(w * 440) + 0.5 * std::sin(w * 660) +
+                                  std::sin(w * 290) + std::sin(w * 580) + 0.5 * std::sin(w * 870)));
+            };
+        };
+        // Sung vowel: 4 harmonics, +-1 % 5.5 Hz vibrato, +-3 dB 3 Hz syllabic swell (never silent).
+        auto voice = [](double t, double f0, double amp, double off) {
+            const double ph = 2.0 * M_PI * f0 * t - (0.01 * f0 / 5.5) * std::cos(2.0 * M_PI * 5.5 * t + off);
+            const double am = 1.0 + 0.3 * std::sin(2.0 * M_PI * 3.0 * t + off);
+            return amp * am * (std::sin(ph) + 0.6 * std::sin(2 * ph) + 0.4 * std::sin(3 * ph) + 0.25 * std::sin(4 * ph));
+        };
+        // 4 s two-singer chorus at ~-16 dBFS raw peak, 150 ms handoff, then one singer at ~-28 dBFS.
+        auto chorusToVerse = [voice](double t) {
+            const double chorus = vox::dbToLin(-16.0) / 2.6, verse = vox::dbToLin(-28.0) / 2.6;
+            const double xf = std::clamp((t - 4.0) / 0.15, 0.0, 1.0);
+            return float((1.0 - xf) * (voice(t, 220.0, chorus, 0.0) + voice(t, 277.0, chorus, 1.3)) +
+                         xf * voice(t, 247.0, verse, 0.7));
+        };
+        struct Cfg { const char* name; float thr, makeup, pres; };
+        const Cfg cfgs[2] = {{"old Car -24 dB", -24.f, 5.0f, 1.5f}, {"new Car -30 dB", -30.f, 1.5f, 0.0f}};
+        for (const Cfg& c : cfgs) {
+            for (double a : {0.008, 0.012, 0.018}) {
+                const GateRun r = runCarChain(c.thr, c.makeup, c.pres, 3.0, 0.25, duet(a));
+                std::printf("[Test 8b] Duet a=%.3f (%s): opened @ %.3f s | closed samples after 0.25 s = %ld | min gate gain %.3f | notches %d\n",
+                            a, c.name, r.firstOpenS, r.closedSamples, r.minGain, r.notches);
+                assert(r.firstOpenS >= 0.0 && r.firstOpenS < 0.25);
+                assert(r.closedSamples == 0);   // gate open 100 % of vocal time
+                assert(r.minGain > 0.99);       // 0 dropouts
+                assert(r.notches == 0);         // and the AFS never notched the duet
+            }
+            const GateRun r = runCarChain(c.thr, c.makeup, c.pres, 8.0, 0.05, chorusToVerse);
+            std::printf("[Test 8b] Loud 4 s chorus -> soft verse (%s): closed samples = %ld | min gate gain %.3f | notches %d\n",
+                        c.name, r.closedSamples, r.minGain, r.notches);
+            assert(r.closedSamples == 0 && r.minGain > 0.99 && r.notches == 0);
+        }
+    }
+
 
     // 9. FeedbackShifter (Niemitalo Hilbert SSB): +4 Hz full-band, image rejection, split-band pitch safety
     {
@@ -281,18 +407,19 @@ int main() {
         assert(std::fabs(pk - 1004.0) < 0.3);
         assert(imgRej >= 45.0);
 
-        auto split = run(2, {{200.0, 0.3}, {1500.0, 0.3}});
+        // Split crossover is 1.1 kHz: 200 Hz (sung F0) stays put, 3 kHz (tweeter howl band) shifts.
+        auto split = run(2, {{200.0, 0.3}, {3000.0, 0.3}});
         const double pkLo = peakHz(split, 190.0, 210.0, fs);
-        const double pkHi = peakHz(split, 1490.0, 1510.0, fs);
+        const double pkHi = peakHz(split, 2990.0, 3010.0, fs);
         const double loKeep = dtftDb(split, 200.0, fs) - dtftDb(split, 204.0, fs);
-        const double hiShift = dtftDb(split, 1504.0, fs) - dtftDb(split, 1500.0, fs);
+        const double hiShift = dtftDb(split, 3004.0, fs) - dtftDb(split, 3000.0, fs);
         const double loLevel = dtftDb(split, 200.0, fs);
-        std::printf("[Test 9b] Split-band: 200 Hz -> peak %.2f Hz (204 Hz -%.1f dB, level %.1f dBFS) | 1500 Hz -> peak %.2f Hz (1500 Hz -%.1f dB)\n",
+        std::printf("[Test 9b] Split-band (>1.1 kHz): 200 Hz -> peak %.2f Hz (204 Hz -%.1f dB, level %.1f dBFS) | 3000 Hz -> peak %.2f Hz (3000 Hz -%.1f dB)\n",
                     pkLo, loKeep, loLevel, pkHi, hiShift);
         assert(std::fabs(pkLo - 200.0) < 0.3);
         assert(loKeep >= 20.0);
         assert(std::fabs(loLevel - 20.0 * std::log10(0.3)) < 1.5);
-        assert(std::fabs(pkHi - 1504.0) < 0.3);
+        assert(std::fabs(pkHi - 3004.0) < 0.3);
         assert(hiShift >= 30.0);
 
         // OFF path is bit-exact passthrough, and toggling never produces a click (|dy| bounded)
@@ -313,6 +440,56 @@ int main() {
         }
         std::printf("[Test 9c] OFF bit-exact=%d | toggle max |dy|=%.4f (440 Hz sine max 0.0173)\n", exact, maxStep);
         assert(maxStep < 0.03f);
+
+        // 9d. REGRESSION (rapid toggle): Split -> OFF for 50 ms -> Split used to leave reqMode == mode
+        //     with mixTgt stuck at 0 (fade-out interrupted): the shifter silently disengaged.
+        {
+            const double fs96 = 96000.0;
+            auto settle = [&](vox::FeedbackShifter& s, double sec) {
+                for (int i = 0; i < int(sec * fs96); ++i) s.process(0.3f * std::sin(2.0f * float(M_PI) * 3000.f * float(i) / float(fs96)));
+            };
+            vox::FeedbackShifter t;
+            t.prepare(fs96);
+            t.set(2, 4.0); settle(t, 0.5);
+            t.set(0, 4.0); settle(t, 0.05);
+            t.set(2, 4.0); settle(t, 1.0);
+            const bool offOnOk = (t.mode == 2 && t.mix > 0.9999f && t.mixTgt == 1.f);
+            std::printf("[Test 9d] Split -> OFF(50 ms) -> Split: mode=%d mix=%.6f mixTgt=%.1f\n", t.mode, t.mix, t.mixTgt);
+            assert(offOnOk);
+            t.set(1, 4.0); settle(t, 0.03);   // Split -> Full, reverted before the fade-out completes
+            t.set(2, 4.0); settle(t, 1.0);
+            std::printf("[Test 9d] Split -> Full(30 ms) -> Split: mode=%d mix=%.6f\n", t.mode, t.mix);
+            assert(t.mode == 2 && t.mix > 0.9999f);
+            t.set(0, 4.0); settle(t, 0.5);    // a completed OFF still bypasses bit-exactly
+            assert(t.mode == 0 && t.process(0.25f) == 0.25f);
+
+            // 400 Hz held note in Split mode: the old 400 Hz LR4 crossover summed unshifted + shifted
+            // halves -> 4 Hz beating with ~27 dB nulls. With the 1.1 kHz split it must be < 1 dB.
+            auto tremoloDb = [&](double splitHz) {
+                vox::FeedbackShifter u;
+                u.prepare(fs96);
+                if (splitHz > 0.0) u.setSplitHz(splitHz);
+                u.set(2, 4.0);
+                const int win = 960, skip = int(0.5 * fs96), nWin = 200; // 10 ms windows (4 cycles), 2 s
+                double lo = 1e9, hi = 0.0;
+                int n = 0;
+                for (int w = -skip / win; w < nWin; ++w) {
+                    double e = 0.0;
+                    for (int i = 0; i < win; ++i, ++n) {
+                        const float y = u.process(0.3f * std::sin(2.0f * float(M_PI) * 400.f * float(n) / float(fs96)));
+                        e += double(y) * y;
+                    }
+                    if (w >= 0) { const double r = std::sqrt(e / win); lo = std::min(lo, r); hi = std::max(hi, r); }
+                }
+                return 20.0 * std::log10(hi / std::max(lo, 1e-12));
+            };
+            const double tremNew = tremoloDb(0.0), tremOld = tremoloDb(400.0);
+            std::printf("[Test 9d] 400 Hz note in Split: 4 Hz tremolo %.2f dB @ default %.0f Hz split (old 400 Hz split: %.1f dB)\n",
+                        tremNew, vox::FeedbackShifter{}.splitHz_, tremOld);
+            assert(vox::FeedbackShifter{}.splitHz_ == 1100.0);
+            assert(tremNew < 1.0);
+            assert(tremOld > 20.0); // the measurement does see the old bug
+        }
     }
 
     // 10. AfsDetector + NotchBank: catch a pure 2400 Hz ring fast, never notch a harmonic sung vowel
@@ -410,6 +587,99 @@ int main() {
         }
         std::printf("[Test 10d] VocalChain AFS: %s\n", kl::SharedEngineState::afsStatusString(vc10.afs, true).c_str());
         assert(vc10.afs.activeNotchCount() == 1 && vc10.notch.liveCount == 1);
+
+        // 10e. REGRESSIONS: AFS false vocal notching, stale reset, and the onHowl dead zone.
+        static_assert(vox::NotchCmd::kN == 11 && vox::NotchCmd::kStatic == 3, "3 static + 8 dynamic slots");
+        static_assert(vox::AfsDetector::kPhprDb >= 24.f && vox::AfsDetector::kDepthMaxDb <= -20.f, "AFS tuning");
+        {
+            const double fs96 = 96000.0;
+            // (1) Sustained "oo" / head-voice melody: H2 at -18 dB, +-1 % 5.5 Hz vibrato, 12 x 0.8 s
+            //     notes 347..523 Hz. Old PHPR 16 dB: 9 detections, 5 notches at -14 dB on the voice.
+            auto oo = std::make_unique<vox::AfsDetector>();
+            oo->configure(fs96);
+            const double notes[12] = {347, 389, 438, 487, 499, 438, 389, 347, 392, 440, 494, 523};
+            double ph = 0.0;
+            long n = 0;
+            const double h2 = vox::dbToLin(-18.0);
+            for (double f0 : notes) {
+                for (int i = 0; i < int(0.8 * fs96); ++i, ++n) {
+                    const double f = f0 * (1.0 + 0.01 * std::sin(2.0 * M_PI * 5.5 * double(n) / fs96));
+                    ph += 2.0 * M_PI * f / fs96;
+                    oo->tap.push(float(0.2 * (std::sin(ph) + h2 * std::sin(2.0 * ph))));
+                    if ((n + 1) % 960 == 0) oo->pump();
+                }
+            }
+            std::printf("[Test 10e] Sustained \"oo\" melody (H2 -18 dB, 5.5 Hz vibrato, 9.6 s @ 96 kHz): detections=%d notches=%s frames=%lld\n",
+                        oo->detections.load(), oo->getActiveNotchesSummary().c_str(), (long long)oo->framesAnalyzed.load());
+            assert(oo->framesAnalyzed.load() > 800);
+            assert(oo->detections.load() == 0 && oo->activeNotchCount() == 0);
+
+            // (2) resetNotches() with buffered pre-reset tone: queue 8192 samples of 1500 Hz (Astra's
+            //     repro), optionally analyse part of it, reset, pump with NO new audio -> no notch may
+            //     come back (old code resurrected a -9 dB notch from the stale tap/FFT history).
+            for (int pre : {0, 4096}) {
+                auto rs = std::make_unique<vox::AfsDetector>();
+                rs->configure(48000.0);
+                double p2 = 0.0;
+                for (int i = 0; i < 8192; ++i) {
+                    p2 += 2.0 * M_PI * 1500.0 / 48000.0;
+                    rs->tap.push(float(0.3 * std::sin(p2)));
+                    if (pre && i == pre) rs->pump();
+                }
+                rs->resetNotches();
+                for (int k = 0; k < 3; ++k) rs->pump();
+                const int resurrected = rs->activeNotchCount();
+                // The detector is still alive after the flush: fresh post-reset feedback is caught.
+                afsPlayTones(*rs, 48000.0, {{1500.0, 0.3, 0.3}}, p2);
+                std::printf("[Test 10e] Reset with %d buffered samples (%d analysed first): resurrected notches=%d | post-reset 1500 Hz -> %s\n",
+                            8192, pre, resurrected, rs->getActiveNotchesSummary().c_str());
+                assert(resurrected == 0);
+                assert(rs->activeNotchCount() == 1);
+            }
+
+            // (3) Maxed slot + persistent nearby howl: 1250 Hz rings until its notch is maxed, then the
+            //     howl sits at 1265 Hz (21 cents, inside the notch's coverage). Old code: silent return,
+            //     the notch never moved. Now it must re-centre toward 1265 Hz and widen (Q < 30).
+            {
+                auto mx = std::make_unique<vox::AfsDetector>();
+                mx->configure(fs96);
+                double p3 = 0.0;
+                afsPlayTones(*mx, fs96, {{1250.0, 1.5, 0.3}}, p3);
+                const float depth0 = mx->cmd.tgtDb[3].load();
+                afsPlayTones(*mx, fs96, {{1265.0, 1.5, 0.3}}, p3);
+                const float hz1 = mx->cmd.hz[3].load(), q1 = mx->cmd.q[3].load(), d1 = mx->cmd.tgtDb[3].load();
+                std::printf("[Test 10e] Maxed slot: 1250 Hz -> %.0f dB; howl moves to 1265 Hz -> slot %.1f Hz Q %.1f %.0f dB | recenters=%d notches=%s\n",
+                            depth0, hz1, q1, d1, mx->recenters.load(), mx->getActiveNotchesSummary().c_str());
+                assert(depth0 == vox::AfsDetector::kDepthMaxDb);
+                assert(hz1 > 1260.f && q1 < 30.f && q1 >= vox::AfsDetector::kMinQ && d1 == vox::AfsDetector::kDepthMaxDb);
+                assert(mx->recenters.load() >= 1 && mx->activeNotchCount() == 1);
+            }
+
+            // (4) Dead zone (Opus sim5): live slots 1257 (max), 1287 (max), 1318 (-9 dB); the howl sits
+            //     at 1312 Hz. Old code matched the FIRST slot within 40 cents (1287, maxed) and did
+            //     nothing, so the 1318 notch 8 cents away never deepened -> sustained howl.
+            {
+                auto dz = std::make_unique<vox::AfsDetector>();
+                dz->configure(fs96);
+                double p4 = 0.0;
+                afsPlayTones(*dz, fs96, {{1257.0, 1.5, 0.3}, {1287.0, 1.5, 0.3}, {1318.0, 0.2, 0.3}}, p4);
+                const std::string before = dz->getActiveNotchesSummary();
+                afsPlayTones(*dz, fs96, {{1312.0, 1.5, 0.3}}, p4);
+                int nearSlot = -1;
+                float nearC = 1e9f;
+                for (int i = vox::NotchCmd::kStatic; i < vox::NotchCmd::kN; ++i) {
+                    const float h = dz->cmd.hz[i].load();
+                    if (h <= 0.f) continue;
+                    const float c = 1200.f * std::fabs(std::log2(1312.f / h));
+                    if (c < nearC) { nearC = c; nearSlot = i; }
+                }
+                std::printf("[Test 10e] Dead zone: %s + howl @1312 Hz -> %s (nearest slot %.1f cents away, %.0f dB)\n",
+                            before.c_str(), dz->getActiveNotchesSummary().c_str(), nearC,
+                            nearSlot >= 0 ? dz->cmd.tgtDb[nearSlot].load() : 0.f);
+                assert(nearSlot >= 0 && nearC < 10.f);
+                assert(dz->cmd.tgtDb[nearSlot].load() <= -15.f); // deepened well past the first -9 dB step
+            }
+        }
     }
 
     // 11. Real-time STFT center-cut vocal remover (separate 48 kHz replay path, never F1).

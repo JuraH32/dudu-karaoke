@@ -64,9 +64,9 @@ public class NativeAudioEngine {
     );
     /**
      * Car-cabin anti-feedback A/B controls (all zero added latency).
-     * @param freqShiftMode  0 = OFF, 1 = full-band, 2 = split-band (only >400 Hz shifted; F0 pitch kept)
+     * @param freqShiftMode  0 = OFF, 1 = full-band, 2 = split-band (only >1.1 kHz shifted; F0 pitch kept)
      * @param freqShiftHz    SSB shift, 0.5 .. 12 Hz (default 4)
-     * @param afsEnabled     automatic dynamic notch feedback suppressor (5 dynamic notches)
+     * @param afsEnabled     automatic dynamic notch feedback suppressor (8 dynamic notches)
      * @param cabinLpfOn     cabin low-pass (tweeter-to-mic howl), default on
      * @param cabinLpfHz     cabin low-pass corner, 2000 .. 18000 Hz (default 7000)
      * @param polarityInvert flip mic polarity (ramped, click-free)

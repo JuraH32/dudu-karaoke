@@ -104,14 +104,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private float slapDelayMs = 95.0f;
     private float slapFeedback = 0.18f;
     private float hpfHz = 170f;
-    private float gateThrDb = -24f;
+    private float gateThrDb = -30f;      // Spotify Mix ON adds +4 dB -> opens at -26 dBFS (quiet verses stay open)
     private boolean gateEnabled = true;
-    private float eqPresDb = 1.5f;
+    private float eqPresDb = 0.0f;       // no presence boost: it added open-mic loop gain right in the tweeter howl band
     private float eqAirDb = 0f;
     private boolean compEnabled = true;
     private float compThrDb = -22f;
     private float compRatio = 3.2f;
-    private float compMakeupDb = 5.0f;
+    private float compMakeupDb = 1.5f;   // was +5 dB of unnecessary open-mic loop gain
     private boolean musicFriendly = true;
     private boolean howlGuardOn = true;
     private int activePresetIdx = 1; // 0=Clean, 1=Car Karaoke, 2=Hall Echo, 3=Echo Mask
@@ -120,7 +120,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private static final String UI_PREFS = "dudu_simple_ui";
     private static final float CABIN_LPF_HZ = 7000f;
     private int afShiftHzSel = 4;          // 0 = OFF, else +2 / +4 / +6 Hz
-    private boolean afSplit = true;        // true = split band (>400 Hz only), false = full band
+    private boolean afSplit = true;        // true = split band (>1.1 kHz only), false = full band
     private boolean afsEnabled = true;     // auto dynamic notch bank
     private boolean cabinLpfOn = true;     // 7 kHz cabin low-pass
     private boolean polarityInvert = false;
@@ -1008,7 +1008,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         for (LinearLayout seg : afShiftSegs) UiKit.updateSegmented(this, seg, afShiftHzSel);
         boolean shiftOn = afShiftHzSel > 0;
         for (Button b : afSplitBtns) {
-            styleAfToggle(b, afSplit ? "Shift band: Split (>400Hz)" : "Shift band: Full", shiftOn);
+            styleAfToggle(b, afSplit ? "Shift band: Split (>1.1kHz)" : "Shift band: Full", shiftOn);
             b.setEnabled(shiftOn);
             b.setAlpha(shiftOn ? 1f : 0.55f);
         }
@@ -1588,8 +1588,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             compThrDb = -22f; compRatio = 2.8f; compMakeupDb = 4f;
             reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 1) { // Car Karaoke (default: dry/zero-echo for 2 mics, feedback-safe, strong music reject)
-            hpfHz = 170f; eqPresDb = 1.5f; eqAirDb = 0f; gateThrDb = -24f;
-            compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 5f;
+            hpfHz = 170f; eqPresDb = 0f; eqAirDb = 0f; gateThrDb = -30f;
+            compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 1.5f;
             reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 2) { // Hall Echo
             hpfHz = 160f; eqPresDb = 1.5f; eqAirDb = 0f; gateThrDb = -24f;

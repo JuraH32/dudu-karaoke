@@ -5,8 +5,8 @@
 //                  and reads NotchCmd (atomics + seq) once per callback into NotchBank (vocal_dsp.h).
 // Analysis thread: normal priority, wakes every ~15 ms, runs a 2048-pt Hann FFT (hop 512 @ 48 kHz),
 //                  applies PAPR / PNPR / PHPR (+harmonic-comb veto) / IPMP / IMSD (van Waterschoot &
-//                  Moonen, JAES 2010) and assigns up to 5 dynamic notches (slots 3..7).
-// Adds 0 samples of latency: the audio path only ever runs 8 peaking biquads.
+//                  Moonen, JAES 2010) + a vibrato veto, and assigns up to 8 dynamic notches (slots 3..10).
+// Adds 0 samples of latency: the audio path only ever runs 11 peaking biquads.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,7 +26,7 @@ namespace vox {
 // Written by the analysis thread (dynamic slots) or UI thread (static slots / reset),
 // read by the audio thread when `seq` changes.
 struct NotchCmd {
-    static constexpr int kN = 8;       // total slots
+    static constexpr int kN = 11;      // total slots (3 static + 8 dynamic)
     static constexpr int kStatic = 3;  // slots 0..2: static / "Learn Cabin" (never auto-released)
     std::atomic<float> hz[kN];         // 0 = slot free
     std::atomic<float> tgtDb[kN];      // target notch depth (<= 0 dB)
@@ -73,15 +73,25 @@ public:
     // ---- Detection thresholds (dB) ----
     static constexpr float kPaprDb = 14.f;      // peak vs mean power 150 Hz..8 kHz
     static constexpr float kPnprDb = 11.f;      // peak vs neighbours k+-4..10
-    static constexpr float kPhprDb = 16.f;      // peak vs 2f / 3f / f/2 / f/3 (sung vowels fail this)
+    // Peak vs 2f / 3f / f/2 / f/3. Real howls measure 38..52 dB; sustained "oo"/head-voice notes
+    // with a weak (-18 dB) 2nd harmonic passed the old 16 dB test and got notched. 24 dB rejects them.
+    static constexpr float kPhprDb = 24.f;
+    static constexpr float kCombRefDb = 16.f;   // harmonic-comb veto: reference peaks within 16 dB
     static constexpr float kMinLevelDb = -60.f; // ignore very quiet peaks (dBFS, sine-calibrated)
     static constexpr int kPersistNeed = 5;      // IPMP: >= 5 of the last 7 frames
     static constexpr uint32_t kPersistMask = 0x7F;
     static constexpr float kMinSlopeDb = -0.5f; // IMSD: mean slope >= -0.5 dB/frame (non-decaying)
+    // Vibrato veto: a howl is flat or drifts monotonically (shifter); a voice oscillates at 5-6 Hz.
+    static constexpr int kVibHist = 7;          // last 7 interpolated track frequencies
+    static constexpr int kVibReversals = 2;     // >= 2 direction reversals ...
+    static constexpr float kVibMinRangeHz = 3.f;     // ... AND range > max(3 Hz, 0.5 % of f)
+    static constexpr float kVibMinRangeRel = 0.005f;
     // ---- Controller ----
     static constexpr float kDepthFirstDb = -9.f;
     static constexpr float kDepthStepDb = -3.f;
-    static constexpr float kDepthMaxDb = -14.f;
+    static constexpr float kDepthMaxDb = -20.f;
+    static constexpr float kMinQ = 14.f;          // a maxed notch that still rings widens down to Q 14
+    static constexpr float kWidenFactor = 0.65f;
     static constexpr double kDeepenAfterS = 0.25;  // still ringing 250 ms after last action -> deeper
     static constexpr double kReleaseHoldS = 30.0;  // quiet for 30 s -> start releasing
     static constexpr double kReleaseStepS = 5.0;   // then +1 dB every 5 s
@@ -95,6 +105,8 @@ public:
     std::atomic<int64_t> framesAnalyzed{0};
     std::atomic<int32_t> detections{0};
     std::atomic<float> lastDetectHz{0.f};
+    std::atomic<int32_t> vibratoVetoes{0};  // candidate frames rejected as sung vibrato
+    std::atomic<int32_t> recenters{0};      // maxed slots re-centred + widened on a persistent howl
 
     AfsDetector() = default;
     AfsDetector(const AfsDetector&) = delete;
@@ -141,7 +153,7 @@ public:
         for (auto& s : slot_) s = Slot{};
         for (int i = NotchCmd::kStatic; i < NotchCmd::kN; ++i) cmd.clearSlot(i);
         cmd.publish();
-        resetReq_.store(false, std::memory_order_relaxed);
+        seenGen_ = resetGen_.load(std::memory_order_acquire);
         configured_ = true;
     }
 
@@ -175,9 +187,11 @@ public:
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
     double sampleRate() const { return fs_; }
 
-    // Clears every notch (static + dynamic). Safe from any thread.
+    // Clears every notch (static + dynamic). Safe from any thread. Bumps the reset generation FIRST
+    // so the worker drops every unread pre-reset tap sample and FFT history, clears its tracks /
+    // slots / dynamic commands, and never publishes a notch computed from pre-reset audio.
     void resetNotches() {
-        resetReq_.store(true, std::memory_order_release);
+        resetGen_.fetch_add(1, std::memory_order_acq_rel);
         for (int i = 0; i < NotchCmd::kN; ++i) cmd.clearSlot(i);
         cmd.flushSeq.fetch_add(1, std::memory_order_relaxed);
         cmd.publish();
@@ -218,9 +232,12 @@ public:
     // tests when the thread is not running. Returns the number of hops consumed.
     int pump() {
         if (!configured_) return 0;
-        if (resetReq_.exchange(false, std::memory_order_acq_rel)) {
-            for (auto& t : trk_) t = Track{};
-            for (auto& s : slot_) s = Slot{};
+        {
+            const uint32_t gen = resetGen_.load(std::memory_order_acquire);
+            if (gen != seenGen_) {
+                seenGen_ = gen;
+                flushAfterReset();
+            }
         }
         int hops = 0;
         const uint32_t kSafe = TapRing::kSize - uint32_t(hop_);
@@ -248,6 +265,7 @@ public:
             releaseTick();
             ++hops;
             if (hops > 64) break; // bounded work per wake
+            if (resetStale()) break; // reset arrived mid-pump: flush on the next call
             w = tap.w.load(std::memory_order_acquire);
         }
         return hops;
@@ -260,6 +278,13 @@ private:
         float hz = 0.f, lastDb = -200.f, slope = 0.f;
         uint32_t hist = 0;
         bool used = false;
+        float fHist[kVibHist] = {}; // last interpolated peak frequencies (ring)
+        int fHead = 0, fCount = 0;
+        void pushHz(float f) {
+            fHist[fHead] = f;
+            fHead = (fHead + 1) % kVibHist;
+            if (fCount < kVibHist) ++fCount;
+        }
     };
     struct Slot {
         float hz = 0.f, depth = 0.f, q = 30.f;
@@ -284,7 +309,47 @@ private:
     std::condition_variable cv_;
     bool stopReq_ = true;
     std::atomic<bool> running_{false};
-    std::atomic<bool> resetReq_{false};
+    std::atomic<uint32_t> resetGen_{0}; // bumped by resetNotches() (any thread)
+    uint32_t seenGen_ = 0;               // last generation the analysis side has flushed
+
+    bool resetStale() const { return resetGen_.load(std::memory_order_acquire) != seenGen_; }
+
+    // Analysis side of resetNotches(): discard everything derived from pre-reset audio.
+    void flushAfterReset() {
+        readPos_ = tap.w.load(std::memory_order_acquire); // drop unread pre-reset samples
+        filled_ = 0;
+        std::fill(hist_.begin(), hist_.end(), 0.f);
+        for (auto& t : trk_) t = Track{};
+        for (auto& s : slot_) s = Slot{};
+        // Re-clear dynamic commands: an onHowl() that raced the UI-side clear must not survive.
+        for (int i = NotchCmd::kStatic; i < NotchCmd::kN; ++i) cmd.clearSlot(i);
+        cmd.publish();
+    }
+
+    // True when the track's recent frequencies oscillate like sung vibrato: range above
+    // max(3 Hz, 0.5 %) AND >= 2 direction reversals. Howls are flat or drift monotonically.
+    static bool vibratoLike(const Track& t) {
+        if (t.fCount < 4) return false;
+        float lo = 1e9f, hi = -1e9f;
+        int reversals = 0, lastSign = 0;
+        float prev = 0.f;
+        for (int j = 0; j < t.fCount; ++j) {
+            const float f = t.fHist[(t.fHead - t.fCount + j + kVibHist) % kVibHist];
+            lo = std::min(lo, f);
+            hi = std::max(hi, f);
+            if (j > 0) {
+                const float d = f - prev;
+                const int sg = (d > 0.05f) ? 1 : ((d < -0.05f) ? -1 : 0); // ignore sub-0.05 Hz jitter
+                if (sg != 0) {
+                    if (lastSign != 0 && sg != lastSign) ++reversals;
+                    lastSign = sg;
+                }
+            }
+            prev = f;
+        }
+        const float mid = 0.5f * (lo + hi);
+        return (hi - lo) > std::max(kVibMinRangeHz, kVibMinRangeRel * mid) && reversals >= kVibReversals;
+    }
 
     void run() {
         std::unique_lock<std::mutex> lk(m_);
@@ -341,7 +406,7 @@ private:
     bool inHarmonicComb(const Peak& c, const Peak* pk, int nPk) const {
         for (int i = 0; i < nPk; ++i) {
             const Peak& g = pk[i];
-            if (g.k == c.k || g.db < c.db - kPhprDb) continue;
+            if (g.k == c.k || g.db < c.db - kCombRefDb) continue;
             const double d = std::fabs(double(c.hz) - g.hz);
             if (d < 70.0 || d > 1500.0) continue;
             const double tol = 0.03 * d + 3.0;
@@ -443,7 +508,10 @@ private:
                     for (int t = 1; t < kMaxTracks; ++t)
                         if (popcount(trk_[t].hist) < popcount(trk_[best].hist)) best = t;
                 }
-                trk_[best] = Track{c.hz, c.db, 0.f, 0u, true};
+                trk_[best] = Track{};
+                trk_[best].hz = c.hz;
+                trk_[best].lastDb = c.db;
+                trk_[best].used = true;
             }
             Track& tr = trk_[best];
             matched[best] = true;
@@ -451,7 +519,11 @@ private:
             tr.lastDb = c.db;
             tr.hz = 0.5f * tr.hz + 0.5f * c.hz;
             tr.hist = ((tr.hist << 1) | 1u) & kPersistMask;
-            if (popcount(tr.hist) >= kPersistNeed && tr.slope >= kMinSlopeDb) onHowl(c.hz);
+            tr.pushHz(c.hz);
+            if (popcount(tr.hist) >= kPersistNeed && tr.slope >= kMinSlopeDb) {
+                if (vibratoLike(tr)) vibratoVetoes.fetch_add(1, std::memory_order_relaxed);
+                else onHowl(c.hz);
+            }
         }
         for (int t = 0; t < kMaxTracks; ++t) {
             if (!trk_[t].used || matched[t]) continue;
@@ -464,21 +536,41 @@ private:
 
     static float cents(float a, float b) { return 1200.f * std::fabs(std::log2(a / b)); }
 
+    // Half the -3 dB bandwidth of a peaking notch of quality q, in cents (~28.6 at Q 30), capped
+    // at 40. A howl further away than this is NOT covered by that notch.
+    static float coverCents(float q) {
+        return std::min(40.f, 1200.f * std::log2(1.f + 1.f / (2.f * std::max(q, 1.f))));
+    }
+
     void onHowl(float f) {
+        if (resetStale()) return; // never publish a notch from pre-reset audio
         // Already covered by a static (Learn Cabin) notch?
         for (int i = 0; i < NotchCmd::kStatic; ++i) {
             const float h = cmd.hz[i].load(std::memory_order_relaxed);
             if (h > 0.f && cents(f, h) <= 40.f) return;
         }
-        // Existing dynamic notch nearby: refresh, deepen if still ringing
+        // NEAREST live dynamic notch (not the first one within 40 cents: that left the howl next to
+        // a maxed neighbour while the matching notch a few cents away never deepened).
+        int near = -1;
+        float nearC = 1e9f;
         for (int i = NotchCmd::kStatic; i < NotchCmd::kN; ++i) {
-            Slot& s = slot_[i];
-            if (!s.live || cents(f, s.hz) > 40.f) continue;
+            if (!slot_[i].live) continue;
+            const float c = cents(f, slot_[i].hz);
+            if (c < nearC) { nearC = c; near = i; }
+        }
+        if (near >= 0 && nearC <= coverCents(slot_[near].q)) {
+            Slot& s = slot_[near];
             s.lastTrig = clock_;
-            if (s.depth > kDepthMaxDb && clock_ - s.lastAction >= framesFor(kDeepenAfterS)) {
-                s.depth = std::max(s.depth + kDepthStepDb, kDepthMaxDb);
+            if (clock_ - s.lastAction >= framesFor(kDeepenAfterS)) {
+                if (s.depth > kDepthMaxDb) { // still ringing: deeper
+                    s.depth = std::max(s.depth + kDepthStepDb, kDepthMaxDb);
+                } else {                     // maxed and STILL ringing: re-centre and widen
+                    s.hz = 0.5f * (s.hz + f);
+                    s.q = std::max(kMinQ, s.q * kWidenFactor);
+                    recenters.fetch_add(1, std::memory_order_relaxed);
+                }
                 s.lastAction = clock_;
-                cmd.setSlot(i, s.hz, s.depth, s.q);
+                cmd.setSlot(near, s.hz, s.depth, s.q);
                 cmd.publish();
             }
             return;
@@ -507,6 +599,7 @@ private:
     }
 
     void releaseTick() {
+        if (resetStale()) return;
         bool changed = false;
         const int64_t hold = framesFor(kReleaseHoldS), step = framesFor(kReleaseStepS);
         for (int i = NotchCmd::kStatic; i < NotchCmd::kN; ++i) {
