@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -76,7 +77,11 @@ public final class LocalAdbClient implements Closeable {
         }
     }
 
-    /** Opens an ADB service stream (e.g. "shell:id", "root:"), collects all WRTE output until CLSE. */
+    /**
+     * Opens an ADB service stream (e.g. "shell:id", "root:"), collects all WRTE output until CLSE.
+     * Output cut short by a read timeout or a lost link is an error, never a (partial) success. The one
+     * exception is "root:", where adbd restarts itself and may drop the link right after its reply.
+     */
     public String openServiceAndRead(String service) throws IOException {
         int localId = nextLocalId++;
         send(A_OPEN, localId, 0, (service + "\0").getBytes(StandardCharsets.UTF_8));
@@ -87,9 +92,10 @@ public final class LocalAdbClient implements Closeable {
             Msg m;
             try {
                 m = read();
+            } catch (SocketTimeoutException timeout) {
+                throw timeout;
             } catch (IOException eof) {
-                // adbd may drop the TCP link right after CLSE (e.g. "root:" restarts adbd): keep what we got.
-                if (buf.size() > 0) break;
+                if (buf.size() > 0 && service.startsWith("root:")) break;
                 throw eof;
             }
             if (m.arg1 != localId) continue; // not our stream

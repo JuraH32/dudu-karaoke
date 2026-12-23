@@ -13,6 +13,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
@@ -22,11 +23,12 @@ import java.nio.charset.StandardCharsets;
  *
  * <pre>
  *   CLASSPATH=base.apk app_process /system/bin com.dudu.karaokelab.audio.RootAudioCaptureMain \
- *       &lt;loopbackPort&gt; &lt;targetUid&gt; [excludeUid]
+ *       &lt;loopbackPort&gt; &lt;targetUid&gt; &lt;excludeUid&gt; &lt;token&gt;
  * </pre>
  *
  * Registers a dynamic {@code AudioPolicy} for the player's UID, connects to 127.0.0.1:port, sends
- * "DKVR" plus one mode byte, then streams 48 kHz stereo PCM16LE in 480-frame blocks until EOF.
+ * "DKVR", one mode byte and the ASCII token it was launched with (proves to the app that this is its own
+ * helper and not another local process), then streams 48 kHz stereo PCM16LE in 480-frame blocks until EOF.
  *
  * <p>Two mixes are tried in order (both checked against AOSP android13-release):
  * <ol>
@@ -49,6 +51,11 @@ public final class RootAudioCaptureMain {
     static final byte[] MAGIC = "DKVR".getBytes(StandardCharsets.US_ASCII);
     static final byte MODE_TEE = 'T';
     static final byte MODE_REROUTE = 'R';
+
+    /** IPv4 on both ends: on Android InetAddress.getLoopbackAddress() is ::1, which 127.0.0.1 cannot reach. */
+    static InetAddress loopback() throws java.net.UnknownHostException {
+        return InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+    }
 
     static final int SAMPLE_RATE = 48000;
     static final int BLOCK_FRAMES = 480;
@@ -79,10 +86,13 @@ public final class RootAudioCaptureMain {
         AudioManager am = null;
         Socket sock = null;
         try {
-            if (args.length < 2) throw new IllegalArgumentException("usage: <loopbackPort> <targetUid> [excludeUid]");
+            if (args.length < 4) {
+                throw new IllegalArgumentException("usage: <loopbackPort> <targetUid> <excludeUid> <token>");
+            }
             final int port = Integer.parseInt(args[0]);
             final int uid = Integer.parseInt(args[1]);
-            final int excludeUid = args.length > 2 ? Integer.parseInt(args[2]) : -1;
+            final int excludeUid = Integer.parseInt(args[2]);
+            final byte[] token = args[3].getBytes(StandardCharsets.US_ASCII);
             info("start: my uid=" + Process.myUid() + " pid=" + Process.myPid() + " port=" + port
                 + " target uid=" + uid + " exclude uid=" + excludeUid);
             try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO); } catch (Throwable ignored) {}
@@ -99,7 +109,7 @@ public final class RootAudioCaptureMain {
                 cap = open(ctx, am, uid, excludeUid, MODE_REROUTE);
             }
 
-            sock = new Socket("127.0.0.1", port);
+            sock = new Socket(loopback(), port);
             sock.setTcpNoDelay(true);
             cap.rec.startRecording();
             if (cap.rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
@@ -108,6 +118,7 @@ public final class RootAudioCaptureMain {
             OutputStream out = sock.getOutputStream();
             out.write(MAGIC);
             out.write(cap.mode);
+            out.write(token);
             out.flush();
             info("streaming, mode=" + (char) cap.mode);
             watchForEof(sock);

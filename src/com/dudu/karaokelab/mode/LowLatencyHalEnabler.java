@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -48,8 +49,12 @@ public final class LowLatencyHalEnabler {
     private static final String FW_CHECK =
         "iptables -C " + FW_RULE + " 2>/dev/null && echo FW4=ON || echo FW4=OFF; "
         + "ip6tables -C " + FW_RULE + " 2>/dev/null && echo FW6=ON || echo FW6=OFF";
+    /**
+     * adbd runs plain "shell:" commands on a PTY and the shell exits at once, so the kernel SIGHUPs the
+     * background child, usually before nohup took effect. Ignoring HUP in the shell first is inherited.
+     */
     private static final String DROP_ROOT_BG =
-        "nohup sh -c 'sleep 1; setprop service.adb.root 0; setprop ctl.restart adbd' </dev/null >/dev/null 2>&1 &";
+        "trap '' HUP; nohup sh -c 'sleep 1; setprop service.adb.root 0; setprop ctl.restart adbd' </dev/null >/dev/null 2>&1 &";
     /** Pops every bind mount on the pcm path (never leaves stacked mounts behind). */
     private static final String UNMOUNT_ALL =
         "n=0; while grep -q ' " + PCM_PATH + " ' /proc/mounts && [ $n -lt 8 ]; do "
@@ -58,11 +63,85 @@ public final class LowLatencyHalEnabler {
         "[ \"$(getprop persist.adb.tcp.port)\" = 5555 ] || setprop persist.adb.tcp.port 5555";
     private static final long HAL_SETTLE_MS = 2500;
 
-    private static final Object LOCK = new Object();
+    /** DROP_ROOT_BG sleeps 1 s before restarting adbd; allow for that plus the restart itself. */
+    private static final long DROP_ROOT_SETTLE_MS = 2000;
+    private static final long DROP_ROOT_BUDGET_MS = 9000;
+
+    /**
+     * Process-wide lock for everything that changes adbd's privileges ("root:" escalation, root drop) or
+     * depends on them. Held for seconds: never take it on the main thread, nor while holding another lock.
+     */
+    public static final Object ROOT_LOCK = new Object();
+    /** Live uid-0 capture helpers. They are children of adbd, so restarting adbd kills them. */
+    private static final AtomicInteger rootHelpers = new AtomicInteger();
+    /** A root drop was skipped because of a live helper (or failed) and is still owed. Guarded by ROOT_LOCK. */
+    private static boolean dropRootOwed = false;
     /** Last status verified inside adbd's (global) mount namespace; null = unknown / stock. */
     private static volatile HalStatus lastVerified;
 
     private LowLatencyHalEnabler() {}
+
+    // ======================= adbd root coordination =======================
+
+    /** Counted: every {@code true} must be paired with exactly one {@code false}. */
+    public static void setRootHelperActive(boolean active) {
+        if (active) rootHelpers.incrementAndGet();
+        else rootHelpers.updateAndGet(n -> Math.max(0, n - 1));
+    }
+
+    /** True while a uid-0 helper launched through adbd is (or may be) alive; adbd must not be restarted. */
+    public static boolean isRootHelperActive() {
+        return rootHelpers.get() > 0;
+    }
+
+    /** Idempotent root command that blocks TCP 5555 on every interface except loopback. */
+    public static String firewallAddCommand() {
+        return FW_ADD;
+    }
+
+    /**
+     * Returns adbd to uid 2000 if the 5555 firewall/lockdown is enabled (or an earlier drop was deferred)
+     * and no root helper is alive. Blocking (a few seconds): call from a background thread.
+     */
+    public static void dropRootIfIdle(Context ctx) {
+        synchronized (ROOT_LOCK) {
+            if (isRootHelperActive()) return;
+            if (dropRootOwed || isFirewallEnabled(ctx)) dropRootLocked();
+        }
+    }
+
+    /**
+     * Restarts adbd as uid 2000 and verifies it. Caller holds ROOT_LOCK, which stays held until adbd is
+     * back so that nobody can launch a root helper into the pending restart. Never throws.
+     */
+    private static void dropRootLocked() {
+        if (isRootHelperActive()) {
+            dropRootOwed = true;
+            Log.i(TAG, "adbd root drop deferred: root capture helper is live");
+            return;
+        }
+        int sent = 0;
+        final long deadline = System.nanoTime() + DROP_ROOT_BUDGET_MS * 1_000_000L;
+        while (System.nanoTime() < deadline) {
+            try {
+                String id = LocalAdbClient.runShell("id");
+                if (id.contains("uid=") && !id.contains("uid=0")) {
+                    dropRootOwed = false;
+                    Log.i(TAG, "adbd is unprivileged: " + id.trim());
+                    return;
+                }
+                if (sent == 2) break;
+                sent++;
+                LocalAdbClient.runShell(DROP_ROOT_BG);
+                sleepQuiet(DROP_ROOT_SETTLE_MS);
+            } catch (IOException e) {
+                Log.w(TAG, "adbd root drop: " + e.getMessage());
+                sleepQuiet(500);
+            }
+        }
+        dropRootOwed = true;
+        Log.e(TAG, "adbd root drop could NOT be verified; adbd may still be root");
+    }
 
     // ======================= status model =======================
 
@@ -280,7 +359,7 @@ public final class LowLatencyHalEnabler {
      * Blocking (several seconds): call from a background thread.
      */
     public static Result enable(Context ctx, int periodSize, boolean firewallExternalTcp5555) {
-        synchronized (LOCK) {
+        synchronized (ROOT_LOCK) {
             try {
                 validatePeriod(periodSize);
             } catch (IllegalArgumentException e) {
@@ -298,16 +377,17 @@ public final class LowLatencyHalEnabler {
             HalStatus rootAfter = null;
             try {
                 adb = LocalAdbClient.connectAsRoot();
+                // Close the port to the network first: from here until the drop below adbd is root.
+                if (firewallExternalTcp5555) {
+                    sh(adb, FW_ADD);
+                    Log.i(TAG, "firewall: " + sh(adb, FW_CHECK).replace('\n', ' ').trim());
+                }
 
                 // 1. What does the global mount namespace (= the audio HAL's view) see right now?
                 HalStatus rootNow = HalStatus.parse(sh(adb, "cat " + PCM_PATH), "root");
                 if (rootNow.matches(periodSize)) {
                     lastVerified = rootNow;
                     sh(adb, ARM_TCP_PORT);
-                    if (firewallExternalTcp5555) {
-                        sh(adb, FW_ADD);
-                        sh(adb, DROP_ROOT_BG);
-                    }
                     return ok("Already active: " + rootNow.summary(), rootNow, false);
                 }
 
@@ -357,12 +437,6 @@ public final class LowLatencyHalEnabler {
                 sleepQuiet(HAL_SETTLE_MS);
                 String halState = sh(adb, "getprop init.svc.vendor.audio-hal").trim();
 
-                if (firewallExternalTcp5555) {
-                    sh(adb, FW_ADD);
-                    Log.i(TAG, "firewall: " + sh(adb, FW_CHECK).replace('\n', ' ').trim() + "; dropping adbd root");
-                    sh(adb, DROP_ROOT_BG);
-                }
-
                 HalStatus appAfter = inspectStatus();
                 boolean okNow = rootAfter.matches(periodSize);
                 if (okNow) lastVerified = rootAfter;
@@ -385,14 +459,17 @@ public final class LowLatencyHalEnabler {
             } catch (RuntimeException e) {
                 return fail("HAL patch aborted: " + e.getMessage(), local, halRestarted);
             } finally {
-                if (adb != null) adb.close();
+                if (adb != null) {
+                    adb.close();
+                    if (firewallExternalTcp5555) dropRootLocked();
+                }
             }
         }
     }
 
     /** Pops the bind mount(s) and restarts vendor.audio-hal on the stock 960x4 (40 ms) config. Blocking. */
     public static Result restoreStock(Context ctx) {
-        synchronized (LOCK) {
+        synchronized (ROOT_LOCK) {
             LocalAdbClient adb = null;
             try {
                 adb = LocalAdbClient.connectAsRoot();
@@ -406,25 +483,27 @@ public final class LowLatencyHalEnabler {
             } catch (IOException e) {
                 return fail("Loopback ADB failed: " + e.getMessage(), inspectStatus(), false);
             } finally {
-                if (adb != null) adb.close();
+                if (adb != null) {
+                    adb.close();
+                    if (isFirewallEnabled(ctx)) dropRootLocked();
+                }
             }
         }
     }
 
     /** Adds (block) or removes the "drop non-loopback TCP 5555" iptables/ip6tables rules. Blocking. */
     public static Result setWifiAdbFirewall(boolean blockExternal) {
-        synchronized (LOCK) {
+        synchronized (ROOT_LOCK) {
             LocalAdbClient adb = null;
+            boolean blocked = false;
             try {
                 adb = LocalAdbClient.connectAsRoot();
                 String out = sh(adb, (blockExternal ? FW_ADD : FW_DEL) + "; " + FW_CHECK);
                 boolean v4on = out.contains("FW4=ON");
                 boolean v6on = out.contains("FW6=ON");
                 boolean ok = blockExternal ? v4on : (!v4on && !v6on);
-                if (blockExternal && v4on) {
-                    Log.i(TAG, "firewall enabled; dropping adbd root cleanly");
-                    sh(adb, DROP_ROOT_BG);
-                }
+                blocked = blockExternal && v4on;
+                if (!blockExternal) dropRootOwed = false;
                 String msg = (blockExternal ? "Wi-Fi ADB 5555 blocked" : "Wi-Fi ADB 5555 allowed")
                     + " (IPv4 " + (v4on ? "DROP" : "open") + ", IPv6 " + (v6on ? "DROP" : "open") + ")";
                 return ok ? ok(msg, null, false) : fail(msg, null, false);
@@ -432,6 +511,7 @@ public final class LowLatencyHalEnabler {
                 return fail("Loopback ADB failed: " + e.getMessage(), null, false);
             } finally {
                 if (adb != null) adb.close();
+                if (blocked) dropRootLocked();
             }
         }
     }
