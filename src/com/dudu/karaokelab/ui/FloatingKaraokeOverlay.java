@@ -157,6 +157,9 @@ public class FloatingKaraokeOverlay {
 
     public void hide() {
         handler.removeCallbacks(longPressRunnable);
+        pressed = false;
+        dragging = false;
+        longPressed = false;
         if (pill == null) return;
         try { wm.removeViewImmediate(pill); } catch (Throwable ignored) {}
         pill = null;

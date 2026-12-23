@@ -145,7 +145,7 @@ public class CarKaraokeModeManager {
         if (dspClient != null && dspClient.isConnected()) {
             if (dspClient.isNeutralActive()) {
                 dspClient.restoreBackup(() -> {
-                    if (!dspClient.isNeutralActive()) {
+                    if (!active && !dspClient.isNeutralActive()) {
                         prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
                     }
                     notifyListener();
@@ -200,7 +200,9 @@ public class CarKaraokeModeManager {
 
         // 5. AK7739 Time Alignment rebase (C=32 ONLY; stereo imaging kept; exact snapshot saved first,
         //    an already-saved original is never overwritten; restored exactly in exit()).
-        if (isZeroTaEnabled() && dspClient != null && dspClient.isConnected() && !dspClient.isNeutralActive()) {
+        //    Do not skip on dspClient.isNeutralActive(): during rapid ON->OFF->ON, OFF's restoreBackup()
+        //    may still be queued/running on writerExec, and applyRebasedMinLatency() serializes behind it.
+        if (isZeroTaEnabled() && dspClient != null && dspClient.isConnected()) {
             taZeroedByMode = true;
             dspClient.applyRebasedMinLatency(() -> {
                 Log.i(TAG, "Car Karaoke Mode ACTIVE (" + taStatusLabel() + ")");
@@ -255,10 +257,10 @@ public class CarKaraokeModeManager {
             if (taPending) {
                 taZeroedByMode = false;
                 dspClient.restoreBackup(() -> {
-                    if (!dspClient.isNeutralActive()) {
+                    if (!active && !dspClient.isNeutralActive()) {
                         prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
                         Log.i(TAG, "Car Karaoke Mode EXITED (exact pre-karaoke AK7739 C=32 TA restored)");
-                    } else {
+                    } else if (!active) {
                         Log.w(TAG, "Car Karaoke Mode EXITED, TA restore deferred (DSP disconnected)");
                     }
                     notifyListener();
