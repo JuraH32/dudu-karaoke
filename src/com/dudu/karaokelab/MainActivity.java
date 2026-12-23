@@ -3737,7 +3737,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 && vocalRemover.isRunning() && !vocalRemover.isRootCaptureLive())) {
             txt = "CONNECTING…";
             col = UiKit.AMBER;
-        } else if (st.startsWith("WAITING")) {
+        } else if (st.startsWith("WAITING") || st.startsWith("PLAY")) {
             txt = "PLAY MUSIC…";
             col = UiKit.AMBER;
         } else if (st.startsWith("MUTING")) {
