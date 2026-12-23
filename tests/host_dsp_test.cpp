@@ -335,6 +335,33 @@ int main() {
                     musicTailMax, vocalPeak);
     }
 
+    // 8c. Idle-mic music bleed: loud bass/cymbal-heavy cabin music arriving in beats (so the floor tracker
+    //     alone cannot reject it), nobody singing. The current defaults must keep the gate shut; the
+    //     former ones (-30 dB, ratio 0.60) let it open. Thresholds include the +4 dB of Spotify Mix.
+    {
+        auto openFraction = [](float thrDb, float ratio) {
+            vox::NoiseGate g;
+            g.prepare(48000.0);
+            g.musicReject = true;
+            g.setThresholdDb(thrDb);
+            if (ratio > 0.f) g.bandRatioMin = ratio;
+            long open = 0;
+            const int n = 48000 * 6;
+            for (int i = 0; i < n; ++i) {
+                const double t = i / 48000.0;
+                const double beat = std::fmod(t, 0.5) < 0.25 ? 1.0 : 0.02;
+                g.process(float(beat * (0.30 * std::sin(2 * M_PI * 70.0 * t) + 0.08 * std::sin(2 * M_PI * 900.0 * t)
+                                      + 0.20 * std::sin(2 * M_PI * 8000.0 * t))));
+                if (i > 48000 && g.open) ++open;
+            }
+            return double(open) / double(n - 48000);
+        };
+        const double now = openFraction(-22.f, 0.f), old = openFraction(-26.f, 0.60f);
+        std::printf("[Test 8c] Idle-mic music bleed: gate open %.1f %% of the time (old defaults: %.1f %%)\n",
+                    100.0 * now, 100.0 * old);
+        assert(now == 0.0 && old > 0.2);
+    }
+
     // 8b. REGRESSION (duet gate ratchet): the music-floor tracker learned the singers' own voice
     //     while the gate was open and pushed effClose ABOVE the configured threshold, cutting both
     //     mics mid-note. Astra's exact steady synthetic duet (old code: closed ~1 s in, 70-73 % of
@@ -361,7 +388,8 @@ int main() {
                          xf * voice(t, 247.0, verse, 0.7));
         };
         struct Cfg { const char* name; float thr, makeup, pres; };
-        const Cfg cfgs[2] = {{"old Car -24 dB", -24.f, 5.0f, 1.5f}, {"new Car -30 dB", -30.f, 1.5f, 0.0f}};
+        const Cfg cfgs[3] = {{"old Car -24 dB", -24.f, 5.0f, 1.5f}, {"Car -30 dB", -30.f, 1.5f, 0.0f},
+                             {"default Car -26 dB", -26.f, 1.5f, 0.0f}};
         for (const Cfg& c : cfgs) {
             for (double a : {0.008, 0.012, 0.018}) {
                 const GateRun r = runCarChain(c.thr, c.makeup, c.pres, 3.0, 0.25, duet(a));

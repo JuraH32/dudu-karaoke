@@ -19,7 +19,13 @@ import android.util.Log;
 
 import com.dudu.karaokelab.mode.LocalAdbClient;
 
+import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -43,10 +49,21 @@ import java.util.regex.Pattern;
  *   original player render --> muted (AppOps PLAY_AUDIO ignore, or -90 dB DynamicsProcessing)
  * </pre>
  *
+ * Two capture sources feed that same pipeline:
+ * <ul>
+ *   <li><b>Root capture</b> ({@link #startWithRootCapture}, tried first): {@link RootAudioCaptureMain} runs as
+ *       uid 0 via the local adbd and streams PCM over a loopback socket. Works on Spotify, which opts out
+ *       of MediaProjection capture (flags 0x400). In its usual re-route mode the player is routed into the
+ *       capture instead of the speakers, so routing itself is the mute and AppOps is not touched.</li>
+ *   <li><b>MediaProjection</b> ({@link #start}): needs the consent dialog, silent for opted-out players.</li>
+ * </ul>
+ *
  * Safety contract:
  * <ul>
- *   <li>Signal first: the source is only muted after real audio (&gt; -58 dBFS for ~200 ms) was captured
+ *   <li>Signal first: the source is only muted (re-routed root capture: only declared active) after real audio (&gt; -58 dBFS for ~200 ms) was captured
  *       within 3 s; otherwise the session stops with an error and nothing is muted.</li>
+ *   <li>Re-routed root capture leaves nothing to restore: AudioService drops the policy when the helper
+ *       exits, and the helper exits when our socket closes (also if this app crashes).</li>
  *   <li>AppOps mute is journaled durably ({@code commit()}) in "dudu_vr_journal" BEFORE the shell
  *       command runs, and restored on stop / error / projection loss / panic / onDestroy / app launch
  *       / BOOT_COMPLETED. The journal is cleared only after the restored mode was read back.</li>
@@ -83,7 +100,15 @@ public final class VocalRemoverSession {
     private static final float FADE_MS = 20f;
 
     private static final int ST_OFF = 0, ST_STARTING = 1, ST_WAITING = 2, ST_MUTING = 3, ST_ACTIVE = 4, ST_ERROR = 5;
-    private static final int MUTE_NONE = 0, MUTE_APPOPS = 1, MUTE_DP = 2, MUTE_PREEXISTING = 3;
+    private static final int MUTE_NONE = 0, MUTE_APPOPS = 1, MUTE_DP = 2, MUTE_PREEXISTING = 3, MUTE_REROUTE = 4;
+
+    private static final int ROOT_ACCEPT_TIMEOUT_MS = 6000;
+    /** The helper sends a block every 10 ms (silence included), so a gap this long means it died or hung. */
+    private static final int ROOT_READ_TIMEOUT_MS = 3000;
+    private static final int ROOT_CHUNK_BYTES = CHUNK_FRAMES * 4;
+    /** Loopback backlog above this (100 ms) is dropped down to 20 ms so a stall never becomes permanent delay. */
+    private static final int ROOT_MAX_BACKLOG_BYTES = ROOT_CHUNK_BYTES * 10;
+    private static final int ROOT_KEEP_BACKLOG_BYTES = ROOT_CHUNK_BYTES * 2;
 
     /** Every AppOps transaction (mute / restore / recovery) runs serialized here (non-daemon so restore finishes on swipe-away). */
     private static final ExecutorService SHELL = Executors.newSingleThreadExecutor(r -> {
@@ -127,6 +152,93 @@ public final class VocalRemoverSession {
         }
     }
 
+    /** Where the worker loop reads 48 kHz stereo PCM16 from. */
+    private interface PcmSource {
+        /** Fills up to {@code buf.length} samples; returns the sample count or a negative AudioRecord error. */
+        int read(short[] buf) throws IOException;
+    }
+
+    /** Loopback link to the uid-0 {@link RootAudioCaptureMain} process. close() makes the helper exit. */
+    private static final class RootLink implements PcmSource {
+        private final ServerSocket server;
+        private Socket client;
+        private DataInputStream in;
+        private boolean closed = false;
+        private final byte[] raw = new byte[ROOT_CHUNK_BYTES];
+        volatile int pid = -1;
+        volatile boolean connected = false;
+        volatile boolean rerouted = false;
+        volatile long droppedBytes = 0;
+
+        RootLink() throws IOException {
+            server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+            server.setSoTimeout(ROOT_ACCEPT_TIMEOUT_MS);
+        }
+
+        int port() { return server.getLocalPort(); }
+
+        /** Blocks until the helper connected and announced a working capture ("DKVR" + mode byte). */
+        void awaitHelper() throws IOException {
+            Socket s;
+            try {
+                s = server.accept();
+            } catch (SocketTimeoutException e) {
+                throw new IOException("root capture helper did not connect");
+            }
+            synchronized (this) {
+                if (closed) {
+                    try { s.close(); } catch (IOException ignored) {}
+                    throw new IOException("stopped");
+                }
+                client = s;
+            }
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(ROOT_READ_TIMEOUT_MS);
+            in = new DataInputStream(s.getInputStream());
+            byte[] magic = new byte[RootAudioCaptureMain.MAGIC.length];
+            in.readFully(magic);
+            if (!Arrays.equals(magic, RootAudioCaptureMain.MAGIC)) throw new IOException("bad root capture header");
+            byte mode = in.readByte();
+            if (mode != RootAudioCaptureMain.MODE_TEE && mode != RootAudioCaptureMain.MODE_REROUTE) {
+                throw new IOException("unknown root capture mode " + mode);
+            }
+            rerouted = mode == RootAudioCaptureMain.MODE_REROUTE;
+            connected = true;
+        }
+
+        @Override public int read(short[] buf) throws IOException {
+            if (in.available() > ROOT_MAX_BACKLOG_BYTES) {
+                while (in.available() >= ROOT_KEEP_BACKLOG_BYTES + ROOT_CHUNK_BYTES) {
+                    in.readFully(raw);
+                    droppedBytes += raw.length;
+                }
+            }
+            try {
+                in.readFully(raw);
+            } catch (EOFException e) {
+                throw new IOException("root capture helper exited");
+            } catch (SocketTimeoutException e) {
+                throw new IOException("root capture helper stalled");
+            }
+            for (int i = 0; i < raw.length / 2; i++) {
+                buf[i] = (short) ((raw[2 * i] & 0xFF) | (raw[2 * i + 1] << 8));
+            }
+            return raw.length / 2;
+        }
+
+        /** Idempotent, any thread: wakes accept()/read() and makes the helper drop its AudioPolicy and exit. */
+        synchronized void close() {
+            closed = true;
+            try { server.close(); } catch (IOException ignored) {}
+            if (client != null) { try { client.close(); } catch (IOException ignored) {} }
+        }
+    }
+
+    public interface RootUnavailableListener {
+        /** Main thread. Root capture could not be established (nothing was muted); fall back to MediaProjection. */
+        void onRootCaptureUnavailable(String why);
+    }
+
     public interface Listener {
         /** Main thread. */
         void onVocalRemoverChanged(boolean running, String status);
@@ -149,6 +261,7 @@ public final class VocalRemoverSession {
     private final Context ctx;
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile Listener listener;
+    private volatile RootUnavailableListener rootUnavailableListener;
     private volatile MusicSessionDucker ducker;
 
     // Session state (guarded by "this" for structural changes; volatile for cross-thread reads)
@@ -164,6 +277,7 @@ public final class VocalRemoverSession {
     private MediaProjection projection;
     private MediaProjection.Callback projectionCallback;
     private volatile AudioHandles activeHandles;
+    private volatile RootLink rootLink;
     private Thread worker;
 
     private volatile float pct = 0f;
@@ -177,10 +291,16 @@ public final class VocalRemoverSession {
     }
 
     public void setListener(Listener l) { listener = l; }
+    public void setRootUnavailableListener(RootUnavailableListener l) { rootUnavailableListener = l; }
     /** Ducker used for the -90 dB fallback mute and to pause ordinary ducking while active. */
     public void setDucker(MusicSessionDucker d) { ducker = d; }
 
     public boolean isRunning() { return running; }
+    /** True once the uid-0 helper is connected and capturing. */
+    public boolean isRootCaptureLive() {
+        RootLink link = rootLink;
+        return running && link != null && link.connected;
+    }
     public float getPct() { return pct; }
     public String getTargetPackage() { return targetPkg; }
     /** Smoothed RMS of the captured (pre-removal) music in dBFS; -120 when not running. */
@@ -204,9 +324,11 @@ public final class VocalRemoverSession {
     public String statusSummary() {
         String s = getStatus();
         if (!running) return s;
-        return String.format(Locale.US, "%s · src=%s · %.1f dBFS · mute=%s · in %ds · stalls %d",
-            s, targetPkg == null ? "all media" : targetPkg, rmsDbfs, muteName(muteMethod),
-            (int) (framesIn / SAMPLE_RATE), writeStalls);
+        RootLink link = rootLink;
+        return String.format(Locale.US, "%s · via %s · src=%s · %.1f dBFS · mute=%s · in %ds · stalls %d · dropped %dms",
+            s, link != null ? "root" : "projection", targetPkg == null ? "all media" : targetPkg, rmsDbfs,
+            muteName(muteMethod), (int) (framesIn / SAMPLE_RATE), writeStalls,
+            link != null ? link.droppedBytes / (ROOT_CHUNK_BYTES / 10) : 0L);
     }
 
     private static String muteName(int m) {
@@ -214,6 +336,7 @@ public final class VocalRemoverSession {
             case MUTE_APPOPS: return "appops";
             case MUTE_DP: return "dp-90dB";
             case MUTE_PREEXISTING: return "pre-existing";
+            case MUTE_REROUTE: return "re-routed";
             default: return "none";
         }
     }
@@ -239,7 +362,7 @@ public final class VocalRemoverSession {
      */
     public synchronized boolean start(MediaProjection mp, float removalPct, float musicLevelPct) {
         final Thread prevWorker = worker;
-        if (running || activeHandles != null || projection != null) {
+        if (running || activeHandles != null || projection != null || rootLink != null) {
             stopInternal("restart", false);
         }
         setPct(removalPct);
@@ -259,6 +382,41 @@ public final class VocalRemoverSession {
             }
         };
         try { mp.registerCallback(projectionCallback, main); } catch (Throwable ignored) {}
+        final MediaProjection proj = mp;
+        launchWorkerLocked(() -> workerMain(gen, proj, null, prevWorker));
+        return true;
+    }
+
+    /**
+     * Starts the pipeline from the uid-0 {@link RootAudioCaptureMain} helper: no consent dialog, and it
+     * also captures players that opt out of MediaProjection (Spotify). Returns false only for immediate
+     * failures. If the helper cannot be reached the session ends without an error state and
+     * {@link RootUnavailableListener} is called; later failures arrive as "ERROR: ..." like {@link #start}.
+     *
+     * @param musicLevelPct Music slider; applied only while {@code karaokeActive} (else 100 %)
+     */
+    public synchronized boolean startWithRootCapture(int initialPct, float musicLevelPct, boolean karaokeActive) {
+        final Thread prevWorker = worker;
+        if (running || activeHandles != null || projection != null || rootLink != null) {
+            stopInternal("restart", false);
+        }
+        setPct(initialPct);
+        setMusicLevelPct(karaokeActive ? musicLevelPct : 100f);
+        lastError = "";
+        final RootLink link;
+        try {
+            link = new RootLink();
+        } catch (IOException e) {
+            Log.w(TAG, "Root capture: no loopback socket: " + e.getMessage());
+            return false;
+        }
+        final int gen = ++generation;
+        rootLink = link;
+        launchWorkerLocked(() -> workerMain(gen, null, link, prevWorker));
+        return true;
+    }
+
+    private void launchWorkerLocked(Runnable body) {
         running = true;
         stopRequested = false;
         muteMethod = MUTE_NONE;
@@ -266,11 +424,9 @@ public final class VocalRemoverSession {
         rmsDbfs = -120f;
         framesIn = framesOut = writeStalls = 0;
         state = ST_STARTING;
-        final MediaProjection proj = mp;
-        worker = new Thread(() -> workerMain(gen, proj, prevWorker), "DuduVocalRemover");
+        worker = new Thread(body, "DuduVocalRemover");
         worker.start();
         notifyListener();
-        return true;
     }
 
     private boolean failImmediate(String why) {
@@ -302,12 +458,13 @@ public final class VocalRemoverSession {
     private Future<?> stopInternal(String reason, boolean isError) {
         final Thread w;
         final AudioHandles handles;
+        final RootLink link;
         final MediaProjection mp;
         final MediaProjection.Callback mpCb;
         final int method;
         final boolean had;
         synchronized (this) {
-            had = running || activeHandles != null || projection != null || worker != null;
+            had = running || activeHandles != null || projection != null || rootLink != null || worker != null;
             stopRequested = true;
             running = false;
             generation++; // invalidates pending mute commands / callbacks of the old session
@@ -315,6 +472,8 @@ public final class VocalRemoverSession {
             worker = null;
             handles = activeHandles;
             activeHandles = null;
+            link = rootLink;
+            rootLink = null;
             mp = projection;
             projection = null;
             mpCb = projectionCallback;
@@ -331,6 +490,9 @@ public final class VocalRemoverSession {
             }
             if (had) Log.i(TAG, "Vocal removal stopping: " + reason + " (mute was " + muteName(method) + ")");
         }
+        // 0) Root capture: closing the sockets makes the helper drop its AudioPolicy (player back on the
+        //    speakers) and exit. The worker's finally block then reaps the PID on the teardown executor.
+        if (link != null) link.close();
         // 1) Immediately un-mute DP fallback & restore ordinary ducking (fast, non-blocking).
         MusicSessionDucker d = ducker;
         if (d != null) {
@@ -365,7 +527,8 @@ public final class VocalRemoverSession {
 
     // ==================== worker ====================
 
-    private void workerMain(final int gen, final MediaProjection mp, final Thread prevWorker) {
+    /** Exactly one of {@code mp} (MediaProjection capture) and {@code link} (root capture) is non-null. */
+    private void workerMain(final int gen, final MediaProjection mp, final RootLink link, final Thread prevWorker) {
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO); } catch (Throwable ignored) {}
         if (prevWorker != null && prevWorker != Thread.currentThread()) {
             try { prevWorker.join(300); } catch (InterruptedException ignored) {}
@@ -374,12 +537,24 @@ public final class VocalRemoverSession {
         try {
             resolveTarget();
             if (!isCurrent(gen)) return;
-            AudioRecord rec = buildRecord(mp, targetUid);
+            if (link != null) {
+                try {
+                    connectRootHelper(gen, link);
+                } catch (Throwable t) {
+                    if (isCurrent(gen)) {
+                        Log.w(TAG, "Root capture unavailable", t);
+                        rootUnavailable(gen, t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    }
+                    return;
+                }
+                if (!isCurrent(gen)) return;
+            }
+            final AudioRecord rec = link == null ? buildRecord(mp, targetUid) : null;
             AudioTrack trk;
             try {
                 trk = buildTrack();
             } catch (Throwable t) {
-                try { rec.release(); } catch (Throwable ignored) {}
+                if (rec != null) { try { rec.release(); } catch (Throwable ignored) {} }
                 throw t;
             }
             handles = new AudioHandles(rec, trk);
@@ -389,16 +564,18 @@ public final class VocalRemoverSession {
             }
             NativeAudioEngine.nativeVocalRemoverReset();
             NativeAudioEngine.nativeVocalRemoverSetPct(pct);
-            rec.startRecording();
-            if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
-                throw new IllegalStateException("capture did not start (is the player capture-allowed?)");
+            if (rec != null) {
+                rec.startRecording();
+                if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw new IllegalStateException("capture did not start (is the player capture-allowed?)");
+                }
             }
             trk.play();
             state = ST_WAITING;
             postNotify();
-            Log.i(TAG, "Capture+replay started: src=" + (targetPkg == null ? "all media" : targetPkg + " uid " + targetUid)
+            Log.i(TAG, "Capture+replay started via " + (link != null ? "root" : "projection") + ": src=" + (targetPkg == null ? "all media" : targetPkg + " uid " + targetUid)
                 + " track buf=" + trk.getBufferSizeInFrames() + " fr");
-            loop(gen, rec, trk);
+            loop(gen, link != null ? link : buf -> rec.read(buf, 0, buf.length, AudioRecord.READ_BLOCKING), trk);
         } catch (Throwable t) {
             String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
             Log.e(TAG, "Vocal removal worker failed: " + msg, t);
@@ -413,12 +590,87 @@ public final class VocalRemoverSession {
                 handles.stopUnblock();
                 handles.release();
             }
+            if (link != null) {
+                link.close();
+                reapRootHelper(link.pid);
+            }
         }
+    }
+
+    // ==================== root capture helper ====================
+
+    private void connectRootHelper(int gen, RootLink link) throws Exception {
+        // A leftover AppOps mute from an earlier session would make a re-routed capture silent.
+        if (hasPendingMuteRestore(ctx)) {
+            SHELL.submit(() -> restoreFromJournal(ctx)).get(8, TimeUnit.SECONDS);
+            if (!isCurrent(gen)) return;
+        }
+        final String out = LocalAdbClient.runAsRoot(rootLaunchCommand(link.port(), targetUid));
+        Matcher m = Pattern.compile("(\\d+)\\s*$").matcher(out.trim());
+        if (m.find()) link.pid = Integer.parseInt(m.group(1));
+        if (!isCurrent(gen)) return;
+        try {
+            link.awaitHelper();
+        } catch (IOException e) {
+            if (isCurrent(gen)) logRootHelperOutput();
+            throw e;
+        }
+        Log.i(TAG, "Root capture connected: pid " + link.pid + ", mode " + (link.rerouted ? "re-route" : "tee"));
+        if (link.rerouted) {
+            synchronized (this) {
+                if (!isCurrent(gen)) return; // stopInternal() already released the ducker
+                // The capture is taken after the session effects here, so ordinary ducking would be
+                // applied on top of the replay's own Music gain.
+                MusicSessionDucker d = ducker;
+                if (d != null) d.setReplayExclusive(true);
+            }
+        }
+    }
+
+    private String rootLaunchCommand(int port, int uid) {
+        // "exec" so that $! is the PID of app_process itself, not of a wrapper shell.
+        return "APK=$(pm path " + ctx.getPackageName() + " | head -n1 | cut -d: -f2); "
+            + "nohup sh -c \"export CLASSPATH='$APK'; exec app_process /system/bin "
+            + RootAudioCaptureMain.class.getName() + " " + port + " " + uid + " " + Process.myUid()
+            + " >/data/local/tmp/dudu_vr_root.log 2>&1\" </dev/null >/dev/null 2>&1 & echo $!";
+    }
+
+    /** Copies the helper's own log to logcat (covers failures before its Log calls work, e.g. a bad CLASSPATH). */
+    private static void logRootHelperOutput() {
+        try {
+            Log.w(TAG, "Root helper log:\n" + LocalAdbClient.runShell("tail -n 40 /data/local/tmp/dudu_vr_root.log"));
+        } catch (Throwable t) {
+            Log.w(TAG, "Root helper log unavailable: " + t.getMessage());
+        }
+    }
+
+    /** Kills the helper if it did not exit by itself after its socket closed. */
+    private static void reapRootHelper(final int pid) {
+        if (pid <= 1) return;
+        TEARDOWN.execute(() -> {
+            try {
+                // The cmdline check protects against PID reuse. adbd is still root here (we made it so);
+                // had it restarted since, init would have killed the helper along with it.
+                LocalAdbClient.runShell("for i in 1 2 3 4 5; do grep -q RootAudioCaptureMain /proc/" + pid
+                    + "/cmdline 2>/dev/null || exit 0; sleep 0.1; done; kill -9 " + pid);
+            } catch (Throwable t) {
+                Log.w(TAG, "Root helper cleanup skipped: " + t.getMessage());
+            }
+        });
+    }
+
+    private void rootUnavailable(final int gen, final String why) {
+        main.post(() -> {
+            if (gen != generation || !running) return;
+            stopInternal("root capture unavailable: " + why, false);
+            RootUnavailableListener l = rootUnavailableListener;
+            if (l != null) l.onRootCaptureUnavailable(why);
+        });
     }
 
     private boolean isCurrent(int gen) { return running && gen == generation; }
 
-    private void loop(final int gen, final AudioRecord rec, final AudioTrack trk) {
+    private void loop(final int gen, final PcmSource src, final AudioTrack trk) {
         final short[] in = new short[CHUNK_FRAMES * 2];
         final short[] out = new short[(CHUNK_FRAMES + 1024) * 2];
         final float fadeStep = 1f / (FADE_MS * 0.001f * SAMPLE_RATE);
@@ -431,8 +683,9 @@ public final class VocalRemoverSession {
         while (isCurrent(gen)) {
             int n;
             try {
-                n = rec.read(in, 0, in.length, AudioRecord.READ_BLOCKING);
+                n = src.read(in);
             } catch (Throwable t) {
+                if (!isCurrent(gen)) return; // stop() closed the source under us
                 failFromWorker(gen, "capture read: " + t.getMessage());
                 return;
             }
@@ -461,9 +714,13 @@ public final class VocalRemoverSession {
                 loudFrames = chunkDb > SIGNAL_DBFS ? loudFrames + frames : 0;
                 if (loudFrames >= SIGNAL_CONFIRM_FRAMES) {
                     signalOk = true;
-                    state = ST_MUTING;
-                    postNotify();
-                    requestSourceMute(gen);
+                    if (src instanceof RootLink && ((RootLink) src).rerouted) {
+                        activateRerouted(gen);
+                    } else {
+                        state = ST_MUTING;
+                        postNotify();
+                        requestSourceMute(gen);
+                    }
                 } else if (now - startMs > SIGNAL_WAIT_MS) {
                     failFromWorker(gen, "no music detected" + (targetPkg != null ? " from " + shortName(targetPkg) : "")
                         + " — press play, then move the slider again");
@@ -638,6 +895,21 @@ public final class VocalRemoverSession {
     }
 
     // ==================== source mute (AppOps first, -90 dB DynamicsProcessing fallback) ====================
+
+    /**
+     * Re-routed root capture: the player already left the speakers when the helper registered its policy.
+     * AppOps / DynamicsProcessing must stay untouched, they would silence the captured signal too.
+     */
+    private void activateRerouted(int gen) {
+        synchronized (this) {
+            if (!isCurrent(gen) || stopRequested) return;
+            muteMethod = MUTE_REROUTE;
+            activeAtMs = SystemClock.elapsedRealtime();
+            state = ST_ACTIVE;
+        }
+        postNotify();
+        Log.i(TAG, "Source re-routed into the capture; replay fading in");
+    }
 
     private void requestSourceMute(final int gen) {
         final String pkg = targetPkg;

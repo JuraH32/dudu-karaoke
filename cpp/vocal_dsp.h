@@ -99,7 +99,7 @@ struct NoiseGate {
     float closeThr = dbToLin(-36.0);
     float floorGain = dbToLin(-60.0);
     float adaptiveMarginLin = dbToLin(8.0);  // voice must exceed tracked music floor by +8.0 dB to open
-    float bandRatioMin = 0.60f;              // reject pure sub-bass (<110Hz) / cymbal (>5.5kHz) bleed without cutting chest voice
+    float bandRatioMin = 0.78f;              // reject pure sub-bass (<110Hz) / cymbal (>5.5kHz) bleed without cutting chest voice
     float atk = 0.f, rel = 0.f, gOpen = 0.f, gClose = 0.f;
     float floorRise = 0.f, floorFall = 0.f, outAtk = 0.f, outRel = 0.f, voiceDomCoef = 0.f;
     float env = 0.f, floorEnv = 0.f, outEnv = 0.f, g = 0.f;

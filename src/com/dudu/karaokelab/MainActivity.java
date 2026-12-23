@@ -113,7 +113,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private float slapDelayMs = 95.0f;
     private float slapFeedback = 0.18f;
     private float hpfHz = 170f;
-    private float gateThrDb = -30f;      // Spotify Mix ON adds +4 dB -> opens at -26 dBFS (quiet verses stay open)
+    private float gateThrDb = -26f;      // Spotify Mix ON adds +4 dB -> opens at -22 dBFS (idle music bleed stays shut)
     private boolean gateEnabled = true;
     private float eqPresDb = 0.0f;       // no presence boost: it added open-mic loop gain right in the tweeter howl band
     private float eqAirDb = 0f;
@@ -128,6 +128,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     // Car anti-feedback A/B state (0 added latency; persisted; pushed via nativeSetAntiFeedbackParams)
     private static final String UI_PREFS = "dudu_simple_ui";
     private static final float CABIN_LPF_HZ = 7000f;
+    /** Noise-gate threshold (dB) as set by the user: Music Reject pills, Advanced slider or a tapped preset. */
+    private static final String PREF_GATE_THR = "gate_thr_db";
+    private static final int REJECT_LOW_DB = -32, REJECT_MED_DB = -26, REJECT_HIGH_DB = -20;
     private int afShiftHzSel = 4;          // 0 = OFF, else +2 / +4 / +6 Hz
     private boolean afSplit = true;        // true = split band (>1.1 kHz only), false = full band
     private boolean afsEnabled = true;     // auto dynamic notch bank
@@ -162,6 +165,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private LinearLayout simpleAfBody;
     private boolean simpleAfExpanded = false;
     private final Button[] fxBtns = new Button[3];
+    private LinearLayout musicRejectSeg;
     private SeekBar simpleMicSb, simpleMusicSb, simpleEchoSb, advMicSb, advSpotifySb;
     private static final Set<String> ENGINEERING_AUTORUNS = new HashSet<>(Arrays.asList(
         "sweep_full", "sweep_quick", "single", "repair_speakers", "test_car_mode", "usb_perm", "usb_e2", "usb_e3", "advanced"));
@@ -203,6 +207,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private VocalRemoverSession vocalRemover;
     private float vocalRemovalPct = 0f; // 0 = OFF
     private boolean vrProjectionPending = false;
+    private boolean vrRootForeground = false; // foreground service requested for the running root capture
     private SeekBar simpleVrSb;
     private TextView simpleVrStatusTv;
     private TextView vrDiagTv;
@@ -352,7 +357,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         vocalRemover = VocalRemoverSession.get(this);
         vocalRemover.setDucker(musicDucker);
         vocalRemover.setListener((running, status) -> {
+            if (running && !vrRootForeground && vocalRemover.isRootCaptureLive()) {
+                // Keeps the replay alive while Spotify / Maps is in front (reuses the music-capture foreground
+                // state). Only once the helper is connected: an instant root failure would otherwise stop the
+                // service before it reached startForeground(), which crashes the app.
+                vrRootForeground = true;
+                KaraokeService.startForProjection(this, activeConfig.shortSummary());
+            }
             if (!running) {
+                vrRootForeground = false;
                 mainHandler.removeCallbacks(vrStopDebounce);
                 if (!vrProjectionPending && (musicBridge == null || !musicBridge.isRunning())) {
                     KaraokeService.stopProjection(this);
@@ -360,6 +373,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 if (status.startsWith("ERROR") && !isFinishing()) toast("Vocal Removal " + status);
             }
             updateVocalRemovalUi();
+        });
+        vocalRemover.setRootUnavailableListener(why -> {
+            Log.w("DUDU_VR", "Root capture unavailable (" + why + "), falling back to MediaProjection");
+            if (isFinishing() || isDestroyed() || vocalRemovalPct <= 0f || vocalRemover.isRunning()) return;
+            requestVocalRemovalProjection();
         });
         if (vocalRemover.isRunning()) vocalRemovalPct = vocalRemover.getPct(); // activity re-created
 
@@ -637,6 +655,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         mainHandler.removeCallbacks(vrStopDebounce);
         if (vocalRemover != null) {
             vocalRemover.setListener(null);
+            vocalRemover.setRootUnavailableListener(null);
             // Wait up to 350 ms on the non-daemon AppOps restore thread so swiping away never leaves Spotify muted.
             vocalRemover.stopAndAwaitRestore("activity destroyed", 350);
         }
@@ -973,7 +992,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         simpleMusicSb = (SeekBar) musRow.getTag();
         right.addView(musRow);
 
-        // Live Vocal Removal: update % live during drag, trigger MediaProjection consent ONLY on release / step tap!
+        // Live Vocal Removal: update % live during drag, start the capture ONLY on release / step tap!
         LinearLayout vrRow = UiKit.sliderRow(this, "Vocal Removal", 0f, 100f, 5f, vocalRemovalPct, "%",
             v -> { if (!syncingSliders) onVocalRemovalSliderDrag(v); },
             v -> { if (!syncingSliders) onVocalRemovalSliderRelease(v); });
@@ -982,6 +1001,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         simpleVrStatusTv.setPadding(UiKit.dp(this, 6), 0, UiKit.dp(this, 10), 0);
         ((LinearLayout) vrRow.getChildAt(0)).addView(simpleVrStatusTv, 1); // right next to the label
         right.addView(vrRow);
+
+        musicRejectSeg = UiKit.segmentedRow(this, "Music Reject (raise if music leaks through an idle mic)",
+            new String[] { "Low", "Med", "High" }, new int[] { REJECT_LOW_DB, REJECT_MED_DB, REJECT_HIGH_DB },
+            musicRejectStep(), v -> { setGateThreshold(v); syncVocalSliders(); });
+        right.addView(musicRejectSeg);
 
         LinearLayout echoRow = UiKit.sliderRow(this, "Echo / Reverb", 0f, 60f, 2f, reverbWet * 100f, "%", v -> {
             if (!syncingSliders) {
@@ -1735,7 +1759,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         slapDelaySb = (SeekBar) sdRow.getTag(); col3.addView(sdRow);
         LinearLayout hpRow = UiKit.sliderRow(this, "High-Pass Filter", 60f, 180f, 10f, hpfHz, "Hz", v -> { if (!syncingSliders) { hpfHz = v; pushVocalParams(); } });
         hpfSb = (SeekBar) hpRow.getTag(); col3.addView(hpRow);
-        LinearLayout gtRow = UiKit.sliderRow(this, "Noise Gate (Music Reject)", -54f, -6f, 2f, gateThrDb, "dB", v -> { if (!syncingSliders) { gateThrDb = v; pushVocalParams(); } });
+        LinearLayout gtRow = UiKit.sliderRow(this, "Noise Gate (Music Reject)", -54f, -6f, 2f, gateThrDb, "dB", v -> { if (!syncingSliders) { setGateThreshold(v); syncVocalSliders(); } });
         gateSb = (SeekBar) gtRow.getTag(); col3.addView(gtRow);
         LinearLayout epRow = UiKit.sliderRow(this, "EQ Presence", -6f, 9f, 1f, eqPresDb, "dB", v -> { if (!syncingSliders) { eqPresDb = v; pushVocalParams(); } });
         eqPresSb = (SeekBar) epRow.getTag(); col3.addView(epRow);
@@ -1755,7 +1779,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             compThrDb = -22f; compRatio = 2.8f; compMakeupDb = 4f;
             reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 1) { // Car Karaoke (default: dry/zero-echo for 2 mics, feedback-safe, strong music reject)
-            hpfHz = 170f; eqPresDb = 0f; eqAirDb = 0f; gateThrDb = -30f;
+            hpfHz = 170f; eqPresDb = 0f; eqAirDb = 0f; gateThrDb = -26f;
             compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 1.5f;
             reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 2) { // Hall Echo
@@ -1769,6 +1793,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             slapDelayMs = (lastMeasuredRtMs > 20.0 && lastMeasuredRtMs < 150.0)
                 ? (float) Math.max(35.0, Math.min(160.0, lastMeasuredRtMs + 10.0)) : 65f;
         }
+        if (showToast) saveGateThreshold();                              // tapped preset: its gate becomes the user's choice
+        else gateThrDb = uiPrefs().getFloat(PREF_GATE_THR, gateThrDb);   // startup / automatic switch: keep the user's choice
         for (int i = 0; i < presetBtns.length; i++) {
             boolean a = (i == idx);
             presetBtns[i].setBackground(UiKit.roundedBg(this, a ? UiKit.CYAN : UiKit.PANEL_ALT, a ? UiKit.CYAN : UiKit.BORDER, 8));
@@ -1801,7 +1827,24 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         } finally {
             syncingSliders = false;
         }
+        if (musicRejectSeg != null) UiKit.updateSegmented(this, musicRejectSeg, musicRejectStep());
         refreshEffectButtons();
+    }
+
+    private void setGateThreshold(float db) {
+        gateThrDb = db;
+        pushVocalParams();
+        saveGateThreshold();
+    }
+
+    private void saveGateThreshold() {
+        uiPrefs().edit().putFloat(PREF_GATE_THR, gateThrDb).apply();
+    }
+
+    /** Music Reject pill nearest to the current gate threshold (the Advanced slider can sit in between). */
+    private int musicRejectStep() {
+        if (gateThrDb < (REJECT_LOW_DB + REJECT_MED_DB) / 2f) return REJECT_LOW_DB;
+        return gateThrDb < (REJECT_MED_DB + REJECT_HIGH_DB) / 2f ? REJECT_MED_DB : REJECT_HIGH_DB;
     }
 
     private static void setSliderVal(SeekBar sb, float min, float step, float val) {
@@ -3198,7 +3241,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         updateVocalRemovalUi();
     }
 
-    /** Live drag handler: updates depth when already running; NEVER fires MediaProjection consent mid-drag. */
+    /** Live drag handler: updates depth when already running; NEVER starts a capture mid-drag. */
     private void onVocalRemovalSliderDrag(float v) {
         vocalRemovalPct = v;
         mainHandler.removeCallbacks(vrStopDebounce);
@@ -3211,7 +3254,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         updateVocalRemovalUi();
     }
 
-    /** Finger-lift / step-button handler: launches MediaProjection consent only when the user settles on > 0%. */
+    /** Finger-lift / step-button handler: starts the capture only when the user settles on > 0%. */
     private void onVocalRemovalSliderRelease(float v) {
         vocalRemovalPct = v;
         mainHandler.removeCallbacks(vrStopDebounce);
@@ -3220,9 +3263,24 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (v <= 0f) {
             if (vocalRemover.isRunning()) vocalRemover.stop("slider 0%");
         } else if (!vocalRemover.isRunning() && !vrProjectionPending) {
-            requestVocalRemovalProjection();
+            startVocalRemovalCapture();
         }
         updateVocalRemovalUi();
+    }
+
+    /** Root capture first (no consent dialog, works on Spotify); MediaProjection consent only if it is unavailable. */
+    private void startVocalRemovalCapture() {
+        stopMusicBridgeForVocalRemoval();
+        if (!vocalRemover.startWithRootCapture(Math.round(vocalRemovalPct), spotifyLevelPct, karaokeOn)) {
+            requestVocalRemovalProjection();
+        }
+    }
+
+    private void stopMusicBridgeForVocalRemoval() {
+        if (musicBridge != null && (musicBridge.isRunning() || musicCaptureStarting)) {
+            musicBridge.stop("vocal removal");
+            toast("E3 Music Capture stopped (Vocal Removal uses the capture)");
+        }
     }
 
     private void requestVocalRemovalProjection() {
@@ -3232,10 +3290,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             setVocalRemovalSliderSilently(0f);
             return;
         }
-        if (musicBridge != null && (musicBridge.isRunning() || musicCaptureStarting)) {
-            musicBridge.stop("vocal removal");
-            toast("E3 Music Capture stopped (Vocal Removal uses the capture)");
-        }
+        stopMusicBridgeForVocalRemoval();
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mpm == null) {
             toast("MediaProjection not available");
