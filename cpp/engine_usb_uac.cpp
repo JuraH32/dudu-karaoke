@@ -54,6 +54,7 @@ public:
 
     bool open(const EngineConfig& cfg, SharedEngineState& st) override {
         close();
+        closed_.store(false, std::memory_order_release);
         st_ = &st;
         cfg_ = cfg;
         const int64_t t0 = nowMonoNs();
@@ -122,8 +123,6 @@ public:
             }
             outNumUrbs_ = 3;
             inNumUrbs_ = std::clamp(int(std::ceil(24.0 / std::max(0.25, inUrbMs_))), 8, 64);
-            reapGuard_ = inNumUrbs_;
-            reapInCallback_ = false;
 
             allocIsoUrbs(inUrbs_, inEp_, inMaxPkt_, inPktsPerUrb_, inNumUrbs_, false);
             allocIsoUrbs(outUrbs_, outEp_, outMaxPkt_, outPktsPerUrb_, outNumUrbs_, true);
@@ -250,11 +249,9 @@ public:
         }
 
         // Dedicated SCHED_FIFO / nice(-19) reaper thread wakes every 1 ms without stalling FastMixer's 5 ms callback!
-        reapInCallback_ = false;
         const double coverMs = 16.0;
         const int maxUrbs = 32;
         inNumUrbs_ = std::clamp(int(std::ceil(coverMs / std::max(0.25, inUrbMs_))), 8, maxUrbs);
-        reapGuard_ = inNumUrbs_;
 
         allocIsoUrbs(inUrbs_, inEp_, inMaxPkt_, inPktsPerUrb_, inNumUrbs_, false);
         sizeUsbScratch();
@@ -291,7 +288,7 @@ public:
             st.tel.usbServicePeriodUs = inPeriodUs_;
             st.tel.usbPktsPerUrb = inPktsPerUrb_;
             st.tel.usbNumUrbs = inNumUrbs_;
-            st.tel.usbReapInCbActual = reapInCallback_;
+            st.tel.usbReapInCbActual = false;
             st.tel.repInMs = inUrbMs_ + double(inPeriodUs_) * 1e-3;
             st.tel.tsSourceIn = "usbfs";
         }
@@ -303,7 +300,7 @@ public:
     }
 
     bool start() override {
-        if (!st_ || fd_ < 0 || inUrbs_.empty()) return false;
+        if (!st_ || fd_ < 0 || inUrbs_.empty() || running_.load() || outstanding() != 0) return false;
         stopFlag_.store(false, std::memory_order_relaxed);
         running_.store(true, std::memory_order_release);
         usbDisconnected_.store(false, std::memory_order_relaxed);
@@ -311,23 +308,19 @@ public:
         outTid_.store(0, std::memory_order_relaxed);
         outFracAccum_ = 0.0;
         wasTesting_ = false;
-        submitErrLogs_ = 0;
         startupDiscardFrames_ = int(std::lround(0.030 * double(inRate_))); // discard 30 ms startup junk
-        inFlightUrbs_.store(0, std::memory_order_relaxed);
-
-        int submittedIn = 0;
+        pollReapErrors_.store(0, std::memory_order_relaxed);
         for (auto* u : inUrbs_) {
             if (submitUrb(u) < 0) {
                 int err = errno;
-                if ((err == ENOSPC || err == EFBIG) && submittedIn >= 8) {
-                    KLOGW("USB HC capped ISO IN URBs at %d (errno=%d); continuing safely", submittedIn, err);
+                if ((err == ENOSPC || err == EFBIG) && inFlightIn_ >= 8) {
+                    KLOGW("USB HC capped ISO IN URBs at %d (errno=%d); continuing safely", inFlightIn_, err);
                     break;
                 }
-                failStart("USBDEVFS_SUBMITURB IN failed (" + std::to_string(submittedIn) + " in flight): " + errnoText(err));
+                failStart("USBDEVFS_SUBMITURB IN failed (" + std::to_string(inFlightIn_) + " in flight): " + errnoText(err));
                 return false;
             }
-            submittedIn++;
-            inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
+            inFlightIn_++;
         }
 
         if (isDuplexUsb_) {
@@ -338,30 +331,34 @@ public:
                     failStart("USBDEVFS_SUBMITURB OUT failed: " + errnoText(err));
                     return false;
                 }
-                inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
+                ++inFlightOut_;
             }
-            usbThread_ = std::thread(&UsbUacBackend::usbDuplexLoop, this);
-        } else {
-            if (!reapInCallback_) {
-                usbThread_ = std::thread(&UsbUacBackend::usbInReaperLoop, this);
+        }
+        try {
+            usbThread_ = std::thread(&UsbUacBackend::usbReaperLoop, this);
+            if (!isDuplexUsb_) {
+                const auto r = AAudioStream_requestStart(outStream_);
+                if (r != AAUDIO_OK) {
+                    failStart(std::string("AAudio out start failed: ") + AAudio_convertResultToText(r));
+                    return false;
+                }
             }
-            aaudio_result_t r = AAudioStream_requestStart(outStream_);
-            if (r != AAUDIO_OK) {
-                failStart(std::string("AAudio out start failed: ") + AAudio_convertResultToText(r));
-                return false;
-            }
+            // Both USB modes publish snapshots. No external thread polls a stream.
             telemThread_ = std::thread(&UsbUacBackend::telemetryLoop, this);
+        } catch (const std::system_error& e) {
+            failStart(std::string("USB worker start failed: ") + e.what());
+            return false;
         }
 
         {
             std::lock_guard<std::mutex> lk(st_->telMutex);
-            st_->tel.running = true;
+            st_->tel.running = !usbDisconnected_.load(std::memory_order_acquire);
         }
         return true;
     }
 
-    // Teardown order: stop flag (no more resubmits) -> stop AAudio OUT (callback stops reaping) ->
-    // join reaper thread -> discard + drain every in-flight URB -> (close() frees buffers).
+    // Join the sole telemetry reader before stopping AAudio. Join the USB
+    // worker before draining any requests still owned by the kernel.
     void stop() override {
         stopFlag_.store(true, std::memory_order_release);
         running_.store(false, std::memory_order_release);
@@ -380,17 +377,18 @@ public:
     }
 
     void close() override {
+        if (closed_.exchange(true, std::memory_order_acq_rel)) return;
         stop();
         if (outStream_) { AAudioStream_close(outStream_); outStream_ = nullptr; }
         adpf_.close();
-        if (inFlightUrbs_.load(std::memory_order_acquire) > 0) {
+        if (outstanding() > 0) {
             // The kernel still owns these URBs; a later REAPURB would write into freed memory.
             // Leaking a few KB is the safe choice.
             KLOGE("USB close: %d URBs still in flight after drain; leaking URB buffers instead of freeing",
-                  inFlightUrbs_.load(std::memory_order_relaxed));
+                  outstanding());
             inUrbs_.clear();
             outUrbs_.clear();
-            inFlightUrbs_.store(0, std::memory_order_relaxed);
+            inFlightIn_ = inFlightOut_ = 0;
         }
         freeIsoUrbs(inUrbs_);
         freeIsoUrbs(outUrbs_);
@@ -399,8 +397,10 @@ public:
             std::lock_guard<std::mutex> lk(st_->telMutex);
             st_->tel.open = false;
         }
+        st_ = nullptr;
     }
 
+private:
     void pollTelemetry(SharedEngineState& st) override {
         if (!running_.load(std::memory_order_acquire)) return;
         double repOut = -1.0;
@@ -430,7 +430,9 @@ public:
         st.tel.usbOutUrbErr = st.usbOutUrbErr.load(std::memory_order_relaxed);
         st.tel.usbSubmitErrIn = st.usbSubmitErrIn.load(std::memory_order_relaxed);
         st.tel.usbSubmitErrOut = st.usbSubmitErrOut.load(std::memory_order_relaxed);
-        st.tel.liveUnderruns = st.resampler.underruns;
+        st.tel.usbPollReapErrors = pollReapErrors_.load(std::memory_order_relaxed);
+        st.tel.liveUnderruns = st.resampler.underruns.load(std::memory_order_relaxed);
+        if (usbDisconnected_.load(std::memory_order_acquire)) st.tel.running = false;
         st.tel.xrunsIn = int32_t(st.tel.usbSubmitErrIn);
         if (isDuplexUsb_) {
             st.tel.xrunsOut = int32_t(st.tel.usbOutPacketsErr + st.tel.usbSubmitErrOut);
@@ -441,19 +443,18 @@ public:
             st.tel.musicPushedFrames = st.musicPushedFrames.load(std::memory_order_relaxed);
         }
         st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, inRate_);
-        st.tel.ringMarginMs = 1000.0 * st.resampler.margin / std::max(1, inRate_);
-        st.tel.driftPpm = (st.resampler.lastRatio / std::max(1e-9, st.resampler.baseRatio) - 1.0) * 1e6;
+        st.tel.ringMarginMs = 1000.0 * st.resampler.margin.load(std::memory_order_relaxed) / std::max(1, inRate_);
+        st.tel.driftPpm = (st.resampler.lastRatio.load(std::memory_order_relaxed) / std::max(1e-9, st.resampler.baseRatio) - 1.0) * 1e6;
         st.tel.cbMaxWorkMs = st.cbMaxWorkMs.load(std::memory_order_relaxed);
         st.tel.repInMs = inUrbMs_ + double(inPeriodUs_) * 1e-3;
         if (outStream_) {
             if (hasOutTs) { st.tel.repOutMs = repOut; st.tel.tsSourceOut = "hal"; }
             st.tel.xrunsOut = xrunsOut;
             st.tel.actualBufOut = actualBufOut;
-            st.tel.adpfActive = (adpf_.session != nullptr);
+            st.tel.adpfActive = (adpf_.session.load(std::memory_order_acquire) != nullptr);
         }
     }
 
-private:
     void setErr(const std::string& msg) {
         KLOGE("USB UAC: %s", msg.c_str());
         if (!st_) return;
@@ -468,42 +469,62 @@ private:
         stop();
     }
 
+    // Before launch / after join the lifecycle thread owns these counts.
+    // While running only the USB reaper updates them.
+    int outstanding() const { return inFlightIn_ + inFlightOut_; }
+
     void discardAndDrainUrbs() {
-        if (fd_ < 0 || inFlightUrbs_.load(std::memory_order_acquire) <= 0) return;
+        if (fd_ < 0 || outstanding() <= 0) return;
         for (auto* u : inUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
         for (auto* u : outUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
         struct pollfd pfd{fd_, POLLOUT, 0};
         const int64_t deadline = nowMonoNs() + 200000000LL;
-        while (inFlightUrbs_.load(std::memory_order_relaxed) > 0 && nowMonoNs() < deadline) {
+        while (outstanding() > 0 && nowMonoNs() < deadline) {
             struct usbdevfs_urb* done = nullptr;
             if (ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
-                inFlightUrbs_.fetch_sub(1, std::memory_order_relaxed);
+                if (!done) break;
+                if (done->endpoint == inEp_) --inFlightIn_;
+                else --inFlightOut_;
                 continue;
             }
             const int err = errno;
             if (err == ENODEV || err == ESHUTDOWN) {
                 // Device gone: usbfs already killed and gave back every URB.
-                inFlightUrbs_.store(0, std::memory_order_relaxed);
+                inFlightIn_ = inFlightOut_ = 0;
                 break;
             }
             pfd.revents = 0;
+            if (err == EINTR) continue;
+            if (err != EAGAIN) break;
             if (poll(&pfd, 1, 10) < 0 && errno != EINTR) break;
+            if (pfd.revents & POLLNVAL) break;
         }
-        const int left = inFlightUrbs_.load(std::memory_order_relaxed);
+        const int left = outstanding();
         if (left > 0) KLOGE("USB stop: %d URBs not reaped within 200 ms", left);
     }
 
-    // Resubmit failure accounting (reaper thread). Never silent: counted + first few logged.
-    void onResubmitFailed(bool isOut, int err) {
-        if (isOut) st_->usbSubmitErrOut.fetch_add(1, std::memory_order_relaxed);
-        else st_->usbSubmitErrIn.fetch_add(1, std::memory_order_relaxed);
-        if (submitErrLogs_ < 8) {
-            submitErrLogs_++;
-            KLOGW("USB %s URB resubmit failed: errno=%d", isOut ? "OUT" : "IN", err);
-        }
-        if (err == ENODEV || err == ESHUTDOWN) {
-            usbDisconnected_.store(true, std::memory_order_relaxed);
-            st_->rtErrorCode.store(-err, std::memory_order_release);
+    void requestRecovery(int err) {
+        st_->rtErrorCode.store(-err, std::memory_order_release);
+        usbDisconnected_.store(true, std::memory_order_release);
+    }
+
+    void resubmit(struct usbdevfs_urb* done, bool isOut) {
+        int& depth = isOut ? inFlightOut_ : inFlightIn_;
+        for (int attempt = 0; ; ++attempt) {
+            if (stopFlag_.load(std::memory_order_acquire)) return;
+            if (submitUrb(done) == 0) {
+                ++depth;
+                return;
+            }
+            const int err = errno;
+            auto& errors = isOut ? st_->usbSubmitErrOut : st_->usbSubmitErrIn;
+            errors.fetch_add(1, std::memory_order_relaxed);
+            if (attempt < 2 && (err == EINTR || err == EAGAIN)) continue;
+            // Keep at least two playback requests queued and the same eight
+            // capture requests required when the host controller caps startup.
+            if (err == ENODEV || err == ESHUTDOWN || err == EBADF || depth < (isOut ? 2 : 8))
+                requestRecovery(err);
+            return;
         }
     }
 
@@ -635,29 +656,6 @@ private:
         }
     }
 
-    void reapInNonBlocking() {
-        if (fd_ < 0 || usbDisconnected_.load(std::memory_order_relaxed)) return;
-        struct usbdevfs_urb* done = nullptr;
-        int guard = 0;
-        while (guard++ < reapGuard_ && ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
-            const int64_t tReap = nowMonoNs();
-            inFlightUrbs_.fetch_sub(1, std::memory_order_relaxed);
-            if (!done) break;
-            if (done->status == -ENODEV || done->status == -ESHUTDOWN) {
-                usbDisconnected_.store(true, std::memory_order_relaxed);
-                st_->rtErrorCode.store(done->status, std::memory_order_release);
-                break;
-            }
-            if (done->status != -ENOENT) {
-                processCompletedInUrb(done, tReap);
-                if (!stopFlag_.load(std::memory_order_acquire)) {
-                    if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
-                    else onResubmitFailed(false, errno);
-                }
-            }
-        }
-    }
-
     void fillOutUrb(struct usbdevfs_urb* u, bool silent) {
         auto* st = st_;
         const int64_t tNow = nowMonoNs();
@@ -729,7 +727,7 @@ private:
                     dst[1] = uint8_t((s >> 8) & 0xFF);
                     dst[2] = uint8_t((s >> 16) & 0xFF);
                 } else {
-                    int32_t s = int32_t(std::lrintf(chVal * 2147483647.f));
+                    int32_t s = pcm32(chVal);
                     dst[0] = uint8_t(s & 0xFF);
                     dst[1] = uint8_t((s >> 8) & 0xFF);
                     dst[2] = uint8_t((s >> 16) & 0xFF);
@@ -757,59 +755,47 @@ private:
         }
     }
 
-    void usbInReaperLoop() {
+    void usbReaperLoop() {
         setpriority(PRIO_PROCESS, 0, -19);
         struct pollfd pfd{fd_, POLLOUT, 0};
         while (!stopFlag_.load(std::memory_order_acquire) && !usbDisconnected_.load(std::memory_order_relaxed)) {
-            int pr = poll(&pfd, 1, 15);
-            if (pr > 0) {
-                if (pfd.revents & (POLLHUP | POLLERR)) {
-                    usbDisconnected_.store(true, std::memory_order_relaxed);
-                    st_->rtErrorCode.store(-ENODEV, std::memory_order_release);
-                    break;
-                }
-                reapInNonBlocking();
-            }
-        }
-    }
-
-    void usbDuplexLoop() {
-        setpriority(PRIO_PROCESS, 0, -19);
-        struct pollfd pfd{fd_, POLLOUT, 0};
-        while (!stopFlag_.load(std::memory_order_acquire) && !usbDisconnected_.load(std::memory_order_relaxed)) {
-            int pr = poll(&pfd, 1, 15);
-            if (pr <= 0) continue;
-            if (pfd.revents & (POLLHUP | POLLERR)) {
-                usbDisconnected_.store(true, std::memory_order_relaxed);
-                st_->rtErrorCode.store(-ENODEV, std::memory_order_release);
+            const int pr = poll(&pfd, 1, 15);
+            if (pr == 0) continue;
+            if (pr < 0 || (pfd.revents & (POLLNVAL | POLLHUP | POLLERR))) {
+                const int err = pr < 0 ? errno : ((pfd.revents & POLLNVAL) ? EBADF : ENODEV);
+                if (err == EINTR) continue;
+                pollReapErrors_.fetch_add(1, std::memory_order_relaxed);
+                requestRecovery(err);
                 break;
             }
-            struct usbdevfs_urb* done = nullptr;
-            while (ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done) == 0) {
-                const int64_t tReap = nowMonoNs();
-                inFlightUrbs_.fetch_sub(1, std::memory_order_relaxed);
-                if (!done) break;
-                if (done->status == -ENODEV || done->status == -ESHUTDOWN) {
-                    usbDisconnected_.store(true, std::memory_order_relaxed);
-                    st_->rtErrorCode.store(done->status, std::memory_order_release);
+            for (int i = 0; i < inNumUrbs_ + outNumUrbs_; ++i) {
+                if (stopFlag_.load(std::memory_order_acquire) || usbDisconnected_.load(std::memory_order_relaxed)) break;
+                struct usbdevfs_urb* done = nullptr;
+                const int result = ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done);
+                if (result < 0 || !done) {
+                    const int err = result < 0 ? errno : EIO;
+                    if (err == EAGAIN) break; // completion queue empty
+                    if (err == EINTR) continue;
+                    pollReapErrors_.fetch_add(1, std::memory_order_relaxed);
+                    requestRecovery(err);
                     break;
                 }
-                if (done->status == -ENOENT) continue;
-                intptr_t tag = reinterpret_cast<intptr_t>(done->usercontext);
-                if (tag < 1000) {
-                    processCompletedInUrb(done, tReap);
-                    if (!stopFlag_.load(std::memory_order_acquire)) {
-                        if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
-                        else onResubmitFailed(false, errno);
-                    }
-                } else {
-                    accountOutUrb(done);
-                    if (!stopFlag_.load(std::memory_order_acquire)) {
-                        fillOutUrb(done, false);
-                        if (submitUrb(done) == 0) inFlightUrbs_.fetch_add(1, std::memory_order_relaxed);
-                        else onResubmitFailed(true, errno);
-                    }
+                const bool isOut = done->endpoint != inEp_;
+                if (isOut) --inFlightOut_;
+                else --inFlightIn_;
+                if (done->status == -ENODEV || done->status == -ESHUTDOWN || done->status == -ENOENT) {
+                    auto& errors = isOut ? st_->usbOutUrbErr : st_->usbInUrbErr;
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                    requestRecovery(-done->status);
+                    break;
                 }
+                if (isOut) {
+                    accountOutUrb(done);
+                    fillOutUrb(done, false);
+                } else {
+                    processCompletedInUrb(done, nowMonoNs());
+                }
+                resubmit(done, isOut);
             }
         }
     }
@@ -822,17 +808,14 @@ private:
             self->outTid_.store(int32_t(syscall(SYS_gettid)), std::memory_order_release);
         }
 
-        if (self->stopFlag_.load(std::memory_order_acquire)) {
+        if (self->stopFlag_.load(std::memory_order_acquire) || self->usbDisconnected_.load(std::memory_order_acquire)) {
             std::memset(audioData, 0, sizeof(float) * size_t(numFrames) * size_t(self->outCh_));
             return AAUDIO_CALLBACK_RESULT_STOP;
-        }
-        if (self->reapInCallback_) {
-            self->reapInNonBlocking();
         }
 
         const int n = std::min(numFrames, self->maxOutFrames_);
         const int64_t N = st->txFrames.load(std::memory_order_relaxed);
-        st->txCbLog.push({N, n, tEntry});
+        st->txCbLog.push({N, numFrames, tEntry});
 
         float* mono = self->outMonoScratch_.data();
         const bool testing = st->testActive.load(std::memory_order_acquire);
@@ -862,11 +845,11 @@ private:
                         sizeof(float) * size_t(numFrames - n) * size_t(self->outCh_));
         }
         st->updateOutMeters(mono, n);
-        st->txFrames.store(N + n, std::memory_order_relaxed);
+        st->txFrames.store(N + numFrames, std::memory_order_relaxed);
 
         const int64_t workNs = nowMonoNs() - tEntry;
         self->adpf_.reportWork(workNs);
-        float workMs = float(workNs) * 1e-6f;
+        float workMs = float(nowMonoNs() - tEntry) * 1e-6f;
         float prevMax = st->cbMaxWorkMs.load(std::memory_order_relaxed);
         if (workMs > prevMax) st->cbMaxWorkMs.store(workMs, std::memory_order_relaxed);
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -886,7 +869,6 @@ private:
     SharedEngineState* st_ = nullptr;
     EngineConfig cfg_{};
     bool isDuplexUsb_ = false;
-    bool reapInCallback_ = true;
 
     int fd_ = -1;
     int usbSpeed_ = 2;
@@ -898,7 +880,7 @@ private:
     int inPeriodUs_ = 1000, outPeriodUs_ = 1000;
     double inUrbMs_ = 1.0;
     int inFramesPerUrb_ = 48;
-    int inPktsPerUrb_ = 1, inNumUrbs_ = 16, reapGuard_ = 16;
+    int inPktsPerUrb_ = 1, inNumUrbs_ = 16;
     int outPktsPerUrb_ = 1, outNumUrbs_ = 3;
     int outBurst_ = 192, maxOutFrames_ = 4096;
     int startupDiscardFrames_ = 0;
@@ -911,10 +893,11 @@ private:
     std::vector<float> outMonoScratch_;
     std::vector<float> musicScratch_;   // interleaved stereo music pulled per OUT URB
     bool wasTesting_ = false;           // OUT thread only (E3 URB fill / E2 AAudio callback): test -> live edge
-    int submitErrLogs_ = 0;
+    std::atomic<int64_t> pollReapErrors_{0};
 
     AAudioStream* outStream_ = nullptr;
-    std::atomic<int> inFlightUrbs_{0};
+    int inFlightIn_ = 0, inFlightOut_ = 0;
+    std::atomic<bool> closed_{true};
     std::atomic<bool> running_{false};
     std::atomic<bool> stopFlag_{false};
     std::atomic<bool> usbDisconnected_{false};

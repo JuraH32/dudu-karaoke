@@ -12,7 +12,6 @@ int reattachUsbKernelDriver(int fd, int ifaceNum);
 } // namespace kl
 
 namespace {
-std::mutex gMutex;
 kl::SharedEngineState gState;
 std::shared_ptr<kl::IAudioBackend> gBackend;
 vox::VocalChain gJavaVocalChain;
@@ -51,7 +50,8 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     jint usbOutEp, jint usbOutMaxPkt, jint usbOutCh, jint usbOutSubframe, jint usbOutRate, jint usbOutBInterval,
     jint bufferFrames, jboolean exactBufferBursts) {
 
-    std::lock_guard<std::mutex> lock(gMutex);
+    std::lock_guard<std::mutex> lock(gState.lifecycleMutex);
+    gState.invalidateTrials();
     stopAllAfs();
     if (gBackend) {
         gBackend->close();
@@ -115,7 +115,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
-// ---- E3 AudioPlaybackCapture stereo music FIFO (lock-free; never takes gMutex) ----
+// ---- E3 AudioPlaybackCapture stereo music FIFO (lock-free; never takes lifecycleMutex) ----
 JNIEXPORT jint JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativePushMusicPcm(JNIEnv* env, jclass, jshortArray pcm, jint frames) {
     if (!pcm || frames <= 0) return 0;
@@ -143,7 +143,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeClearMusicPcm(JNIEnv*, jc
 
 JNIEXPORT jboolean JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeStart(JNIEnv*, jclass) {
-    std::lock_guard<std::mutex> lock(gMutex);
+    std::lock_guard<std::mutex> lock(gState.lifecycleMutex);
     if (!gBackend) return JNI_FALSE;
     const bool ok = gBackend->start();
     if (ok && !gState.startAfs()) KLOGE("AFS analysis thread failed to start (notches disabled)");
@@ -152,14 +152,16 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeStart(JNIEnv*, jclass) {
 
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeStop(JNIEnv*, jclass) {
-    std::lock_guard<std::mutex> lock(gMutex);
+    std::lock_guard<std::mutex> lock(gState.lifecycleMutex);
+    gState.invalidateTrials();
     stopAllAfs();
     if (gBackend) gBackend->stop();
 }
 
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeClose(JNIEnv*, jclass) {
-    std::lock_guard<std::mutex> lock(gMutex);
+    std::lock_guard<std::mutex> lock(gState.lifecycleMutex);
+    gState.invalidateTrials();
     stopAllAfs();
     if (gBackend) {
         gBackend->close();
@@ -299,18 +301,16 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGetMeters(JNIEnv* env, jc
 
 JNIEXPORT jstring JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGetTelemetryJson(JNIEnv* env, jclass) {
-    std::shared_ptr<kl::IAudioBackend> b;
-    {
-        std::lock_guard<std::mutex> lock(gMutex);
-        b = gBackend;
-    }
-    if (b) b->pollTelemetry(gState);
     kl::EngineTelemetry t;
+    kl::EngineConfig cfg;
+    int32_t rtError;
     {
-        std::lock_guard<std::mutex> lk(gState.telMutex);
-        t = gState.tel;
+        std::lock_guard<std::mutex> lock(gState.lifecycleMutex);
+        t = gState.telemetrySnapshot();
+        cfg = gState.cfg;
+        rtError = gState.rtErrorCode.load(std::memory_order_relaxed);
     }
-    std::string js = kl::telemetryToJson(t, gState.cfg, gState.rtErrorCode.load(std::memory_order_relaxed));
+    std::string js = kl::telemetryToJson(t, cfg, rtError);
     return env->NewStringUTF(js.c_str());
 }
 
@@ -319,12 +319,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeRunSingleLatencyTest(
     JNIEnv* env, jclass,
     jint signalType, jdouble distMeters, jdouble cabinTempC,
     jint chanMask, jfloat txGainDb, jdouble maxLagMs) {
-    std::shared_ptr<kl::IAudioBackend> b;
-    {
-        std::lock_guard<std::mutex> lock(gMutex);
-        b = gBackend;
-    }
-    std::string js = kl::runAcousticTrial(gState, b, signalType, distMeters, cabinTempC,
+    std::string js = kl::runAcousticTrial(gState, signalType, distMeters, cabinTempC,
                                           chanMask, txGainDb, maxLagMs);
     return env->NewStringUTF(js.c_str());
 }
@@ -403,7 +398,7 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativePrepareJavaVocal(JNIEnv*,
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeProcessJavaVocal(
     JNIEnv* env, jclass, jfloatArray bufArr, jint count) {
-    if (!bufArr || count <= 0) return;
+    if (!bufArr || count <= 0 || count > env->GetArrayLength(bufArr)) return;
     float* ptr = env->GetFloatArrayElements(bufArr, nullptr);
     if (!ptr) return;
     gState.updateInMeters(ptr, count);

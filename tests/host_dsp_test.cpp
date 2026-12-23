@@ -66,7 +66,7 @@ static void carPreset(vox::VocalParams& p, float gateThrDb, float makeupDb, floa
     p.dirtySeq.fetch_add(1);
 }
 
-struct GateRun { double firstOpenS; long closedSamples; double minGain; int notches; };
+struct GateRun { double firstOpenS; long closedSamples; double minGain; int notches; double lastClosedS = -1; };
 
 // Runs `src` through a fresh 96 kHz VocalChain with E2 pacing (96-frame syncParams, AFS pump every
 // 1440 samples) and reports gate closures / minimum gate gain from `measureFromS` on.
@@ -86,6 +86,7 @@ static GateRun runCarChain(float gateThrDb, float makeupDb, float presDb, double
         if (i % 1440 == 0) vc->afs.pump();
         vc->process(src(double(i) / fs));
         if (r.firstOpenS < 0.0 && vc->gate.open) r.firstOpenS = double(i) / fs;
+        if (!vc->gate.open) r.lastClosedS = double(i) / fs;
         if (double(i) / fs >= measureFromS) {
             if (!vc->gate.open) ++r.closedSamples;
             r.minGain = std::min(r.minGain, double(vc->gate.g));
@@ -110,7 +111,87 @@ static void afsPlayTones(vox::AfsDetector& a, double fs, std::initializer_list<s
     }
 }
 
-int main() {
+// Exercise live meter reads and snapshots across many wraps under ThreadSanitizer.
+static void testTelemetry() {
+    auto st = std::make_unique<kl::SharedEngineState>();
+    st->resetRuntime(48000, 96000, 48, 48);
+    st->vocalParams.enabled = true;
+    st->vocalParams.afsEnabled = false;
+    std::atomic<bool> done{false};
+    std::thread audio([&] {
+        float block[96]{};
+        for (int i = 0; i < 6000; ++i) {
+            for (int j = 0; j < 48; ++j) block[j] = float(0.2 * std::sin((i * 48 + j) * 0.2));
+            st->captureRing.writeMono(block, 48, i * 48);
+            if (i % 100 != 0) st->liveRing.write(block, 48);
+            st->resampler.process(st->liveRing, block, 96, 96000);
+            st->vocalChain.syncParams(st->vocalParams);
+            for (float& x : block) x = st->vocalChain.process(x);
+            st->txCbLog.push({i, i + 1, i * 3});
+        }
+        done.store(true, std::memory_order_release);
+    });
+    std::thread publisher([&] {
+        for (int i = 0; i < 50000; ++i) st->txHwLog.push({i, i * 7});
+    });
+    std::vector<float> capture;
+    int snapshots = 0;
+    do {
+        (void)st->vocalChain.isGateOpen();
+        (void)st->vocalChain.isHowling();
+        assert(st->resampler.lastRatio.load() > 0 && st->resampler.margin.load() >= 48);
+        assert(st->resampler.underruns.load() >= 0);
+        assert(st->liveRing.availableToRead() <= st->liveRing.capacity());
+        const auto start = std::max<int64_t>(0, st->captureRing.latestFrame() - (262144 - 1024));
+        if (st->captureRing.copyRange(start, 96, capture)) {
+            for (int i = 0; i < 96; ++i)
+                assert(std::fabs(capture[i] - 0.2 * std::sin((start + i) * 0.2)) < 1e-6);
+        }
+        for (const auto& stamp : st->txHwLog.snapshot())
+            assert(stamp.timeNs == stamp.framePos * 7);
+        for (const auto& stamp : st->txCbLog.snapshot())
+            assert(stamp.count == stamp.frame + 1 && stamp.tEntryNs == stamp.frame * 3);
+        ++snapshots;
+        std::this_thread::yield();
+    } while (!done.load(std::memory_order_acquire));
+    audio.join();
+    publisher.join();
+    assert(st->txHwLog.snapshot().size() == 512 && st->txCbLog.snapshot().size() == 4096);
+
+    // A close/reopen during pre-roll must leave the replacement session untouched.
+    st->tel.running = true;
+    st->tel.actualRateIn = st->tel.actualRateOut = 48000;
+    std::string result;
+    std::thread trial([&] {
+        result = kl::runAcousticTrial(*st, kl::SIG_CLICK_TRAIN, 1, 20, 3, -20, 100);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!st->testActive.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    {
+        std::lock_guard<std::mutex> lock(st->lifecycleMutex);
+        st->invalidateTrials();
+        st->cfg.backend = kl::BACKEND_OPENSL;
+        st->resetRuntime(48000, 48000, 48, 48);
+    }
+    trial.join();
+    assert(result.find("ENGINE_CHANGED") != std::string::npos && !st->chirpArmed.load());
+    std::printf("[Telemetry] %d snapshots, concurrent wraps and trial cancellation passed\n", snapshots);
+}
+
+int main(int argc, char** argv) {
+    testTelemetry();
+    if (argc == 2 && std::strcmp(argv[1], "--telemetry-only") == 0) return 0;
+    assert(kl::pcm32(1.f) == INT32_MAX && kl::pcm32(-1.f) == INT32_MIN);
+    assert(kl::pcm32(2.f) == INT32_MAX && kl::pcm32(-2.f) == INT32_MIN);
+    assert(kl::pcm32(0.5f) == 1073741824 && kl::pcm32(-0.5f) == -1073741824);
+    vox::HowlGuard guard;
+    guard.prepare(96000);
+    guard.ms2 = 1.f;
+    guard.susHowl = std::numeric_limits<int>::max();
+    guard.process(1.f);
+    assert(guard.susHowl == guard.cfRunN + 1 && guard.howling.load());
+
     // 1. Digital & synthetic car-cabin deconvolution self-test
     auto st = lat::runDigitalSelfTest();
     std::printf("[Test 1] SelfTest passed=%d | digital=%.3f/%.0f | cabin FA=%.3fms (true %.3f) MAX=%.3fms | conf=%.2f | FFT=%.1fms\n",
@@ -142,7 +223,7 @@ int main() {
     }
     double lockedPpm = (dr.lastRatio - 1.0) * 1e6;
     std::printf("[Test 2] Min-Fill Servo + Stall Catch-Up: locked=%.1f ppm | fillEma=%.1f (margin=%.1f) | underruns=%lld | trims=%lld\n",
-                lockedPpm, dr.fillEma, dr.margin, (long long)dr.underruns, (long long)dr.trims);
+                lockedPpm, dr.fillEma, dr.margin.load(), (long long)dr.underruns, (long long)dr.trims);
     assert(dr.underruns == 0);
     assert(dr.trims >= 1);          // Caught up from the 120 ms stall!
     assert(dr.fillEma < 120.0);     // Stayed super low latency (<2.5 ms)!
@@ -241,7 +322,7 @@ int main() {
             if (cb == 3000) marginAt12s = d5.margin;  // 12 s
         }
         std::printf("[Test 5] Margin decay: base=%.1f grown=%.1f @9s=%.1f @12s=%.1f @30s=%.1f underruns(after)=%lld\n",
-                    base, grown, marginAt9s, marginAt12s, d5.margin, (long long)(d5.underruns - u0));
+                    base, grown, marginAt9s, marginAt12s, d5.margin.load(), (long long)(d5.underruns - u0));
         assert(d5.underruns == u0);               // clean run
         assert(marginAt9s == grown);              // held for the first 10 s
         assert(marginAt12s < grown);              // decaying after the hold
@@ -374,6 +455,20 @@ int main() {
                                   std::sin(w * 290) + std::sin(w * 580) + 0.5 * std::sin(w * 870)));
             };
         };
+        // 8d. Continuous duet with four equal treble tones from 1 to 3 s. Give
+        // the spectral envelope 400 ms to recover, then check every sample.
+        assert(vox::NoiseGate{}.bandRatioMin == 0.78f);
+        const GateRun burst = runCarChain(-26.f, 1.5f, 0.f, 8.0, 3.4, [sing = duet(0.008)](double t) {
+            const double w = 2.0 * M_PI * t;
+            const double treble = (t >= 1.0 && t < 3.0) ? 0.0125 * (std::sin(w * 8200) +
+                std::sin(w * 8320) + std::sin(w * 8440) + std::sin(w * 8560)) : 0.0;
+            return float(sing(t) + treble);
+        });
+        std::printf("[Test 8d] After treble burst: last closed @ %.3f s, closed samples from 3.4 s=%ld min gain=%.3f notches=%d\n",
+                    burst.lastClosedS, burst.closedSamples, burst.minGain, burst.notches);
+        assert(burst.firstOpenS >= 0.0 && burst.firstOpenS < 1.0);
+        assert(burst.closedSamples == 0 && burst.minGain > 0.99 && burst.notches == 0);
+
         // Sung vowel: 4 harmonics, +-1 % 5.5 Hz vibrato, +-3 dB 3 Hz syllabic swell (never silent).
         auto voice = [](double t, double f0, double amp, double off) {
             const double ph = 2.0 * M_PI * f0 * t - (0.01 * f0 / 5.5) * std::cos(2.0 * M_PI * 5.5 * t + off);
@@ -615,6 +710,28 @@ int main() {
         }
         std::printf("[Test 10d] VocalChain AFS: %s\n", kl::SharedEngineState::afsStatusString(vc10.afs, true).c_str());
         assert(vc10.afs.activeNotchCount() == 1 && vc10.notch.liveCount == 1);
+
+        // H2 below the PHPR veto threshold isolates pitch modulation.
+        for (int rate : {48000, 96000}) {
+            auto a = std::make_unique<vox::AfsDetector>();
+            a->configure(rate);
+            double phase = 0.0;
+            const double h2 = vox::dbToLin(-30.0);
+            for (int i = 0; i < 2 * rate; ++i) {
+                phase += 2 * M_PI * 440.0 * (1 + 0.01 * std::sin(2 * M_PI * 5.5 * i / rate)) / rate;
+                a->tap.push(float(0.2 * (std::sin(phase) + h2 * std::sin(2 * phase))));
+                if ((i + 1) % (rate / 100) == 0) a->pump();
+            }
+            std::printf("[Test 10f] %d Hz vibrato vetoes=%d detections=%d\n",
+                        rate, a->vibratoVetoes.load(), a->detections.load());
+            assert(a->vibratoVetoes.load() > 0 && a->detections.load() == 0 && a->activeNotchCount() == 0);
+            for (double hz : {2400.0, 925.78125}) { // second tone exactly halfway between FFT bins
+                a->configure(rate);
+                phase = 0.0;
+                afsPlayTones(*a, rate, {{hz, 0.12, 0.2}}, phase);
+                assert(a->activeNotchCount() == 1 && std::fabs(a->lastDetectHz.load() - hz) < 1.0);
+            }
+        }
 
         // 10e. REGRESSIONS: AFS false vocal notching, stale reset, and the onHowl dead zone.
         static_assert(vox::NotchCmd::kN == 11 && vox::NotchCmd::kStatic == 3, "3 static + 8 dynamic slots");
@@ -899,6 +1016,38 @@ int main() {
                     maxTail, maxClean);
         assert(maxTail < 1e-4f);
         assert(maxClean > 0.05f);
+    }
+
+    // 12b. Each wet branch must restart cleanly even while the other stays enabled.
+    for (int mode : {0, 1, 2}) {
+        constexpr int rate = 96000;
+        auto chain = std::make_unique<vox::VocalChain>();
+        chain->prepare(rate);
+        vox::VocalParams p;
+        p.enabled = true;
+        p.micGainDb = p.masterGainDb = 0.f;
+        p.gateEnabled = p.compEnabled = p.afsEnabled = p.howlGuardOn = false;
+        p.freqShiftMode = 0;
+        p.reverbWet = 0.4f;
+        p.slapbackWet = 0.3f;
+        chain->syncParams(p);
+        for (int i = 0; i < rate * 3 / 10; ++i)
+            chain->process(float(0.4 * std::sin(2 * M_PI * 800 * i / rate)));
+        if (mode == 0) p.reverbWet = 0.f;
+        if (mode == 1) p.slapbackWet = 0.f;
+        if (mode == 2) p.bypassDsp = true;
+        ++p.dirtySeq;
+        chain->syncParams(p);
+        for (int i = 0; i < rate * 2; ++i) chain->process(0.f);
+        p.reverbWet = 0.4f;
+        p.slapbackWet = 0.3f;
+        p.bypassDsp = false;
+        ++p.dirtySeq;
+        chain->syncParams(p);
+        float peak = 0.f;
+        for (int i = 0; i < rate / 4; ++i) peak = std::max(peak, std::fabs(chain->process(0.f)));
+        std::printf("[Test 12b] mode=%d return peak=%.7f\n", mode, peak);
+        assert(peak < 1e-4f);
     }
 
     std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");

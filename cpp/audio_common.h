@@ -7,8 +7,10 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -55,6 +57,12 @@ inline std::string jsonEscape(const std::string& s) {
     return out;
 }
 
+inline int32_t pcm32(float x) {
+    if (!std::isfinite(x)) return 0;
+    const int64_t value = std::llround(std::clamp(double(x), -1.0, 1.0) * 2147483648.0);
+    return int32_t(std::clamp<int64_t>(value, INT32_MIN, INT32_MAX));
+}
+
 // ---------- Wait-free SPSC Ring Buffer (power-of-two size) ----------
 template <typename T>
 class SpscRing {
@@ -69,11 +77,16 @@ public:
     size_t capacity() const { return buf_.size(); }
 
     size_t availableToRead() const {
-        return size_t(w_.load(std::memory_order_acquire) - r_.load(std::memory_order_relaxed));
+        // A telemetry reader may sample cursors from different turns of the ring.
+        const uint64_t wi = w_.load(std::memory_order_acquire);
+        const uint64_t ri = r_.load(std::memory_order_relaxed);
+        return wi >= ri ? size_t(std::min<uint64_t>(wi - ri, capacity())) : 0;
     }
 
     size_t availableToWrite() const {
-        return buf_.size() - size_t(w_.load(std::memory_order_relaxed) - r_.load(std::memory_order_acquire));
+        const uint64_t ri = r_.load(std::memory_order_acquire);
+        const uint64_t wi = w_.load(std::memory_order_relaxed);
+        return wi >= ri ? capacity() - size_t(std::min<uint64_t>(wi - ri, capacity())) : 0;
     }
 
     size_t write(const T* src, size_t n) {
@@ -187,7 +200,7 @@ struct DriftResampler {
     double phase = 0.0;
     double fsIn_ = 48000.0;
     double inBurst_ = 48.0;
-    double margin = 48.0;          // safety margin above empty point (~1 ms), grows on underrun
+    std::atomic<double> margin{48.0}; // safety margin above empty point (~1 ms), grows on underrun
     double baseMargin = 48.0;      // configured margin; grown margin decays back toward it
     double cleanOutFrames = 0.0;   // output frames rendered since the last underrun
     double decayAccumFrames = 0.0; // output frames accumulated toward the next 1 s decay step
@@ -201,9 +214,9 @@ struct DriftResampler {
     double fillEma = 0.0;
     double integral = 0.0;
     double baseRatio = 1.0;        // fs_in / fs_out
-    double lastRatio = 1.0;
+    std::atomic<double> lastRatio{1.0};
     bool primed = false;
-    int64_t underruns = 0;
+    std::atomic<int64_t> underruns{0};
     int64_t trims = 0;
 
     void reset(double fsIn, double fsOut, double marginFrames, double inBurstFrames = 48.0) {
@@ -253,7 +266,8 @@ struct DriftResampler {
         winLen = std::clamp(int(std::lround(1.0 * outRate / std::max(1, n))), 20, 400);
 
         size_t avail = ring.availableToRead();
-        const double primeNeed = margin + double(n) * baseRatio + 4.0;
+        const double initialMargin = margin.load(std::memory_order_relaxed);
+        const double primeNeed = initialMargin + double(n) * baseRatio + 4.0;
         if (!primed) {
             if (double(avail) < primeNeed) {
                 std::memset(out, 0, sizeof(float) * size_t(n));
@@ -269,28 +283,29 @@ struct DriftResampler {
                 h[i] = s;
             }
             phase = 0.0;
-            minEma = margin;
+            minEma = initialMargin;
             winMin = 1e9;
             winCbs = 0;
             fillEma = double(ring.availableToRead());
             primed = true;
         } else {
             // Tight hardCap prevents stall backlogs from sitting at >100 ms
-            const size_t hardCap = size_t(margin + double(n) * baseRatio + 2.0 * inBurst_ + 256.0);
+            const size_t hardCap = size_t(initialMargin + double(n) * baseRatio + 2.0 * inBurst_ + 256.0);
             if (avail > hardCap) {
-                size_t drop = avail - size_t(margin + double(n) * baseRatio + inBurst_ * 0.5);
+                size_t drop = avail - size_t(initialMargin + double(n) * baseRatio + inBurst_ * 0.5);
                 startCrossfadeSkip(ring, drop);
             }
         }
 
-        const double rho = lastRatio;
+        const double rho = lastRatio.load(std::memory_order_relaxed);
         for (int i = 0; i < n; ++i) {
             while (phase >= 1.0) {
                 if (!advanceOne(ring)) {
                     for (int j = i; j < n; ++j) out[j] = 0.f;
-                    underruns++;
+                    underruns.fetch_add(1, std::memory_order_relaxed);
                     // Adaptively grow safety margin on underrun (capped at 12 ms)
-                    margin = std::min(margin + std::max(24.0, inBurst_ * 0.25), 0.012 * fsIn_);
+                    const double grown = initialMargin + std::max(24.0, inBurst_ * 0.25);
+                    margin.store(std::min(grown, 0.012 * fsIn_), std::memory_order_relaxed);
                     cleanOutFrames = 0.0;
                     decayAccumFrames = 0.0;
                     primed = false;
@@ -310,6 +325,7 @@ struct DriftResampler {
         }
 
         decayMargin(n, outRate);
+        const double currentMargin = margin.load(std::memory_order_relaxed);
 
         // Measure post-consumption fill (fixed phase) and update rolling minimum servo
         const double postFill = double(ring.availableToRead());
@@ -319,12 +335,12 @@ struct DriftResampler {
         if (++winCbs >= winLen) {
             minEma = (minEma < 0.0) ? winMin : (0.65 * minEma + 0.35 * winMin);
             // If standing excess > 2.5 ms for an entire window, crossfade-skip it immediately!
-            const double excessThresh = margin + 2.5e-3 * fsIn_;
+            const double excessThresh = currentMargin + 2.5e-3 * fsIn_;
             if (winMin > excessThresh && postFill > excessThresh) {
-                size_t drop = size_t(winMin - margin);
+                size_t drop = size_t(winMin - currentMargin);
                 if (drop > 32 && ring.availableToRead() > drop + kXfadeLen + 8) {
                     startCrossfadeSkip(ring, drop);
-                    minEma = margin;
+                    minEma = currentMargin;
                 }
             }
             winMin = 1e9;
@@ -332,14 +348,14 @@ struct DriftResampler {
         }
 
         const double ctrlRef = (minEma >= 0.0) ? minEma : fillEma;
-        const double err = ctrlRef - margin;
+        const double err = ctrlRef - currentMargin;
         const double dt = double(n) / outRate;
         const double kp = 2.1e-5;
         const double ki = 5.2e-6;
         integral = std::clamp(integral + err * dt, -300.0, 300.0);
         const double maxCorr = (std::fabs(err) > 0.001 * fsIn_) ? 4e-3 : 1.5e-3;
         const double corr = std::clamp(kp * err + ki * integral, -maxCorr, maxCorr);
-        lastRatio = baseRatio * (1.0 + corr);
+        lastRatio.store(baseRatio * (1.0 + corr), std::memory_order_relaxed);
         return true;
     }
 
@@ -348,12 +364,14 @@ struct DriftResampler {
     // -4 frames per further clean second (floored at baseMargin).
     void decayMargin(int n, double outRate) {
         cleanOutFrames += double(n);
-        if (margin <= baseMargin) { decayAccumFrames = 0.0; return; }
+        double remaining = margin.load(std::memory_order_relaxed);
+        if (remaining <= baseMargin) { decayAccumFrames = 0.0; return; }
         if (cleanOutFrames < kDecayHoldSec * outRate) return;
         decayAccumFrames += double(n);
         while (decayAccumFrames >= outRate) {
             decayAccumFrames -= outRate;
-            margin = std::max(baseMargin, margin - kDecayStepFrames);
+            remaining = std::max(baseMargin, remaining - kDecayStepFrames);
+            margin.store(remaining, std::memory_order_relaxed);
         }
     }
 
@@ -389,9 +407,22 @@ template <typename T, size_t CAP>
 class LockFreeLog {
 public:
     void reset() { writeIdx_.store(0, std::memory_order_relaxed); }
+    // One writer per log. Atomic payloads keep a reader safe even if it is
+    // descheduled across a wrap. Seeing a newer field also makes the writer's
+    // preceding invalidation visible to the final generation check.
     void push(const T& item) {
         const uint64_t idx = writeIdx_.load(std::memory_order_relaxed);
-        buf_[idx & (CAP - 1)] = item;
+        Slot& slot = buf_[idx & (CAP - 1)];
+        slot.generation.store(0, std::memory_order_relaxed);
+        if constexpr (std::is_same_v<T, CbStamp>) {
+            slot.frame.store(item.frame, std::memory_order_release);
+            slot.count.store(item.count, std::memory_order_release);
+            slot.time.store(item.tEntryNs, std::memory_order_release);
+        } else {
+            slot.frame.store(item.framePos, std::memory_order_release);
+            slot.time.store(item.timeNs, std::memory_order_release);
+        }
+        slot.generation.store(idx + 1, std::memory_order_release);
         writeIdx_.store(idx + 1, std::memory_order_release);
     }
     std::vector<T> snapshot(size_t maxCount = CAP) const {
@@ -401,12 +432,26 @@ public:
         out.reserve(size_t(n));
         const uint64_t start = wi - n;
         for (uint64_t i = start; i < wi; ++i) {
-            out.push_back(buf_[i & (CAP - 1)]);
+            const Slot& slot = buf_[i & (CAP - 1)];
+            if (slot.generation.load(std::memory_order_acquire) != i + 1) continue;
+            const auto frame = slot.frame.load(std::memory_order_acquire);
+            const auto time = slot.time.load(std::memory_order_acquire);
+            T item;
+            if constexpr (std::is_same_v<T, CbStamp>)
+                item = {frame, slot.count.load(std::memory_order_acquire), time};
+            else
+                item = {frame, time};
+            if (slot.generation.load(std::memory_order_acquire) == i + 1) out.push_back(item);
         }
         return out;
     }
 private:
-    T buf_[CAP]{};
+    struct Slot {
+        std::atomic<uint64_t> generation{0};
+        std::atomic<int64_t> frame{0}, time{0};
+        std::atomic<int32_t> count{0};
+    };
+    Slot buf_[CAP]{};
     alignas(64) std::atomic<uint64_t> writeIdx_{0};
 };
 
@@ -488,13 +533,19 @@ inline AnchorFit fitHwTimestampAnchor(const std::vector<HwStamp>& stamps, double
 // ---------- Capture Ring tagged with absolute RX frame index ----------
 class TaggedCaptureRing {
 public:
-    explicit TaggedCaptureRing(size_t cap = 262144) : buf_(cap, 0.f), cap_(cap) {}
+    explicit TaggedCaptureRing(size_t cap = 262144) : buf_(cap), cap_(cap) {}
 
-    void reset() { headFrame_.store(0, std::memory_order_relaxed); }
+    void reset() {
+        headFrame_.store(0, std::memory_order_relaxed);
+        writeEnd_.store(0, std::memory_order_relaxed);
+    }
 
     void writeMono(const float* src, int n, int64_t firstAbsFrame) {
+        // Reserve before overwriting. A reader that sees any overwritten sample
+        // must also see this reservation and reject the entire range.
+        writeEnd_.store(firstAbsFrame + n, std::memory_order_relaxed);
         for (int i = 0; i < n; ++i) {
-            buf_[size_t((firstAbsFrame + i) % int64_t(cap_))] = src[i];
+            buf_[size_t((firstAbsFrame + i) % int64_t(cap_))].store(src[i], std::memory_order_release);
         }
         headFrame_.store(firstAbsFrame + n, std::memory_order_release);
     }
@@ -508,14 +559,15 @@ public:
         }
         out.resize(size_t(count));
         for (int i = 0; i < count; ++i) {
-            out[size_t(i)] = buf_[size_t((startFrame + i) % int64_t(cap_))];
+            out[size_t(i)] = buf_[size_t((startFrame + i) % int64_t(cap_))].load(std::memory_order_acquire);
         }
-        return true;
+        return writeEnd_.load(std::memory_order_acquire) - startFrame <= int64_t(cap_);
     }
 
 private:
-    std::vector<float> buf_;
+    std::vector<std::atomic<float>> buf_;
     size_t cap_;
+    std::atomic<int64_t> writeEnd_{0};
     alignas(64) std::atomic<int64_t> headFrame_{0};
 };
 
@@ -630,6 +682,7 @@ struct EngineTelemetry {
     int64_t usbOutUrbErr = 0;      // OUT URBs completed with a non-zero URB status
     int64_t usbSubmitErrIn = 0;    // IN URB resubmit failures (capture gap)
     int64_t usbSubmitErrOut = 0;   // OUT URB resubmit failures (playback gap)
+    int64_t usbPollReapErrors = 0;
     int64_t liveUnderruns = 0;     // vocal FIFO (liveRing) resampler underruns
     double musicFillMs = 0.0;      // E3 AudioPlaybackCapture stereo music FIFO fill
     int64_t musicUnderruns = 0;
@@ -654,49 +707,50 @@ struct AAudioTestingApi {
     int32_t (*setMMapPolicy)(aaudio_policy_t) = nullptr;
     aaudio_policy_t (*getMMapPolicy)() = nullptr;
     bool (*isMMapUsed)(AAudioStream*) = nullptr;
-    bool loaded = false;
     std::atomic<bool> mmapServiceDead{false};
 
     static AAudioTestingApi& get() {
         static AAudioTestingApi inst;
-        if (!inst.loaded) {
-            inst.loaded = true;
+        static std::once_flag once;
+        std::call_once(once, [] {
             void* h = dlopen("libaaudio.so", RTLD_NOW);
             if (h) {
                 inst.setMMapPolicy = reinterpret_cast<int32_t(*)(aaudio_policy_t)>(dlsym(h, "AAudio_setMMapPolicy"));
                 inst.getMMapPolicy = reinterpret_cast<aaudio_policy_t(*)()>(dlsym(h, "AAudio_getMMapPolicy"));
                 inst.isMMapUsed = reinterpret_cast<bool(*)(AAudioStream*)>(dlsym(h, "AAudioStream_isMMapUsed"));
             }
-        }
+        });
         return inst;
     }
 };
 
 struct AdpfHelper {
-    APerformanceHintManager* mgr = nullptr;
-    APerformanceHintSession* session = nullptr;
+    std::atomic<APerformanceHintSession*> session{nullptr};
     std::atomic<bool> created{false};
 
     void close() {
-        if (session) {
-            APerformanceHint_closeSession(session);
-            session = nullptr;
-        }
+        // Both backends join the creator and close their streams before retiring this.
+        if (auto* active = session.exchange(nullptr, std::memory_order_acq_rel))
+            APerformanceHint_closeSession(active);
         created.store(false, std::memory_order_relaxed);
     }
 
     bool initForThread(int32_t tid, int64_t targetNs) {
         if (created.exchange(true)) return session != nullptr;
-        mgr = APerformanceHint_getManager();
+        static std::once_flag once;
+        static APerformanceHintManager* mgr = nullptr;
+        std::call_once(once, [] { mgr = APerformanceHint_getManager(); });
         if (!mgr || targetNs <= 0) return false;
         int32_t tids[1] = {tid};
-        session = APerformanceHint_createSession(mgr, tids, 1, targetNs);
-        return session != nullptr;
+        auto* active = APerformanceHint_createSession(mgr, tids, 1, targetNs);
+        session.store(active, std::memory_order_release);
+        return active != nullptr;
     }
 
     void reportWork(int64_t actualNs) {
-        if (session && actualNs > 0) {
-            APerformanceHint_reportActualWorkDuration(session, actualNs);
+        auto* active = session.load(std::memory_order_acquire);
+        if (active && actualNs > 0) {
+            APerformanceHint_reportActualWorkDuration(active, actualNs);
         }
     }
 };

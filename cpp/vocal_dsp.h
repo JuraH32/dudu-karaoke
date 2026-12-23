@@ -105,7 +105,10 @@ struct NoiseGate {
     float env = 0.f, floorEnv = 0.f, outEnv = 0.f, g = 0.f;
     float voiceDom = 0.f; // ~120 ms smoothed fraction of samples where the voice band dominates
     int holdSamples = 0, holdLeft = 0;
-    bool open = false;
+    std::atomic<bool> open{false};
+    float voiceFloor = 0.f, recoveryCoef = 0.f;
+    int voiceMemory = 0, voiceMemoryMax = 0;
+    bool floorContaminated = false;
     bool enabled = true;
     bool musicReject = true;
     Biquad scHp, scLp, lowLp, highHp;
@@ -120,6 +123,10 @@ struct NoiseGate {
         outAtk = coefForMs(10.0, fs);
         outRel = coefForMs(160.0, fs);
         voiceDomCoef = coefForMs(120.0, fs);
+        voiceMemoryMax = int(3.0 * fs);
+        recoveryCoef = coefForMs(45.0, fs);
+        voiceMemory = 0;
+        floorContaminated = false;
         holdSamples = int(0.35 * fs); // smooth 350 ms hold across breaths & 2-singer handoffs
         scHp.highpass(fs, 280.0);
         scLp.lowpass(fs, 3500.0);
@@ -140,7 +147,13 @@ struct NoiseGate {
     }
 
     inline float process(float x) {
-        if (!enabled) { open = true; g = 1.f; return x; }
+        if (!enabled) {
+            open.store(true, std::memory_order_relaxed);
+            voiceMemory = 0;
+            g = 1.f;
+            return x;
+        }
+        bool isOpen = open.load(std::memory_order_relaxed);
         // 1. Vocal formant band (350-3200 Hz)
         const float sc = scLp.process(scHp.process(x));
         const float a = std::fabs(sc);
@@ -167,9 +180,25 @@ struct NoiseGate {
             //    - open gate held by out-of-band-dominated content (music bleed): keep adapting;
             //    - open gate on voice (spectralOk): FREEZE. The floor must never learn the singers,
             //      otherwise it ratchets the close threshold above a sustained 2-mic duet and cuts it.
-            if (env < floorEnv) {
+            // Remember a floor proven to admit this singer, before a burst can raise it.
+            // Expire on silence or after 3 s. Cold-start music has no baseline to restore.
+            if (voiceMemory > 0) --voiceMemory;
+            if (env < closeThr) voiceMemory = 0;
+            if (!voiceMemory) floorContaminated = false;
+            if (isOpen && spectralOk && voiceDom > 0.85f &&
+                env > std::max(openThr, floorEnv * adaptiveMarginLin)) {
+                voiceFloor = floorEnv;
+                voiceMemory = voiceMemoryMax;
+                floorContaminated = false;
+            } else if (voiceMemory && voiceDom < 0.5f) {
+                floorContaminated = true;
+            }
+            if (floorContaminated && spectralOk && voiceDom > 0.8f &&
+                env >= openThr && floorEnv > voiceFloor) {
+                floorEnv += (1.f - recoveryCoef) * (voiceFloor - floorEnv);
+            } else if (env < floorEnv) {
                 floorEnv = floorFall * floorEnv + (1.f - floorFall) * env;
-            } else if (!open || !spectralOk) {
+            } else if (!isOpen || !spectralOk) {
                 floorEnv = floorRise * floorEnv + (1.f - floorRise) * env;
             }
 
@@ -188,15 +217,16 @@ struct NoiseGate {
         }
 
         if (env > effOpen && spectralOk) {
-            open = true;
+            isOpen = true;
             holdLeft = holdSamples;
         } else if (env < effClose) {
             if (holdLeft > 0) --holdLeft;
-            else open = false;
-        } else if (open) {
+            else isOpen = false;
+        } else if (isOpen) {
             holdLeft = holdSamples;
         }
-        const float target = open ? 1.0f : floorGain;
+        open.store(isOpen, std::memory_order_relaxed);
+        const float target = isOpen ? 1.0f : floorGain;
         const float k = target > g ? gOpen : gClose;
         g = k * g + (1.f - k) * target;
         return x * g;
@@ -279,10 +309,13 @@ struct Reverb {
     float wet = dbToLin(-14.0);
     float slapWet = 0.f;
     float slapFb = 0.18f;
+    float revReturn = 0.f, slapReturn = 0.f, rampStep = 0.f;
     double fs_ = 48000.0;
 
     void prepare(double fs, double room = 0.5, double damp = 0.35, double preDelayMs = 15.0) {
         fs_ = (fs > 0.0) ? fs : 48000.0;
+        rampStep = float(1.0 / (0.015 * fs_));
+        revReturn = slapReturn = 0.f;
         const int cl[8] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
         const int al[4] = {556, 441, 341, 225};
         for (int i = 0; i < 8; ++i) {
@@ -317,13 +350,21 @@ struct Reverb {
         slapDelaySamples = std::clamp(int(std::lround(ms * 1e-3 * fs_)), 16, cap - 2);
     }
 
-    void clear() {
+    void clearReverb() {
         for (auto& cb : c) cb.clear();
         for (auto& a : ap) a.clear();
         std::fill(pre.begin(), pre.end(), 0.f);
-        std::fill(slap.begin(), slap.end(), 0.f);
-        hp.reset(); lp.reset(); slapLp.reset();
+        hp.reset(); lp.reset();
+        revReturn = 0.f;
     }
+
+    void clearSlap() {
+        std::fill(slap.begin(), slap.end(), 0.f);
+        slapLp.reset();
+        slapReturn = 0.f;
+    }
+
+    void clear() { clearReverb(); clearSlap(); }
 
     inline float process(float x) {
         float out = 0.f;
@@ -335,7 +376,8 @@ struct Reverb {
             float s = 0.f;
             for (auto& cb : c) s += cb.process(in);
             for (auto& a : ap) s = a.process(s);
-            out += s * wet;
+            revReturn = std::min(1.f, revReturn + rampStep);
+            out += s * wet * revReturn;
         }
         if (slapWet > 0.002f && !slap.empty()) {
             const int cap = int(slap.size());
@@ -344,7 +386,8 @@ struct Reverb {
             const float sd = slap[rIdx];
             slap[slapWriteIdx] = slapLp.process(x + sd * slapFb);
             if (++slapWriteIdx >= cap) slapWriteIdx = 0;
-            out += sd * slapWet;
+            slapReturn = std::min(1.f, slapReturn + rampStep);
+            out += sd * slapWet * slapReturn;
         }
         return out;
     }
@@ -361,7 +404,7 @@ struct HowlGuard {
     float cfRatioMusic = dbToLin(3.3);       // 10^(3.3/20) = 1.462 (pure mathematical feedback sine only, never 2-mic harmonies!)
     int susHowl = 0, susRun = 0;
     int howlN = 0, runN = 0, cfRunN = 0;
-    bool howling = false;
+    std::atomic<bool> howling{false};
     bool enabled = true;
     bool musicFriendly = false;
     std::atomic<bool> muteLatched{false};
@@ -377,14 +420,14 @@ struct HowlGuard {
         duckCoef = coefForMs(20.0, fs);
         ms2 = slow2 = pk = 0.f;
         susHowl = susRun = 0;
-        howling = false;
+        howling.store(false, std::memory_order_relaxed);
         duck = 1.f;
         muteLatched.store(false, std::memory_order_relaxed); // a latched mute never survives a stream reopen
     }
 
     inline float process(float x) {
         if (!enabled) {
-            howling = false;
+            howling.store(false, std::memory_order_relaxed);
             return muteLatched.load(std::memory_order_relaxed) ? 0.f : x;
         }
         const float x2 = x * x;
@@ -395,14 +438,14 @@ struct HowlGuard {
         const float rms = std::sqrt(ms2) + 1e-9f;
         const float cfRatio = musicFriendly ? cfRatioMusic : cfRatioNormal;
         const bool tonal = (pk < rms * cfRatio) && (rms > rmsFloorLin);
-        susHowl = tonal ? (susHowl + 1) : 0;
+        susHowl = tonal ? std::min(susHowl, cfRunN) + 1 : 0;
         const bool jump = (ms2 > 15.85f * slow2) && (rms > runFloorLin);
-        susRun = jump ? (susRun + 1) : 0;
-        howling = (susHowl > howlN);
+        susRun = jump ? std::min(susRun, 2 * runN) + 1 : 0;
+        howling.store(susHowl > howlN, std::memory_order_relaxed);
         if ((!musicFriendly && (susRun > runN || susHowl > cfRunN)) || (musicFriendly && susRun > runN * 2)) {
             muteLatched.store(true, std::memory_order_relaxed);
         }
-        duckTarget = muteLatched.load(std::memory_order_relaxed) ? 0.f : (howling ? duckLin : 1.f);
+        duckTarget = muteLatched.load(std::memory_order_relaxed) ? 0.f : (susHowl > howlN ? duckLin : 1.f);
         duck = duckCoef * duck + (1.f - duckCoef) * duckTarget;
         return x * duck;
     }
@@ -410,7 +453,7 @@ struct HowlGuard {
     void reset() {
         muteLatched.store(false, std::memory_order_relaxed);
         susHowl = susRun = 0;
-        howling = false;
+        howling.store(false, std::memory_order_relaxed);
     }
 };
 
@@ -709,7 +752,7 @@ struct VocalChain {
     float dryGain_ = 1.f;
     float smoothCoef_ = 0.999f;
     bool bypassDsp_ = false;
-    bool reverbOn_ = true;
+    float dspReturn_ = 1.f;
     bool hpf4_ = false;
     bool cabinLpfOn_ = false;
     bool afsOn_ = false;
@@ -738,6 +781,8 @@ struct VocalChain {
         smoothCoef_ = coefForMs(15.0, fs_);
         appliedSeq_ = 0;
         wasEnabled_ = false;
+        bypassDsp_ = false;
+        dspReturn_ = 1.f;
     }
 
     void syncParams(VocalParams& p) {
@@ -773,7 +818,13 @@ struct VocalChain {
                      (p.polarityInvert.load(std::memory_order_relaxed) ? -1.f : 1.f);
         masterTgt_ = on ? dbToLin(p.masterGainDb.load(std::memory_order_relaxed)) : 0.f;
         dryGain_ = dbToLin(p.dryGainDb.load(std::memory_order_relaxed));
-        bypassDsp_ = p.bypassDsp.load(std::memory_order_relaxed);
+        const bool bypass = p.bypassDsp.load(std::memory_order_relaxed);
+        if (bypassDsp_ && !bypass) {
+            // The entire filtered path was frozen, including the dry filters and shifter.
+            clearSignalPath();
+            dspReturn_ = 0.f;
+        }
+        bypassDsp_ = bypass;
 
         const uint32_t seq = p.dirtySeq.load(std::memory_order_acquire);
         if (seq != appliedSeq_) {
@@ -815,9 +866,8 @@ struct VocalChain {
 
             const float rw = p.reverbWet.load(std::memory_order_relaxed);
             const float sw = p.slapbackWet.load(std::memory_order_relaxed);
-            const bool wantRev = (rw > 0.005f) || (sw > 0.005f);
-            if (wantRev && !reverbOn_) rev.clear(); // prevent stale reverb tail burst
-            reverbOn_ = wantRev;
+            if (rw * 0.5f > 0.002f && rev.wet <= 0.002f) rev.clearReverb();
+            if (sw > 0.002f && rev.slapWet <= 0.002f) rev.clearSlap();
             rev.wet = rw * 0.5f;
             rev.setRoom(p.reverbRoom.load(std::memory_order_relaxed));
             rev.slapWet = sw;
@@ -832,10 +882,10 @@ struct VocalChain {
 
     void resetHowl() { howl.reset(); }
     bool isMuted() const { return howl.muteLatched.load(std::memory_order_relaxed); }
-    bool isHowling() const { return howl.howling; }
-    bool isGateOpen() const { return gate.open; }
+    bool isHowling() const { return howl.howling.load(std::memory_order_relaxed); }
+    bool isGateOpen() const { return gate.open.load(std::memory_order_relaxed); }
 
-    void resetFiltersAfterNonFinite() {
+    void clearSignalPath() {
         dc.reset();
         hpf.reset();
         hpf2.reset();
@@ -846,9 +896,13 @@ struct VocalChain {
         shifter.resetState();
         rev.clear();
         comp.gs = 0.f;
+        for (auto& n : notch.s) n.bq.reset();
+    }
+
+    void resetFiltersAfterNonFinite() {
+        clearSignalPath();
         limiter.env = 0.f;
         howl.ms2 = howl.slow2 = howl.pk = 0.f;
-        for (auto& n : notch.s) n.bq.reset();
     }
 
     inline float process(float x) {
@@ -869,8 +923,12 @@ struct VocalChain {
             d = eqAir.process(eqPres.process(eqLow.process(d)));
             if (cabinLpfOn_) d = cabinLpf.process(d);
             d = comp.process(d);
-            float y = d * dryGain_ + (reverbOn_ ? rev.process(d) : 0.f);
+            float y = d * dryGain_ + rev.process(d);
             y = shifter.process(y);
+            if (dspReturn_ < 1.f) {
+                dspReturn_ = std::min(1.f, dspReturn_ + rev.rampStep);
+                y = dspReturn_ * y + (1.f - dspReturn_) * x * inGainCur_;
+            }
             out = limiter.process(howl.process(y) * masterCur_);
         }
         if (!std::isfinite(out)) {
