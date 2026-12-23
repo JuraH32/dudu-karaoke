@@ -82,7 +82,7 @@ public:
     static constexpr uint32_t kPersistMask = 0x7F;
     static constexpr float kMinSlopeDb = -0.5f; // IMSD: mean slope >= -0.5 dB/frame (non-decaying)
     // Vibrato veto: a howl is flat or drifts monotonically (shifter); a voice oscillates at 5-6 Hz.
-    static constexpr int kVibHist = 7;          // last 7 interpolated track frequencies
+    static constexpr int kVibHist = 22;         // ~224 ms: two reversals even at 5 Hz
     static constexpr int kVibReversals = 2;     // >= 2 direction reversals ...
     static constexpr float kVibMinRangeHz = 3.f;     // ... AND range > max(3 Hz, 0.5 % of f)
     static constexpr float kVibMinRangeRel = 0.005f;
@@ -328,8 +328,7 @@ private:
 
     // True when the track's recent frequencies oscillate like sung vibrato: range above
     // max(3 Hz, 0.5 %) AND >= 2 direction reversals. Howls are flat or drift monotonically.
-    static bool vibratoLike(const Track& t) {
-        if (t.fCount < 4) return false;
+    static bool vibratoLike(const Track& t, bool& moving) {
         float lo = 1e9f, hi = -1e9f;
         int reversals = 0, lastSign = 0;
         float prev = 0.f;
@@ -347,6 +346,9 @@ private:
             }
             prev = f;
         }
+        // A flat ring still takes the five-hit fast path. For a moving peak wait
+        // for enough history to distinguish monotone drift from modulation.
+        moving = hi - lo > 0.5f;
         const float mid = 0.5f * (lo + hi);
         return (hi - lo) > std::max(kVibMinRangeHz, kVibMinRangeRel * mid) && reversals >= kVibReversals;
     }
@@ -447,7 +449,7 @@ private:
         for (int k = std::max(kLo, 2); k <= kHiPk; ++k) {
             const float b = P_[size_t(k)];
             if (b < kMinLevelDb - 20.f) continue;
-            if (!(b > P_[size_t(k - 1)] && b > P_[size_t(k + 1)] && b >= P_[size_t(k - 2)] && b >= P_[size_t(k + 2)])) continue;
+            if (!(b > P_[size_t(k - 1)] && b >= P_[size_t(k + 1)] && b >= P_[size_t(k - 2)] && b >= P_[size_t(k + 2)])) continue;
             const float a = P_[size_t(k - 1)], c = P_[size_t(k + 1)];
             const float den = a - 2.f * b + c;
             const float delta = (den < -1e-6f) ? std::clamp(0.5f * (a - c) / den, -0.5f, 0.5f) : 0.f;
@@ -521,8 +523,9 @@ private:
             tr.hist = ((tr.hist << 1) | 1u) & kPersistMask;
             tr.pushHz(c.hz);
             if (popcount(tr.hist) >= kPersistNeed && tr.slope >= kMinSlopeDb) {
-                if (vibratoLike(tr)) vibratoVetoes.fetch_add(1, std::memory_order_relaxed);
-                else onHowl(c.hz);
+                bool moving;
+                if (vibratoLike(tr, moving)) vibratoVetoes.fetch_add(1, std::memory_order_relaxed);
+                else if (!moving || tr.fCount == kVibHist) onHowl(c.hz);
             }
         }
         for (int t = 0; t < kMaxTracks; ++t) {

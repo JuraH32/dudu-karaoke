@@ -9,6 +9,10 @@
 namespace kl {
 
 struct SharedEngineState {
+    // JNI lifecycle operations hold lifecycleMutex. Trials release it while
+    // waiting and must validate the generation before touching the engine again.
+    std::mutex lifecycleMutex, trialMutex;
+    uint64_t generation = 0;
     EngineConfig cfg{};
     EngineTelemetry tel{};
     std::mutex telMutex{};
@@ -132,6 +136,24 @@ struct SharedEngineState {
         resampler.primed = false;
     }
 
+    void invalidateTrials() {
+        ++generation;
+        chirpArmed.store(false, std::memory_order_release);
+        testActive.store(false, std::memory_order_release);
+    }
+
+    // Caller holds lifecycleMutex. OpenSL has no stream telemetry thread.
+    EngineTelemetry telemetrySnapshot() {
+        std::lock_guard<std::mutex> lk(telMutex);
+        if (cfg.backend == BACKEND_OPENSL && tel.running) {
+            const double msPerFrame = 1000.0 / std::max(1, tel.actualRateIn);
+            tel.ringFillMs = msPerFrame * liveRing.availableToRead();
+            tel.ringMarginMs = msPerFrame * resampler.margin.load(std::memory_order_relaxed);
+            tel.cbMaxWorkMs = cbMaxWorkMs.load(std::memory_order_relaxed);
+        }
+        return tel;
+    }
+
     void resetRuntime(double fsIn, double fsOut, double marginFrames, double inBurstFrames) {
         liveRing.reset();
         resampler.reset(fsIn, fsOut, marginFrames, inBurstFrames);
@@ -247,6 +269,7 @@ public:
     virtual bool start() = 0;
     virtual void stop() = 0;
     virtual void close() = 0;
+protected:
     virtual void pollTelemetry(SharedEngineState& st) {}
 };
 
@@ -299,6 +322,7 @@ inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig&
       << ",\"usb_out_pkts_ok\":" << t.usbOutPacketsOk << ",\"usb_out_pkts_err\":" << t.usbOutPacketsErr
       << ",\"usb_in_urb_err\":" << t.usbInUrbErr << ",\"usb_out_urb_err\":" << t.usbOutUrbErr
       << ",\"usb_submit_err_in\":" << t.usbSubmitErrIn << ",\"usb_submit_err_out\":" << t.usbSubmitErrOut
+      << ",\"usb_poll_reap_errors\":" << t.usbPollReapErrors
       << ",\"live_underruns\":" << t.liveUnderruns
       << ",\"music_fill_ms\":" << t.musicFillMs << ",\"music_underruns\":" << t.musicUnderruns
       << ",\"music_trims\":" << t.musicTrims << ",\"music_dropped\":" << t.musicDroppedFrames
@@ -403,7 +427,7 @@ inline std::string trialResultToJson(const lat::LatencyResult& r, const TrialDec
     return o.str();
 }
 
-inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr<IAudioBackend>& backend,
+inline std::string runAcousticTrial(SharedEngineState& st,
                                     int signalType, double distMeters, double cabinTempC,
                                     int chanMask, float txGainDb, double maxLagMs) {
     lat::LatencyResult errRes;
@@ -411,18 +435,23 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
     const double speedOfSound = 331.3 + 0.606 * cabinTempC;
     d.airMs = (distMeters / speedOfSound) * 1000.0;
 
-    EngineTelemetry snapTel;
-    {
-        std::lock_guard<std::mutex> lk(st.telMutex);
-        snapTel = st.tel;
-    }
-    // Steady-state live vocal FIFO occupancy BEFORE the test (liveRing is paused during the chirp,
-    // so the post-test snapshot would under-report it).
-    if (backend) backend->pollTelemetry(st);
-    {
-        std::lock_guard<std::mutex> lk(st.telMutex);
-        snapTel = st.tel;
-    }
+    std::lock_guard<std::mutex> trial(st.trialMutex);
+    std::unique_lock<std::mutex> lifecycle(st.lifecycleMutex);
+    const auto generation = st.generation;
+    const auto cfg = st.cfg;
+    auto waitForAudio = [&](int ms) {
+        lifecycle.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        lifecycle.lock();
+        return st.generation == generation;
+    };
+    auto canceled = [&] {
+        errRes.reason = "ENGINE_CHANGED";
+        d.verdict = "FAILED";
+        return trialResultToJson(errRes, d);
+    };
+    // Capture live occupancy before the chirp pauses the FIFO.
+    EngineTelemetry snapTel = st.telemetrySnapshot();
     const double preTestRingFillMs = snapTel.ringFillMs;
     if (!snapTel.running || snapTel.actualRateOut <= 0 || snapTel.actualRateIn <= 0) {
         errRes.reason = "ENGINE_NOT_RUNNING";
@@ -477,9 +506,8 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
     st.chirpGain.store(txLin, std::memory_order_relaxed);
     st.fullDuplexGlitch.store(false, std::memory_order_relaxed);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(240));
+    if (!waitForAudio(240)) return canceled();
     const int64_t tTrialStart = nowMonoNs();
-    if (backend) backend->pollTelemetry(st);
     int xrunsBefore = 0;
     {
         std::lock_guard<std::mutex> lk(st.telMutex);
@@ -490,8 +518,7 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
 
     const int waitMs = int(std::ceil(sweepT * 1000.0 + maxLagMs + tailMs + 80.0));
     for (int elapsed = 0; elapsed < waitMs; elapsed += 40) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
-        if (backend) backend->pollTelemetry(st);
+        if (!waitForAudio(40)) return canceled();
     }
     const int64_t tTrialEnd = nowMonoNs();
     {
@@ -511,7 +538,7 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
         return trialResultToJson(errRes, d);
     }
 
-    const bool isModeA = (st.cfg.backend == BACKEND_AAUDIO && st.cfg.topology == TOPO_FULL_DUPLEX && rxAtN0 >= 0);
+    const bool isModeA = (cfg.backend == BACKEND_AAUDIO && cfg.topology == TOPO_FULL_DUPLEX && rxAtN0 >= 0);
     d.isLoopDomain = isModeA;
 
     const int64_t winStart = tTrialStart - 1000000000LL;
@@ -562,6 +589,9 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
         return trialResultToJson(errRes, d);
     }
 
+    const bool glitch = st.fullDuplexGlitch.load(std::memory_order_relaxed);
+    lifecycle.unlock();
+
     lat::AnalyzerParams ap;
     ap.fs = fsIn;
     ap.sweepF1 = 300.0;
@@ -576,7 +606,7 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
     ap.maskHarmonics = (signalType == SIG_LOG_SWEEP);
 
     lat::LatencyResult r = lat::analyzeRoundTrip(rxSlice, rxRef, ap);
-    if (d.xrunDelta > 0 || st.fullDuplexGlitch.load(std::memory_order_relaxed)) {
+    if (d.xrunDelta > 0 || glitch) {
         if (r.ok) r.reason = "GLITCH";
     }
 
@@ -590,7 +620,7 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
     } else {
         const double nEcho = double(m0 + preRollIn) + r.firstArrivalSamples;
         const double tRxEchoNs = rxCbFit.anchorNs + nEcho * (1e9 / fsIn);
-        double usbBiasMs = (st.cfg.backend == BACKEND_USB_UAC_TO_AAUDIO || st.cfg.backend == BACKEND_USB_UAC_DUPLEX)
+        double usbBiasMs = (cfg.backend == BACKEND_USB_UAC_TO_AAUDIO || cfg.backend == BACKEND_USB_UAC_DUPLEX)
             ? std::max(0.25, snapTel.usbServicePeriodUs * 1e-3) : 0.0;
         d.rtAppMs = (tRxEchoNs - tTxN0Ns) * 1e-6 + usbBiasMs;
         d.loopPredMs = d.rtAppMs + std::max(burstOutMs, preTestRingFillMs);
@@ -604,10 +634,10 @@ inline std::string runAcousticTrial(SharedEngineState& st, const std::shared_ptr
         double li = (rxCbFit.anchorNs - rxHwFit.anchorNs) * 1e-6;
         if (li > 0.0 && li < 500.0) d.lInRepMs = li;
     }
-    if (st.cfg.backend == BACKEND_USB_UAC_TO_AAUDIO || st.cfg.backend == BACKEND_USB_UAC_DUPLEX) {
+    if (cfg.backend == BACKEND_USB_UAC_TO_AAUDIO || cfg.backend == BACKEND_USB_UAC_DUPLEX) {
         d.lInRepMs = (snapTel.repInMs > 0.0) ? snapTel.repInMs : 2.0;
     }
-    if (st.cfg.backend == BACKEND_USB_UAC_DUPLEX && snapTel.repOutMs > 0.0) {
+    if (cfg.backend == BACKEND_USB_UAC_DUPLEX && snapTel.repOutMs > 0.0) {
         d.lOutRepMs = snapTel.repOutMs;
     }
 
