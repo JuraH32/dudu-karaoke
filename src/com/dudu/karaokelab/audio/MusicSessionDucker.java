@@ -8,6 +8,7 @@ import android.media.audiofx.AudioEffect;
 import android.media.audiofx.DynamicsProcessing;
 import android.os.Build;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 
 import com.dudu.karaokelab.mode.LocalAdbClient;
@@ -16,8 +17,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -45,8 +47,14 @@ public final class MusicSessionDucker {
         "^\\s*(?:F\\d+\\s+)?\\d+\\s+(?:yes|no)\\s+(\\d+)\\s+(\\d+)\\s+\\d+\\s+\\S+\\s+0x[0-9a-fA-F]+\\s+[0-9a-fA-F]+\\s+[0-9a-fA-F]+\\s+\\d+\\s+(\\d+)\\s+",
         Pattern.MULTILINE);
 
+    private static final long DISCOVER_THROTTLE_MS = 1500L;
+
     private final Context appCtx;
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService io = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "DuduMusicDucker");
+        t.setDaemon(true);
+        return t;
+    });
     private final Object lock = new Object();
     private final Set<Integer> knownSessions = new HashSet<>();
     private final Map<Integer, DynamicsProcessing> attached = new HashMap<>();
@@ -54,6 +62,9 @@ public final class MusicSessionDucker {
     private final Set<Integer> deepTargetSessions = new HashSet<>();
 
     private boolean registered = false;
+    private volatile boolean closed = false;
+    private long lastDiscoverMs = 0L;
+    private boolean discoverPending = false;
     private volatile boolean active = false;
     private volatile float levelPct = 55f; // 10..100%
     /** VocalRemoverSession owns the music level (ordinary ducking paused). */
@@ -95,15 +106,20 @@ public final class MusicSessionDucker {
     }
 
     public void register() {
-        if (registered) return;
+        if (registered || closed) return;
         IntentFilter f = new IntentFilter();
         f.addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION);
         f.addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
-        appCtx.registerReceiver(sessionReceiver, f);
+        if (Build.VERSION.SDK_INT >= 33) {
+            appCtx.registerReceiver(sessionReceiver, f, Context.RECEIVER_EXPORTED);
+        } else {
+            appCtx.registerReceiver(sessionReceiver, f);
+        }
         registered = true;
     }
 
     public void unregister() {
+        closed = true;
         deepMute = false;
         replayExclusive = false;
         setActive(false, levelPct);
@@ -111,6 +127,7 @@ public final class MusicSessionDucker {
             try { appCtx.unregisterReceiver(sessionReceiver); } catch (Throwable ignored) {}
             registered = false;
         }
+        io.shutdownNow();
     }
 
     public static float pctToDb(float pct) {
@@ -150,7 +167,7 @@ public final class MusicSessionDucker {
      */
     public void setDeepMute(boolean mute, String targetPkg) {
         if (mute && deepMute && (targetPkg == null ? deepMutePkg == null : targetPkg.equals(deepMutePkg))) {
-            discoverAndApplyAsync();
+            discoverAndApplyAsync(true);
             return;
         }
         if (!mute && !deepMute) return;
@@ -180,7 +197,7 @@ public final class MusicSessionDucker {
 
     /** Re-scans music sessions (new Spotify session after a track change, etc.). */
     public void refresh() {
-        if (wantsEffects()) discoverAndApplyAsync();
+        if (wantsEffects()) discoverAndApplyAsync(true);
     }
 
     private void reapply() {
@@ -191,7 +208,7 @@ public final class MusicSessionDucker {
                 if (!knownSessions.contains(sid)) releaseOneLocked(sid);
             }
         }
-        if (wantsEffects()) discoverAndApplyAsync();
+        if (wantsEffects()) discoverAndApplyAsync(true);
         else Log.i(TAG, "Music ducking OFF (all DynamicsProcessing effects released)");
     }
 
@@ -201,8 +218,8 @@ public final class MusicSessionDucker {
         synchronized (lock) {
             for (int sid : knownSessions) applySessionLocked(sid);
         }
-        // Also refresh active sessions asynchronously in case Spotify started a new track/session
-        discoverAndApplyAsync();
+        // Throttled/coalesced refresh so slider drags don't spam sequential ADB dumpsys calls.
+        discoverAndApplyAsync(false);
     }
 
     public void setActive(boolean on, float pct) {
@@ -211,15 +228,32 @@ public final class MusicSessionDucker {
         reapply();
     }
 
-    private void discoverAndApplyAsync() {
-        io.execute(() -> {
-            if (!wantsEffects()) return;
+    private void discoverAndApplyAsync(boolean immediate) {
+        if (closed || io.isShutdown()) return;
+        long delayMs;
+        synchronized (lock) {
+            if (discoverPending) return;
+            long now = SystemClock.elapsedRealtime();
+            long elapsed = now - lastDiscoverMs;
+            if (immediate || lastDiscoverMs == 0L || elapsed >= DISCOVER_THROTTLE_MS) {
+                delayMs = 0L;
+            } else {
+                delayMs = DISCOVER_THROTTLE_MS - elapsed;
+            }
+            discoverPending = true;
+        }
+        Runnable task = () -> {
+            synchronized (lock) {
+                discoverPending = false;
+                lastDiscoverMs = SystemClock.elapsedRealtime();
+            }
+            if (closed || !wantsEffects()) return;
             Map<Integer, Integer> discovered = queryMusicSessionsViaLocalAdb(); // sid -> client pid
-            if (discovered.isEmpty() || !wantsEffects()) return;
+            if (discovered.isEmpty() || closed || !wantsEffects()) return;
             final String target = deepMutePkg;
             Set<Integer> targetPids = (deepMute && target != null) ? pidsOf(target) : new HashSet<Integer>();
             synchronized (lock) {
-                if (!wantsEffects()) return;
+                if (closed || !wantsEffects()) return;
                 for (Map.Entry<Integer, Integer> e : discovered.entrySet()) {
                     int sid = e.getKey();
                     knownSessions.add(sid);
@@ -229,7 +263,13 @@ public final class MusicSessionDucker {
                     applySessionLocked(sid);
                 }
             }
-        });
+        };
+        try {
+            if (delayMs <= 0L) io.execute(task);
+            else io.schedule(task, delayMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable rejected) {
+            synchronized (lock) { discoverPending = false; }
+        }
     }
 
     private static Set<Integer> pidsOf(String pkg) {

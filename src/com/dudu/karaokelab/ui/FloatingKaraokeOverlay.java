@@ -3,9 +3,12 @@ package com.dudu.karaokelab.ui;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Insets;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -14,8 +17,9 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewConfiguration;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -39,6 +43,7 @@ public class FloatingKaraokeOverlay {
 
     private static final int W_DP = 130;
     private static final int H_DP = 52;
+    private static final int DRAG_SLOP_DP = 24;
     private static final long LONG_PRESS_MS = 650;
 
     public interface Callback {
@@ -55,6 +60,7 @@ public class FloatingKaraokeOverlay {
     private TextView pill;
     private WindowManager.LayoutParams lp;
     private boolean karaokeOn = false;
+    private boolean pressed = false;
 
     // touch tracking
     private float downRawX, downRawY;
@@ -165,16 +171,28 @@ public class FloatingKaraokeOverlay {
         if (pill == null) return;
         pill.setText(karaokeOn ? "🎤 ON" : "🎤 OFF");
         pill.setTextColor(karaokeOn ? UiKit.BG : UiKit.TEXT);
-        android.graphics.drawable.GradientDrawable bg = UiKit.roundedBg(ctx,
-            karaokeOn ? UiKit.GREEN : 0xEE1B2430, 0, H_DP / 2);
-        bg.setStroke(UiKit.dp(ctx, 2), karaokeOn ? 0xFF1E9E40 : UiKit.CYAN);
+        int fill = karaokeOn ? (pressed ? 0xFF4BE070 : UiKit.GREEN) : (pressed ? 0xFF283546 : 0xEE1B2430);
+        int stroke = pressed ? 0xFFFFFFFF : (karaokeOn ? 0xFF1E9E40 : UiKit.CYAN);
+        android.graphics.drawable.GradientDrawable bg = UiKit.roundedBg(ctx, fill, 0, H_DP / 2);
+        bg.setStroke(UiKit.dp(ctx, pressed ? 3 : 2), stroke);
         pill.setBackground(bg);
+        pill.setScaleX(pressed ? 0.94f : 1f);
+        pill.setScaleY(pressed ? 0.94f : 1f);
+        pill.setAlpha(pressed ? 0.90f : 1f);
+    }
+
+    private void setPressedState(boolean p) {
+        if (pressed == p) return;
+        pressed = p;
+        applyStyle();
     }
 
     // ---------------- touch: tap / drag / long-press ----------------
 
     private boolean onTouch(View v, MotionEvent e) {
-        int slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+        // 24 dp drag threshold so bumpy-road finger jitter never swallows taps.
+        float slopPx = UiKit.dp(ctx, DRAG_SLOP_DP);
+        float slopSq = slopPx * slopPx;
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 downRawX = e.getRawX();
@@ -183,12 +201,13 @@ public class FloatingKaraokeOverlay {
                 downY = lp.y;
                 dragging = false;
                 longPressed = false;
+                setPressedState(true);
                 handler.postDelayed(longPressRunnable, LONG_PRESS_MS);
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 float dx = e.getRawX() - downRawX;
                 float dy = e.getRawY() - downRawY;
-                if (!dragging && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
+                if (!dragging && (dx * dx + dy * dy > slopSq)) {
                     dragging = true;
                     handler.removeCallbacks(longPressRunnable);
                 }
@@ -201,6 +220,7 @@ public class FloatingKaraokeOverlay {
             }
             case MotionEvent.ACTION_UP:
                 handler.removeCallbacks(longPressRunnable);
+                setPressedState(false);
                 if (dragging) {
                     prefs.edit().putInt(KEY_X, lp.x).putInt(KEY_Y, lp.y).apply();
                 } else if (!longPressed) {
@@ -211,6 +231,7 @@ public class FloatingKaraokeOverlay {
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 handler.removeCallbacks(longPressRunnable);
+                setPressedState(false);
                 dragging = false;
                 return true;
             default:
@@ -218,13 +239,44 @@ public class FloatingKaraokeOverlay {
         }
     }
 
+    private Rect safeDragBounds() {
+        int pad = UiKit.dp(ctx, 8);
+        int w, h;
+        int insL = pad, insT = Math.max(pad, UiKit.dp(ctx, 32)), insR = pad, insB = pad;
+        if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+            try {
+                WindowMetrics metrics = wm.getCurrentWindowMetrics();
+                Rect b = metrics.getBounds();
+                w = b.width();
+                h = b.height();
+                Insets sys = metrics.getWindowInsets().getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                insL = Math.max(pad, sys.left + pad);
+                insT = Math.max(UiKit.dp(ctx, 32), sys.top + pad);
+                insR = Math.max(pad, sys.right + pad);
+                insB = Math.max(pad, sys.bottom + pad);
+                return new Rect(insL, insT, Math.max(insL, w - UiKit.dp(ctx, W_DP) - insR),
+                    Math.max(insT, h - UiKit.dp(ctx, H_DP) - insB));
+            } catch (Throwable ignored) {}
+        }
+        DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        w = dm.widthPixels;
+        h = dm.heightPixels;
+        int resId = ctx.getResources().getIdentifier("status_bar_height", "dimen", "android");
+        if (resId > 0) {
+            try { insT = Math.max(insT, ctx.getResources().getDimensionPixelSize(resId) + pad); } catch (Throwable ignored) {}
+        }
+        return new Rect(insL, insT, Math.max(insL, w - UiKit.dp(ctx, W_DP) - insR),
+            Math.max(insT, h - UiKit.dp(ctx, H_DP) - insB));
+    }
+
     private int clampX(int x) {
-        int max = ctx.getResources().getDisplayMetrics().widthPixels - UiKit.dp(ctx, W_DP);
-        return Math.max(0, Math.min(Math.max(0, max), x));
+        Rect r = safeDragBounds();
+        return Math.max(r.left, Math.min(r.right, x));
     }
 
     private int clampY(int y) {
-        int max = ctx.getResources().getDisplayMetrics().heightPixels - UiKit.dp(ctx, H_DP);
-        return Math.max(0, Math.min(Math.max(0, max), y));
+        Rect r = safeDragBounds();
+        return Math.max(r.top, Math.min(r.bottom, y));
     }
 }

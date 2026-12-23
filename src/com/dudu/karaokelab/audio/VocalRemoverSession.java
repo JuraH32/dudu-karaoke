@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -84,12 +85,47 @@ public final class VocalRemoverSession {
     private static final int ST_OFF = 0, ST_STARTING = 1, ST_WAITING = 2, ST_MUTING = 3, ST_ACTIVE = 4, ST_ERROR = 5;
     private static final int MUTE_NONE = 0, MUTE_APPOPS = 1, MUTE_DP = 2, MUTE_PREEXISTING = 3;
 
-    /** Every AppOps transaction (mute / restore / recovery) runs serialized here. */
+    /** Every AppOps transaction (mute / restore / recovery) runs serialized here (non-daemon so restore finishes on swipe-away). */
     private static final ExecutorService SHELL = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "DuduVrShell");
+        t.setDaemon(false);
+        return t;
+    });
+
+    /** Serialized off-main-thread teardown executor so stopInternal() never blocks UI or races native releases. */
+    private static final ExecutorService TEARDOWN = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "DuduVrTeardown");
         t.setDaemon(true);
         return t;
     });
+
+    /** Synchronizes stop/flush (teardown thread) against release() (worker thread finally block). */
+    private static final class AudioHandles {
+        final AudioRecord rec;
+        final AudioTrack trk;
+        private boolean released = false;
+
+        AudioHandles(AudioRecord rec, AudioTrack trk) {
+            this.rec = rec;
+            this.trk = trk;
+        }
+
+        synchronized void stopUnblock() {
+            if (released) return;
+            if (rec != null) { try { rec.stop(); } catch (Throwable ignored) {} }
+            if (trk != null) {
+                try { trk.pause(); } catch (Throwable ignored) {}
+                try { trk.flush(); } catch (Throwable ignored) {}
+            }
+        }
+
+        synchronized void release() {
+            if (released) return;
+            released = true;
+            if (rec != null) { try { rec.release(); } catch (Throwable ignored) {} }
+            if (trk != null) { try { trk.release(); } catch (Throwable ignored) {} }
+        }
+    }
 
     public interface Listener {
         /** Main thread. */
@@ -127,8 +163,7 @@ public final class VocalRemoverSession {
     private volatile int targetUid = -1;
     private MediaProjection projection;
     private MediaProjection.Callback projectionCallback;
-    private volatile AudioRecord record;
-    private volatile AudioTrack track;
+    private volatile AudioHandles activeHandles;
     private Thread worker;
 
     private volatile float pct = 0f;
@@ -203,7 +238,8 @@ public final class VocalRemoverSession {
      * "ERROR: ..." via the listener. Returns false only for immediate failures.
      */
     public synchronized boolean start(MediaProjection mp, float removalPct, float musicLevelPct) {
-        if (running || record != null || track != null || projection != null) {
+        final Thread prevWorker = worker;
+        if (running || activeHandles != null || projection != null) {
             stopInternal("restart", false);
         }
         setPct(removalPct);
@@ -231,7 +267,7 @@ public final class VocalRemoverSession {
         framesIn = framesOut = writeStalls = 0;
         state = ST_STARTING;
         final MediaProjection proj = mp;
-        worker = new Thread(() -> workerMain(gen, proj), "DuduVocalRemover");
+        worker = new Thread(() -> workerMain(gen, proj, prevWorker), "DuduVocalRemover");
         worker.start();
         notifyListener();
         return true;
@@ -244,48 +280,44 @@ public final class VocalRemoverSession {
         return false;
     }
 
-    /** Stops replay, restores the original player and releases capture + projection. Idempotent. */
+    /** Stops replay, restores the original player and releases capture + projection asynchronously. Idempotent. */
     public void stop(String reason) {
         stopInternal(reason, false);
     }
 
-    private void stopInternal(String reason, boolean isError) {
-        Thread w;
+    /**
+     * Stops the session and waits up to {@code waitMs} for any pending AppOps PLAY_AUDIO restore
+     * to finish (for Activity.onDestroy() / Service.onTaskRemoved() so swiping the app away doesn't
+     * leave Spotify muted).
+     */
+    public void stopAndAwaitRestore(String reason, long waitMs) {
+        Future<?> f = stopInternal(reason, false);
+        if (f != null && waitMs > 0 && hasPendingMuteRestore(ctx)) {
+            try {
+                f.get(waitMs, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private Future<?> stopInternal(String reason, boolean isError) {
+        final Thread w;
+        final AudioHandles handles;
+        final MediaProjection mp;
+        final MediaProjection.Callback mpCb;
+        final int method;
+        final boolean had;
         synchronized (this) {
-            w = worker;
+            had = running || activeHandles != null || projection != null || worker != null;
             stopRequested = true;
-        }
-        // 1) Let the worker fade the replay out (2 chunks = 20 ms) and exit on its own.
-        if (w != null && w != Thread.currentThread()) {
-            try { w.join(150); } catch (InterruptedException ignored) {}
-        }
-        int method;
-        synchronized (this) {
-            boolean had = running || record != null || track != null || projection != null;
             running = false;
             generation++; // invalidates pending mute commands / callbacks of the old session
-            AudioRecord rec = record;
-            AudioTrack trk = track;
-            if (rec != null) { try { rec.stop(); } catch (Throwable ignored) {} } // unblocks READ_BLOCKING
-            if (trk != null) {
-                try { trk.pause(); } catch (Throwable ignored) {}  // interrupts WRITE_BLOCKING
-                try { trk.flush(); } catch (Throwable ignored) {}
-            }
             w = worker;
             worker = null;
-            if (w != null && w != Thread.currentThread()) {
-                try { w.join(500); } catch (InterruptedException ignored) {}
-            }
-            if (rec != null) { try { rec.release(); } catch (Throwable ignored) {} }
-            if (trk != null) { try { trk.release(); } catch (Throwable ignored) {} }
-            record = null;
-            track = null;
-            MediaProjection mp = projection;
+            handles = activeHandles;
+            activeHandles = null;
+            mp = projection;
             projection = null;
-            if (mp != null) {
-                try { if (projectionCallback != null) mp.unregisterCallback(projectionCallback); } catch (Throwable ignored) {}
-                try { mp.stop(); } catch (Throwable ignored) {}
-            }
+            mpCb = projectionCallback;
             projectionCallback = null;
             method = muteMethod;
             muteMethod = MUTE_NONE;
@@ -297,36 +329,63 @@ public final class VocalRemoverSession {
             } else {
                 state = ST_OFF;
             }
-            if (had) Log.i(TAG, "Vocal removal stopped: " + reason + " (mute was " + muteName(method) + ")");
+            if (had) Log.i(TAG, "Vocal removal stopping: " + reason + " (mute was " + muteName(method) + ")");
         }
-        // 2) Original player back: DP mute dies with the effect handle; AppOps via the journal.
+        // 1) Immediately un-mute DP fallback & restore ordinary ducking (fast, non-blocking).
         MusicSessionDucker d = ducker;
         if (d != null) {
             d.setDeepMute(false);
             d.setReplayExclusive(false);
         }
-        scheduleRestore(ctx, 4, 1500);
+        // 2) Off-main-thread serialized teardown: lets worker fade out, unblocks read/write, waits for
+        //    worker to release AudioRecord/AudioTrack in its own finally block, then stops MediaProjection.
+        if (had) {
+            TEARDOWN.execute(() -> {
+                // Give worker a brief chance to finish its 20 ms fade-out cleanly before unblocking.
+                if (w != null && w != Thread.currentThread()) {
+                    try { w.join(60); } catch (InterruptedException ignored) {}
+                }
+                if (handles != null) {
+                    handles.stopUnblock(); // interrupts READ_BLOCKING / WRITE_BLOCKING safely
+                }
+                if (w != null && w != Thread.currentThread()) {
+                    try { w.join(500); } catch (InterruptedException ignored) {}
+                }
+                if (mp != null) {
+                    try { if (mpCb != null) mp.unregisterCallback(mpCb); } catch (Throwable ignored) {}
+                    try { mp.stop(); } catch (Throwable ignored) {}
+                }
+                Log.i(TAG, "Vocal removal teardown complete: " + reason);
+            });
+        }
+        Future<?> restoreFuture = scheduleRestore(ctx, 4, 1500);
         notifyListener();
+        return restoreFuture;
     }
 
     // ==================== worker ====================
 
-    private void workerMain(final int gen, final MediaProjection mp) {
+    private void workerMain(final int gen, final MediaProjection mp, final Thread prevWorker) {
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO); } catch (Throwable ignored) {}
-        AudioRecord rec = null;
-        AudioTrack trk = null;
+        if (prevWorker != null && prevWorker != Thread.currentThread()) {
+            try { prevWorker.join(300); } catch (InterruptedException ignored) {}
+        }
+        AudioHandles handles = null;
         try {
             resolveTarget();
             if (!isCurrent(gen)) return;
-            rec = buildRecord(mp, targetUid);
-            trk = buildTrack();
+            AudioRecord rec = buildRecord(mp, targetUid);
+            AudioTrack trk;
+            try {
+                trk = buildTrack();
+            } catch (Throwable t) {
+                try { rec.release(); } catch (Throwable ignored) {}
+                throw t;
+            }
+            handles = new AudioHandles(rec, trk);
             synchronized (this) {
-                if (!isCurrent(gen)) {
-                    safeRelease(rec, trk);
-                    return;
-                }
-                record = rec;
-                track = trk;
+                if (!isCurrent(gen)) return;
+                activeHandles = handles;
             }
             NativeAudioEngine.nativeVocalRemoverReset();
             NativeAudioEngine.nativeVocalRemoverSetPct(pct);
@@ -341,13 +400,19 @@ public final class VocalRemoverSession {
                 + " track buf=" + trk.getBufferSizeInFrames() + " fr");
             loop(gen, rec, trk);
         } catch (Throwable t) {
-            synchronized (this) { // release anything not yet handed over to the session fields
-                if (rec != null && record != rec) safeRelease(rec, null);
-                if (trk != null && track != trk) safeRelease(null, trk);
-            }
             String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
             Log.e(TAG, "Vocal removal worker failed: " + msg, t);
             failFromWorker(gen, msg);
+        } finally {
+            // Worker thread exclusively owns native AudioRecord/AudioTrack release so release()
+            // can NEVER race with an active read()/write()!
+            if (handles != null) {
+                synchronized (this) {
+                    if (activeHandles == handles) activeHandles = null;
+                }
+                handles.stopUnblock();
+                handles.release();
+            }
         }
     }
 
@@ -453,7 +518,7 @@ public final class VocalRemoverSession {
                 boolean mb = NativeAudioEngine.nativeVocalRemoverIsMonoBypassed();
                 if (mb != monoBypass) { monoBypass = mb; postNotify(); }
             }
-            if (muteMethod == MUTE_DP && now - lastRefreshMs >= 5000) {
+            if (muteMethod == MUTE_DP && now - lastRefreshMs >= 1500) {
                 lastRefreshMs = now;
                 MusicSessionDucker d = ducker;
                 if (d != null) d.refresh(); // catch new player sessions (track change)
@@ -467,11 +532,6 @@ public final class VocalRemoverSession {
 
     private void failFromWorker(final int gen, final String why) {
         main.post(() -> { if (gen == generation && running) stopInternal(why, true); });
-    }
-
-    private static void safeRelease(AudioRecord rec, AudioTrack trk) {
-        if (rec != null) { try { rec.release(); } catch (Throwable ignored) {} }
-        if (trk != null) { try { trk.release(); } catch (Throwable ignored) {} }
     }
 
     private AudioRecord buildRecord(MediaProjection mp, int uid) {

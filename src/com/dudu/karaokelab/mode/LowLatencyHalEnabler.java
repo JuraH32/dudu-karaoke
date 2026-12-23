@@ -345,12 +345,13 @@ public final class LowLatencyHalEnabler {
                 String mountOut = sh(adb, UNMOUNT_ALL
                     + "mount -o bind " + TMP_PATH + " " + PCM_PATH
                     + " && setprop ctl.restart vendor.audio-hal && echo DUDU_MOUNT_OK; "
-                    + ARM_TCP_PORT + "; grep 'card=\"all-i2s\"' " + PCM_PATH);
+                    + ARM_TCP_PORT);
                 if (!mountOut.contains("DUDU_MOUNT_OK")) {
                     return fail("bind mount failed: " + mountOut.trim(), stock, false);
                 }
                 halRestarted = true;
-                rootAfter = HalStatus.parse(mountOut, "root");
+                // Use full `cat` (not `grep`) so multi-line XML comments around all-i2s never confuse HalStatus.parse().
+                rootAfter = HalStatus.parse(sh(adb, "cat " + PCM_PATH), "root");
 
                 // 5. Let vendor.audio-hal come back up.
                 sleepQuiet(HAL_SETTLE_MS);
@@ -392,17 +393,20 @@ public final class LowLatencyHalEnabler {
     /** Pops the bind mount(s) and restarts vendor.audio-hal on the stock 960x4 (40 ms) config. Blocking. */
     public static Result restoreStock(Context ctx) {
         synchronized (LOCK) {
+            LocalAdbClient adb = null;
             try {
-                String out = LocalAdbClient.runAsRoot(UNMOUNT_ALL
-                    + "setprop ctl.restart vendor.audio-hal; echo DUDU_RESTORED; grep 'card=\"all-i2s\"' " + PCM_PATH);
+                adb = LocalAdbClient.connectAsRoot();
+                String out = sh(adb, UNMOUNT_ALL + "setprop ctl.restart vendor.audio-hal; echo DUDU_RESTORED");
                 lastVerified = null;
-                HalStatus root = HalStatus.parse(out, "root");
+                HalStatus root = HalStatus.parse(sh(adb, "cat " + PCM_PATH), "root");
                 sleepQuiet(HAL_SETTLE_MS);
                 boolean ok = out.contains("DUDU_RESTORED") && root.isValid() && !root.isLowLatency();
                 return ok ? ok("Stock HAL restored: " + root.summary(), root, true)
                           : fail("Restore incomplete: " + out.trim(), root, true);
             } catch (IOException e) {
                 return fail("Loopback ADB failed: " + e.getMessage(), inspectStatus(), false);
+            } finally {
+                if (adb != null) adb.close();
             }
         }
     }
@@ -410,16 +414,24 @@ public final class LowLatencyHalEnabler {
     /** Adds (block) or removes the "drop non-loopback TCP 5555" iptables/ip6tables rules. Blocking. */
     public static Result setWifiAdbFirewall(boolean blockExternal) {
         synchronized (LOCK) {
+            LocalAdbClient adb = null;
             try {
-                String out = LocalAdbClient.runAsRoot((blockExternal ? FW_ADD : FW_DEL) + "; " + FW_CHECK);
+                adb = LocalAdbClient.connectAsRoot();
+                String out = sh(adb, (blockExternal ? FW_ADD : FW_DEL) + "; " + FW_CHECK);
                 boolean v4on = out.contains("FW4=ON");
                 boolean v6on = out.contains("FW6=ON");
                 boolean ok = blockExternal ? v4on : (!v4on && !v6on);
+                if (blockExternal && v4on) {
+                    Log.i(TAG, "firewall enabled; dropping adbd root cleanly");
+                    sh(adb, DROP_ROOT_BG);
+                }
                 String msg = (blockExternal ? "Wi-Fi ADB 5555 blocked" : "Wi-Fi ADB 5555 allowed")
                     + " (IPv4 " + (v4on ? "DROP" : "open") + ", IPv6 " + (v6on ? "DROP" : "open") + ")";
                 return ok ? ok(msg, null, false) : fail(msg, null, false);
             } catch (IOException e) {
                 return fail("Loopback ADB failed: " + e.getMessage(), null, false);
+            } finally {
+                if (adb != null) adb.close();
             }
         }
     }

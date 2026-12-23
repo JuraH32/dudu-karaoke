@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 import com.dudu.karaokelab.audio.NativeAudioEngine;
+import com.dudu.karaokelab.audio.VocalRemoverSession;
 import com.dudu.karaokelab.ui.FloatingKaraokeOverlay;
 
 /**
@@ -63,7 +64,7 @@ public class KaraokeService extends Service {
     private static volatile boolean sKaraokeOn = false;
     private static KaraokeService sInstance; // main thread only
     private String lastSummary = "Low-Latency Mic Monitor";
-    private boolean monitorOn = true;
+    private boolean monitorOn = false;
     private FloatingKaraokeOverlay overlay;
 
     public static void setActionListener(ActionListener l) {
@@ -180,7 +181,10 @@ public class KaraokeService extends Service {
     public static void syncKaraokeState(boolean on) {
         sKaraokeOn = on;
         KaraokeService svc = sInstance;
-        if (svc != null && svc.overlay != null) svc.overlay.setKaraokeOn(on);
+        if (svc != null) {
+            svc.monitorOn = on;
+            if (svc.overlay != null) svc.overlay.setKaraokeOn(on);
+        }
     }
 
     private void syncOverlay() {
@@ -232,16 +236,23 @@ public class KaraokeService extends Service {
         String action = (intent != null && intent.getAction() != null) ? intent.getAction() : ACTION_START;
         if (intent != null) {
             if (intent.hasExtra(EXTRA_SUMMARY)) lastSummary = intent.getStringExtra(EXTRA_SUMMARY);
-            if (intent.hasExtra(EXTRA_MONITOR_ON)) monitorOn = intent.getBooleanExtra(EXTRA_MONITOR_ON, monitorOn);
+            if (intent.hasExtra(EXTRA_MONITOR_ON)) {
+                monitorOn = intent.getBooleanExtra(EXTRA_MONITOR_ON, sKaraokeOn);
+            } else if (!ACTION_TOGGLE_MUTE.equals(action) && !ACTION_PANIC.equals(action)) {
+                // Keep monitorOn strictly synced with sKaraokeOn when started for projection/overlay while Karaoke is OFF.
+                monitorOn = sKaraokeOn;
+            }
         }
 
         if (ACTION_PANIC.equals(action)) {
             monitorOn = false;
+            sKaraokeOn = false;
             NativeAudioEngine.nativePanicMute();
             ActionListener l = actionListener;
             if (l != null) l.onServicePanic();
         } else if (ACTION_TOGGLE_MUTE.equals(action)) {
-            monitorOn = !monitorOn;
+            monitorOn = !sKaraokeOn;
+            sKaraokeOn = monitorOn;
             // Unmuting must never leave a latched HowlGuard mute (from a panic/runaway) silencing the mic.
             if (monitorOn) NativeAudioEngine.nativeResetHowl();
             NativeAudioEngine.nativeSetKaraokeEnabled(monitorOn);
@@ -260,14 +271,23 @@ public class KaraokeService extends Service {
                 return START_NOT_STICKY;
             }
         } else if (ACTION_STOP.equals(action)) {
-            // Notification "Stop": everything stops, overlay included for this session (the listener also stops music capture).
+            // Notification "Stop": everything stops, overlay & vocal removal included for this session.
             sMicWanted = false;
             sProjectionRequested = false;
             sProjectionForeground = false;
             sOverlayWanted = false;
+            sKaraokeOn = false;
+            monitorOn = false;
+            FloatingKaraokeOverlay.setEnabled(this, false);
             syncOverlay();
             ActionListener l = actionListener;
-            if (l != null) l.onServiceStop();
+            if (l != null) {
+                l.onServiceOverlayChanged(false);
+                l.onServiceStop();
+            } else {
+                VocalRemoverSession vr = VocalRemoverSession.get(this);
+                if (vr.isRunning()) vr.stop("notification Stop");
+            }
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
@@ -361,11 +381,17 @@ public class KaraokeService extends Service {
         sMicWanted = false;
         sProjectionRequested = false;
         sProjectionForeground = false;
+        sKaraokeOn = false;
+        monitorOn = false;
         ActionListener l = actionListener;
-        if (l != null) l.onServiceStop();
+        if (l != null) {
+            l.onServiceStop();
+        } else {
+            VocalRemoverSession vr = VocalRemoverSession.get(this);
+            if (vr.isRunning()) vr.stopAndAwaitRestore("task removed", 350);
+        }
         if (sOverlayWanted) {
             // Keep the floating quick toggle alive (overlay-only foreground notification).
-            sKaraokeOn = false;
             if (overlay != null) overlay.setKaraokeOn(false);
             try {
                 if (Build.VERSION.SDK_INT >= 30) startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);

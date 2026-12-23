@@ -21,6 +21,8 @@ std::atomic<bool> gUsingJavaVocal{false};
 // Live vocal remover for the separate 48 kHz replay path (VocalRemoverSession worker thread).
 // Never touched by any F1 / mic callback. gVrMutex serializes process() vs reset().
 std::mutex gVrMutex;
+std::vector<int16_t> gVrInScratch;
+std::vector<int16_t> gVrOutScratch;
 vr::VocalRemover& vocalRemover() {
     static vr::VocalRemover* inst = new vr::VocalRemover(); // allocated once, never freed
     return *inst;
@@ -185,25 +187,28 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetVocalParams(
     jfloat eqPresDb, jfloat eqAirDb,
     jboolean compEnabled, jfloat compThrDb, jfloat compRatio, jfloat compMakeupDb,
     jboolean musicFriendly, jboolean howlGuardOn) {
+    auto finiteClamp = [](float v, float lo, float hi, float def) -> float {
+        return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+    };
     auto& p = gState.vocalParams;
     p.bypassDsp.store(bypassDsp == JNI_TRUE, std::memory_order_relaxed);
-    p.micGainDb.store(micGainDb, std::memory_order_relaxed);
-    p.masterGainDb.store(masterGainDb, std::memory_order_relaxed);
-    p.dryGainDb.store(dryGainDb, std::memory_order_relaxed);
-    p.reverbWet.store(reverbWet, std::memory_order_relaxed);
-    p.reverbRoom.store(reverbRoom, std::memory_order_relaxed);
-    p.slapbackWet.store(slapbackWet, std::memory_order_relaxed);
-    p.slapDelayMs.store(slapDelayMs, std::memory_order_relaxed);
-    p.slapFeedback.store(slapFeedback, std::memory_order_relaxed);
-    p.hpfHz.store(hpfHz, std::memory_order_relaxed);
-    p.gateThrDb.store(gateThrDb, std::memory_order_relaxed);
+    p.micGainDb.store(finiteClamp(micGainDb, -40.f, 48.f, 6.f), std::memory_order_relaxed);
+    p.masterGainDb.store(finiteClamp(masterGainDb, -60.f, 24.f, 0.f), std::memory_order_relaxed);
+    p.dryGainDb.store(finiteClamp(dryGainDb, -60.f, 24.f, 0.f), std::memory_order_relaxed);
+    p.reverbWet.store(finiteClamp(reverbWet, 0.f, 1.f, 0.f), std::memory_order_relaxed);
+    p.reverbRoom.store(finiteClamp(reverbRoom, 0.f, 0.98f, 0.25f), std::memory_order_relaxed);
+    p.slapbackWet.store(finiteClamp(slapbackWet, 0.f, 1.f, 0.f), std::memory_order_relaxed);
+    p.slapDelayMs.store(finiteClamp(slapDelayMs, 10.f, 290.f, 95.f), std::memory_order_relaxed);
+    p.slapFeedback.store(finiteClamp(slapFeedback, 0.f, 0.75f, 0.18f), std::memory_order_relaxed);
+    p.hpfHz.store(finiteClamp(hpfHz, 20.f, 600.f, 120.f), std::memory_order_relaxed);
+    p.gateThrDb.store(finiteClamp(gateThrDb, -80.f, 0.f, -30.f), std::memory_order_relaxed);
     p.gateEnabled.store(gateEnabled == JNI_TRUE, std::memory_order_relaxed);
-    p.eqPresDb.store(eqPresDb, std::memory_order_relaxed);
-    p.eqAirDb.store(eqAirDb, std::memory_order_relaxed);
+    p.eqPresDb.store(finiteClamp(eqPresDb, -18.f, 18.f, 0.f), std::memory_order_relaxed);
+    p.eqAirDb.store(finiteClamp(eqAirDb, -18.f, 18.f, 0.f), std::memory_order_relaxed);
     p.compEnabled.store(compEnabled == JNI_TRUE, std::memory_order_relaxed);
-    p.compThrDb.store(compThrDb, std::memory_order_relaxed);
-    p.compRatio.store(compRatio, std::memory_order_relaxed);
-    p.compMakeupDb.store(compMakeupDb, std::memory_order_relaxed);
+    p.compThrDb.store(finiteClamp(compThrDb, -60.f, 0.f, -22.f), std::memory_order_relaxed);
+    p.compRatio.store(finiteClamp(compRatio, 1.f, 20.f, 3.2f), std::memory_order_relaxed);
+    p.compMakeupDb.store(finiteClamp(compMakeupDb, -12.f, 24.f, 1.5f), std::memory_order_relaxed);
     p.musicFriendly.store(musicFriendly == JNI_TRUE, std::memory_order_relaxed);
     p.howlGuardOn.store(howlGuardOn == JNI_TRUE, std::memory_order_relaxed);
     p.dirtySeq.fetch_add(1, std::memory_order_release);
@@ -451,23 +456,29 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeVocalRemoverSetPct(JNIEnv
 JNIEXPORT jint JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeVocalRemoverProcess(
     JNIEnv* env, jclass, jshortArray inStereo, jint inFrames, jshortArray outStereo) {
-    if (!inStereo || !outStereo || inFrames < 0) return 0;
+    if (!inStereo || !outStereo || inFrames <= 0) return 0;
     const jsize inLen = env->GetArrayLength(inStereo);
     const jsize outLen = env->GetArrayLength(outStereo);
-    const int frames = std::min<int>(inFrames, inLen / 2);
-    const int outCap = outLen / 2;
+    const int frames = std::min<int>(inFrames, int(inLen / 2));
+    const int outCap = int(outLen / 2);
+    if (frames <= 0 || outCap <= 0) return 0;
+
+    // Use GetShortArrayRegion / SetShortArrayRegion into preallocated buffers under gVrMutex
+    // so ART garbage collection is NEVER pinned across 2048-pt FFTs!
     std::lock_guard<std::mutex> lock(gVrMutex);
-    auto* in = static_cast<jshort*>(env->GetPrimitiveArrayCritical(inStereo, nullptr));
-    if (!in) return 0;
-    auto* out = static_cast<jshort*>(env->GetPrimitiveArrayCritical(outStereo, nullptr));
-    if (!out) {
-        env->ReleasePrimitiveArrayCritical(inStereo, in, JNI_ABORT);
-        return 0;
-    }
+    const size_t inSamples = size_t(frames) * 2;
+    const size_t outCapSamples = size_t(outCap) * 2;
+    if (gVrInScratch.size() < inSamples) gVrInScratch.resize(inSamples);
+    if (gVrOutScratch.size() < outCapSamples) gVrOutScratch.resize(outCapSamples);
+
+    env->GetShortArrayRegion(inStereo, 0, jsize(inSamples), reinterpret_cast<jshort*>(gVrInScratch.data()));
+    if (env->ExceptionCheck()) return 0;
+
     const int n = vocalRemover().processInterleavedI16(
-        reinterpret_cast<const int16_t*>(in), frames, reinterpret_cast<int16_t*>(out), outCap);
-    env->ReleasePrimitiveArrayCritical(outStereo, out, 0);
-    env->ReleasePrimitiveArrayCritical(inStereo, in, JNI_ABORT);
+        gVrInScratch.data(), frames, gVrOutScratch.data(), outCap);
+    if (n > 0) {
+        env->SetShortArrayRegion(outStereo, 0, jsize(n * 2), reinterpret_cast<const jshort*>(gVrOutScratch.data()));
+    }
     return n;
 }
 

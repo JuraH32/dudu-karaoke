@@ -21,28 +21,25 @@ import java.util.concurrent.TimeUnit;
  */
 public class BootReceiver extends BroadcastReceiver {
     private static final String TAG = LowLatencyHalEnabler.TAG;
-    private static final long SETTLE_MS = 4000;
-    private static final long RETRY_GAP_MS = 4000;
-    private static final int MAX_ATTEMPTS = 3;
-    /** Stay well inside the 60 s background-broadcast budget of goAsync(). */
+    private static final long SETTLE_MS = 3500;
+    private static final long RETRY_GAP_MS = 4500;
+    private static final int MAX_ATTEMPTS = 6;
+    /** Allow retries across ~35 s while staying well inside the 60 s goAsync() budget. */
+    private static final long HAL_RETRY_WINDOW_MS = 35_000;
     private static final long BUDGET_MS = 45_000;
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        // Never leave Spotify / YouTube muted after a crash or reboot (runs before ANY early return).
-        final Future<?> vrRestore = VocalRemoverSession.recoverPendingMuteRestoreAsync(context);
-        if (intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
         final Context app = context.getApplicationContext();
-        if (!LowLatencyHalEnabler.isAutoBootEnabled(app)) {
-            Log.i(TAG, "boot: auto-enable 4ms HAL is OFF (DIAG tab) — leaving stock HAL");
-            if (vrRestore != null) {
-                // Keep the process alive until the AppOps restore finished (it retries while adbd boots).
-                final PendingResult pr = goAsync();
-                new Thread(() -> {
-                    awaitQuietly(vrRestore, BUDGET_MS);
-                    pr.finish();
-                }, "DuduVrBootRestore").start();
-            }
+        if (intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
+            // Still restore any pending AppOps mute if triggered unexpectedly.
+            VocalRemoverSession.recoverPendingMuteRestoreAsync(app);
+            return;
+        }
+        final boolean needVr = VocalRemoverSession.hasPendingMuteRestore(app);
+        final boolean needHal = LowLatencyHalEnabler.isAutoBootEnabled(app);
+        if (!needVr && !needHal) {
+            Log.i(TAG, "boot: auto-enable 4ms HAL is OFF (DIAG tab) and no pending mute restore");
             return;
         }
         final int period = LowLatencyHalEnabler.getTargetPeriod(app);
@@ -51,24 +48,42 @@ public class BootReceiver extends BroadcastReceiver {
         new Thread(() -> {
             long start = SystemClock.elapsedRealtime();
             try {
-                // Give adbd (TCP 5555) and vendor.audio-hal time to settle after a cold boot.
+                // Give adbd (TCP 5555) and vendor.audio-hal initial settle time after a cold boot.
                 SystemClock.sleep(SETTLE_MS);
-                LowLatencyHalEnabler.Result r = null;
-                for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-                    r = LowLatencyHalEnabler.enable(app, period, firewall);
-                    Log.i(TAG, "boot attempt " + attempt + "/" + MAX_ATTEMPTS + ": " + r);
-                    if (r.ok) break;
-                    if (SystemClock.elapsedRealtime() - start + RETRY_GAP_MS + 15_000 > BUDGET_MS) break;
-                    SystemClock.sleep(RETRY_GAP_MS);
+
+                // 1. Sequence vocal-removal AppOps mute restore FIRST on this thread so it never collides
+                //    with LowLatencyHalEnabler's adbd root / DROP_ROOT_BG restart!
+                if (needVr) {
+                    Future<?> vrRestore = VocalRemoverSession.recoverPendingMuteRestoreAsync(app);
+                    if (vrRestore != null) {
+                        long vrBudget = needHal ? 15_000L : (BUDGET_MS - (SystemClock.elapsedRealtime() - start));
+                        awaitQuietly(vrRestore, Math.max(2000L, vrBudget));
+                    }
                 }
-                Log.i(TAG, "boot auto-enable " + period + "x2 " + (r != null && r.ok ? "DONE" : "FAILED")
-                    + " in " + (SystemClock.elapsedRealtime() - start) + " ms");
+
+                // 2. Apply 4 ms HAL with up to 6 retry attempts across ~35 s for slow cold boots.
+                if (needHal) {
+                    long halStart = SystemClock.elapsedRealtime();
+                    LowLatencyHalEnabler.Result r = null;
+                    for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                        r = LowLatencyHalEnabler.enable(app, period, firewall);
+                        Log.i(TAG, "boot attempt " + attempt + "/" + MAX_ATTEMPTS + ": " + r);
+                        if (r.ok) break;
+                        long totalElapsed = SystemClock.elapsedRealtime() - start;
+                        long halElapsed = SystemClock.elapsedRealtime() - halStart;
+                        if (attempt >= MAX_ATTEMPTS
+                            || halElapsed + RETRY_GAP_MS > HAL_RETRY_WINDOW_MS
+                            || totalElapsed + RETRY_GAP_MS + 5_000 > BUDGET_MS) {
+                            break;
+                        }
+                        SystemClock.sleep(RETRY_GAP_MS);
+                    }
+                    Log.i(TAG, "boot auto-enable " + period + "x2 " + (r != null && r.ok ? "DONE" : "FAILED")
+                        + " in " + (SystemClock.elapsedRealtime() - start) + " ms");
+                }
             } catch (Throwable t) {
-                Log.e(TAG, "boot auto-enable crashed", t);
+                Log.e(TAG, "boot receiver crashed", t);
             } finally {
-                if (vrRestore != null) {
-                    awaitQuietly(vrRestore, Math.max(1000, BUDGET_MS - (SystemClock.elapsedRealtime() - start)));
-                }
                 pending.finish();
             }
         }, "DuduHalBoot").start();

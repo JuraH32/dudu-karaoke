@@ -713,6 +713,7 @@ struct VocalChain {
     bool hpf4_ = false;
     bool cabinLpfOn_ = false;
     bool afsOn_ = false;
+    bool wasEnabled_ = false;
 
     double sampleRate() const { return fs_; }
 
@@ -736,6 +737,7 @@ struct VocalChain {
         limiter.prepare(fs_);
         smoothCoef_ = coefForMs(15.0, fs_);
         appliedSeq_ = 0;
+        wasEnabled_ = false;
     }
 
     void syncParams(VocalParams& p) {
@@ -751,6 +753,21 @@ struct VocalChain {
             howl.duck = 1.f;
         }
         const bool on = p.enabled.load(std::memory_order_relaxed);
+        if (on && !wasEnabled_) {
+            // Clear stale reverb/slapback delay lines (and idle filter ring-out) when transitioning OFF -> ON.
+            rev.clear();
+            if (masterCur_ < 1e-4f) {
+                dc.reset();
+                hpf.reset();
+                hpf2.reset();
+                eqLow.reset();
+                eqPres.reset();
+                eqAir.reset();
+                cabinLpf.reset();
+                shifter.resetState();
+            }
+        }
+        wasEnabled_ = on;
         // Polarity flip folded into the smoothed input gain: ramps through 0 in ~15 ms (no click, 0 CPU)
         inGainTgt_ = dbToLin(p.micGainDb.load(std::memory_order_relaxed)) *
                      (p.polarityInvert.load(std::memory_order_relaxed) ? -1.f : 1.f);
@@ -818,25 +835,49 @@ struct VocalChain {
     bool isHowling() const { return howl.howling; }
     bool isGateOpen() const { return gate.open; }
 
+    void resetFiltersAfterNonFinite() {
+        dc.reset();
+        hpf.reset();
+        hpf2.reset();
+        eqLow.reset();
+        eqPres.reset();
+        eqAir.reset();
+        cabinLpf.reset();
+        shifter.resetState();
+        rev.clear();
+        comp.gs = 0.f;
+        limiter.env = 0.f;
+        howl.ms2 = howl.slow2 = howl.pk = 0.f;
+        for (auto& n : notch.s) n.bq.reset();
+    }
+
     inline float process(float x) {
+        if (!std::isfinite(x)) x = 0.f;
         inGainCur_ = smoothCoef_ * inGainCur_ + (1.f - smoothCoef_) * inGainTgt_;
         masterCur_ = smoothCoef_ * masterCur_ + (1.f - smoothCoef_) * masterTgt_;
         if (masterCur_ < 1e-6f && masterTgt_ == 0.f) return 0.f;
 
+        float out;
         if (bypassDsp_) {
-            return limiter.process(howl.process(x * inGainCur_) * masterCur_);
+            out = limiter.process(howl.process(x * inGainCur_) * masterCur_);
+        } else {
+            float h = hpf.process(dc.process(x * inGainCur_));
+            if (hpf4_) h = hpf2.process(h);
+            if (afsOn_) afs.tap.push(h);  // post-HPF, pre-notch analysis tap
+            h = notch.process(h);
+            float d = gate.process(h);
+            d = eqAir.process(eqPres.process(eqLow.process(d)));
+            if (cabinLpfOn_) d = cabinLpf.process(d);
+            d = comp.process(d);
+            float y = d * dryGain_ + (reverbOn_ ? rev.process(d) : 0.f);
+            y = shifter.process(y);
+            out = limiter.process(howl.process(y) * masterCur_);
         }
-        float h = hpf.process(dc.process(x * inGainCur_));
-        if (hpf4_) h = hpf2.process(h);
-        if (afsOn_) afs.tap.push(h);  // post-HPF, pre-notch analysis tap
-        h = notch.process(h);
-        float d = gate.process(h);
-        d = eqAir.process(eqPres.process(eqLow.process(d)));
-        if (cabinLpfOn_) d = cabinLpf.process(d);
-        d = comp.process(d);
-        float y = d * dryGain_ + (reverbOn_ ? rev.process(d) : 0.f);
-        y = shifter.process(y);
-        return limiter.process(howl.process(y) * masterCur_);
+        if (!std::isfinite(out)) {
+            resetFiltersAfterNonFinite();
+            return 0.f;
+        }
+        return out;
     }
 };
 

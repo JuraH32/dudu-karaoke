@@ -857,6 +857,10 @@ private:
                 out[i * self->outCh_ + c] = (mask & (1 << std::min(c, 1))) ? mono[i] : 0.f;
             }
         }
+        if (numFrames > n) {
+            std::memset(out + size_t(n) * size_t(self->outCh_), 0,
+                        sizeof(float) * size_t(numFrames - n) * size_t(self->outCh_));
+        }
         st->updateOutMeters(mono, n);
         st->txFrames.store(N + n, std::memory_order_relaxed);
 

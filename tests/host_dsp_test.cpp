@@ -818,6 +818,61 @@ int main() {
         assert(stereoEngaged && vF->isMonoBypassed() && std::fabs(lvlT) <= 1.0);
     }
 
+    // 12. VocalChain P1-3 hygiene: OFF->ON clears reverb/slapback tail; NaN/Inf input stays finite.
+    {
+        const double fs = 48000.0;
+        auto vc = std::make_unique<vox::VocalChain>();
+        vc->prepare(fs);
+        vox::VocalParams p;
+        p.enabled.store(true);
+        p.micGainDb.store(0.f);
+        p.masterGainDb.store(0.f);
+        p.dryGainDb.store(0.f);
+        p.reverbWet.store(0.4f);
+        p.reverbRoom.store(0.8f);
+        p.slapbackWet.store(0.3f);
+        p.slapDelayMs.store(80.f);
+        p.slapFeedback.store(0.35f);
+        p.gateEnabled.store(false);
+        p.compEnabled.store(false);
+        p.dirtySeq.fetch_add(1);
+        vc->syncParams(p);
+
+        // Excite reverb & slapback with 0.3 s of 800 Hz tone
+        for (int i = 0; i < int(fs * 0.3); ++i) {
+            vc->process(0.4f * std::sin(float(2.0 * M_PI * 800.0 * i / fs)));
+        }
+        // Toggle OFF and drain master ramp
+        p.enabled.store(false);
+        vc->syncParams(p);
+        for (int i = 0; i < int(fs * 0.25); ++i) vc->process(0.f);
+
+        // Toggle back ON with silent input: must have ZERO stale reverb/slapback tail burst!
+        p.enabled.store(true);
+        vc->syncParams(p);
+        float maxTail = 0.f;
+        for (int i = 0; i < int(fs * 0.2); ++i) {
+            float y = vc->process(0.f);
+            assert(std::isfinite(y));
+            maxTail = std::max(maxTail, std::fabs(y));
+        }
+
+        // Inject NaN & +Inf: output must always be finite and recover to clean audio
+        float yNan = vc->process(std::numeric_limits<float>::quiet_NaN());
+        float yInf = vc->process(std::numeric_limits<float>::infinity());
+        assert(std::isfinite(yNan) && std::isfinite(yInf));
+        float maxClean = 0.f;
+        for (int i = 0; i < 4800; ++i) {
+            float y = vc->process(0.2f * std::sin(float(2.0 * M_PI * 500.0 * i / fs)));
+            assert(std::isfinite(y));
+            maxClean = std::max(maxClean, std::fabs(y));
+        }
+        std::printf("[Test 12] VocalChain OFF->ON tail=%.6f (expect ~0) | post-NaN recovery peak=%.3f\n",
+                    maxTail, maxClean);
+        assert(maxTail < 1e-4f);
+        assert(maxClean > 0.05f);
+    }
+
     std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");
     return 0;
 }

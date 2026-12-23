@@ -167,6 +167,7 @@ public class UsbAudioHelper {
     private final Context ctx;
     private final UsbManager usbManager;
     private final SharedPreferences prefs;
+    private final Object claimLock = new Object();
 
     private UsbDeviceConnection activeConn;
     private UsbDevice activeDevice;
@@ -174,10 +175,10 @@ public class UsbAudioHelper {
     private int activeCaptureFuId = -1;
     private boolean activeIsUac2 = false;
     private int activeCaptureChannels = 1;
-    private float hwGainMinDb = -20f, hwGainMaxDb = 20f, hwGainCurDb = 0f;
-    private boolean hwGainSupported = false;
-    private boolean hwBoostSupported = false;
-    private boolean hwBoostEnabled = false;
+    private volatile float hwGainMinDb = -20f, hwGainMaxDb = 20f, hwGainCurDb = 0f;
+    private volatile boolean hwGainSupported = false;
+    private volatile boolean hwBoostSupported = false;
+    private volatile boolean hwBoostEnabled = false;
     private final List<UsbInterface> claimedInterfaces = new ArrayList<>();
 
     public UsbAudioHelper(Context ctx) {
@@ -417,7 +418,13 @@ public class UsbAudioHelper {
     }
 
     public String claimAndConfigure(UsbDevice dev, EngineConfig cfg, boolean needOutput) {
-        releaseClaimed(true);
+        synchronized (claimLock) {
+            return claimAndConfigureLocked(dev, cfg, needOutput);
+        }
+    }
+
+    private String claimAndConfigureLocked(UsbDevice dev, EngineConfig cfg, boolean needOutput) {
+        releaseClaimedLocked(true);
         claimedInterfaces.clear();
         if (usbManager == null || dev == null) return "No USB device";
         if (!usbManager.hasPermission(dev)) return "USB permission not granted yet";
@@ -663,19 +670,23 @@ public class UsbAudioHelper {
     }
 
     public void setLiveHardwareGainDb(float db) {
-        if (activeConn != null && hwGainSupported && activeCaptureFuId >= 0) {
-            setUsbMicHardwareGainDb(activeConn, db);
-            if (activeDevice != null) {
-                prefs.edit().putFloat("hw_gain_" + deviceKey(activeDevice), hwGainCurDb).apply();
+        synchronized (claimLock) {
+            if (activeConn != null && hwGainSupported && activeCaptureFuId >= 0) {
+                setUsbMicHardwareGainDb(activeConn, db);
+                if (activeDevice != null) {
+                    prefs.edit().putFloat("hw_gain_" + deviceKey(activeDevice), hwGainCurDb).apply();
+                }
             }
         }
     }
 
     public void setLiveHardwareBoost(boolean on) {
-        if (activeConn != null && hwBoostSupported && activeCaptureFuId >= 0) {
-            setUsbMicBoost(activeConn, on);
-            if (activeDevice != null) {
-                prefs.edit().putBoolean("hw_boost_" + deviceKey(activeDevice), hwBoostEnabled).apply();
+        synchronized (claimLock) {
+            if (activeConn != null && hwBoostSupported && activeCaptureFuId >= 0) {
+                setUsbMicBoost(activeConn, on);
+                if (activeDevice != null) {
+                    prefs.edit().putBoolean("hw_boost_" + deviceKey(activeDevice), hwBoostEnabled).apply();
+                }
             }
         }
     }
@@ -721,6 +732,12 @@ public class UsbAudioHelper {
 
     /** P1-3: Release ALL interfaces FIRST, then re-attach kernel driver on AudioControl LAST! */
     public void releaseClaimed(boolean reattachKernel) {
+        synchronized (claimLock) {
+            releaseClaimedLocked(reattachKernel);
+        }
+    }
+
+    private void releaseClaimedLocked(boolean reattachKernel) {
         if (activeConn == null) return;
         int fd = activeConn.getFileDescriptor();
         if (activeDevice != null) {

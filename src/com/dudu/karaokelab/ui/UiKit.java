@@ -105,9 +105,9 @@ public class UiKit {
             b.setAllCaps(false);
             b.setTextSize(13);
             b.setPadding(dp(ctx, 8), dp(ctx, 6), dp(ctx, 8), dp(ctx, 6));
-            b.setMinHeight(dp(ctx, 44));
-            b.setMinimumHeight(dp(ctx, 44));
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(ctx, 44), 1f);
+            b.setMinHeight(dp(ctx, 48));
+            b.setMinimumHeight(dp(ctx, 48));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(ctx, 48), 1f);
             if (i > 0) blp.leftMargin = dp(ctx, 5);
             b.setLayoutParams(blp);
             btns[i] = b;
@@ -150,11 +150,21 @@ public class UiKit {
      */
     public static LinearLayout sliderRow(Context ctx, String title, float min, float max, float step,
                                          float initial, String unit, OnFloatChanged cb) {
+        return sliderRow(ctx, title, min, max, step, initial, unit, cb, null);
+    }
+
+    /**
+     * Car-friendly slider row with optional {@code onRelease} callback fired on finger lift
+     * (SeekBar.onStopTrackingTouch) or discrete - / + step button press.
+     */
+    public static LinearLayout sliderRow(Context ctx, String title, float min, float max, float step,
+                                         float initial, String unit, OnFloatChanged cb,
+                                         OnFloatChanged onRelease) {
         LinearLayout wrap = new LinearLayout(ctx);
         wrap.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        wlp.bottomMargin = dp(ctx, 8);
+        wlp.bottomMargin = dp(ctx, 6);
         wrap.setLayoutParams(wlp);
 
         LinearLayout top = new LinearLayout(ctx);
@@ -190,11 +200,21 @@ public class UiKit {
                 if (cb != null) cb.onChanged(v);
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                if (onRelease != null) onRelease.onChanged(min + seekBar.getProgress() * step);
+            }
         });
 
-        minus.setOnClickListener(v -> sb.setProgress(Math.max(0, sb.getProgress() - 1)));
-        plus.setOnClickListener(v -> sb.setProgress(Math.min(steps, sb.getProgress() + 1)));
+        minus.setOnClickListener(v -> {
+            int next = Math.max(0, sb.getProgress() - 1);
+            sb.setProgress(next);
+            if (onRelease != null) onRelease.onChanged(min + next * step);
+        });
+        plus.setOnClickListener(v -> {
+            int next = Math.min(steps, sb.getProgress() + 1);
+            sb.setProgress(next);
+            if (onRelease != null) onRelease.onChanged(min + next * step);
+        });
 
         ctl.addView(minus);
         ctl.addView(sb);
@@ -207,10 +227,10 @@ public class UiKit {
     private static Button smallStepBtn(Context ctx, String t) {
         Button b = new Button(ctx);
         b.setText(t);
-        b.setTextSize(18);
+        b.setTextSize(20);
         b.setTextColor(TEXT);
         b.setBackground(roundedBg(ctx, PANEL_ALT, BORDER, 8));
-        b.setLayoutParams(new LinearLayout.LayoutParams(dp(ctx, 46), dp(ctx, 42)));
+        b.setLayoutParams(new LinearLayout.LayoutParams(dp(ctx, 52), dp(ctx, 48)));
         b.setPadding(0, 0, 0, 0);
         return b;
     }

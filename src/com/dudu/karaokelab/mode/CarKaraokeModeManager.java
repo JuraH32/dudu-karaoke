@@ -138,16 +138,28 @@ public class CarKaraokeModeManager {
      * Restores any car state left active if the previous session was killed unexpectedly.
      */
     public void recoverIfNeeded() {
-        if (!prefs.getBoolean(KEY_DIRTY, false)) return;
-        Log.w(TAG, "Recovering Car Karaoke Mode state after unclean previous exit...");
+        boolean dirty = prefs.getBoolean(KEY_DIRTY, false);
+        boolean orphanTa = !active && dspClient != null && dspClient.isNeutralActive();
+        if (!dirty && !orphanTa) return;
+        Log.w(TAG, "Recovering Car Karaoke Mode state after unclean previous exit (dirty=" + dirty + ", ta=" + orphanTa + ")...");
         if (dspClient != null && dspClient.isConnected()) {
-            if (dspClient.isNeutralActive()) dspClient.restoreBackup(null);
+            if (dspClient.isNeutralActive()) {
+                dspClient.restoreBackup(() -> {
+                    if (!dspClient.isNeutralActive()) {
+                        prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
+                    }
+                    notifyListener();
+                });
+            } else {
+                prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
+            }
             dspClient.restoreMicPreampGain();
+        } else if (!orphanTa) {
+            prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
         }
         restoreHotwordService();
         applyDuduVisualizerHook(false);
         broadcastModeChanged(false, false);
-        prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
         notifyListener();
     }
 
@@ -234,21 +246,32 @@ public class CarKaraokeModeManager {
         broadcastModeChanged(false, false);
 
         // 4. Restore AK7739 HW Mic Preamp & the exact saved pre-karaoke C=32 Time Alignment.
-        //    (If the DSP service is disconnected, SyuDspClient keeps the backup flag and restores on reconnect.)
+        //    (If the DSP service is disconnected, keep KEY_DIRTY and SyuDspClient's backup flag so reconnect restores it.)
+        boolean taPending = (taZeroedByMode || (dspClient != null && dspClient.isNeutralActive()));
         if (dspClient != null && dspClient.isConnected()) {
             if (isRestoreMicGainEnabled()) {
                 dspClient.restoreMicPreampGain();
             }
-            if (taZeroedByMode || dspClient.isNeutralActive()) {
+            if (taPending) {
                 taZeroedByMode = false;
                 dspClient.restoreBackup(() -> {
-                    prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
-                    Log.i(TAG, "Car Karaoke Mode EXITED (exact pre-karaoke AK7739 C=32 TA restored)");
+                    if (!dspClient.isNeutralActive()) {
+                        prefs.edit().putBoolean(KEY_DIRTY, false).remove(KEY_SAVED_PRESET).apply();
+                        Log.i(TAG, "Car Karaoke Mode EXITED (exact pre-karaoke AK7739 C=32 TA restored)");
+                    } else {
+                        Log.w(TAG, "Car Karaoke Mode EXITED, TA restore deferred (DSP disconnected)");
+                    }
                     notifyListener();
                     if (onRestored != null) onRestored.run();
                 });
                 return presetToRestore;
             }
+        } else if (taPending) {
+            taZeroedByMode = false;
+            Log.w(TAG, "Car Karaoke Mode EXITED while DSP disconnected — keeping recovery flags for next connect");
+            notifyListener();
+            if (onRestored != null) onRestored.run();
+            return presetToRestore;
         }
 
         taZeroedByMode = false;

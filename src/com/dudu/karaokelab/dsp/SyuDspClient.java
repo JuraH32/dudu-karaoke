@@ -11,12 +11,15 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.util.Log;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Verified DUDU7 AK7739 DSP client over com.syu.ms.sound (IRemoteModule).
@@ -47,6 +50,7 @@ public class SyuDspClient implements ServiceConnection {
     private boolean bound = false;
     private boolean notifyPending = false;
     private volatile boolean neutralActive = false;
+    private volatile long restoreHoldUntilMs = 0L;
     private Integer origMicGain = null;
 
     private final Binder callback = new Binder() {
@@ -59,7 +63,10 @@ public class SyuDspClient implements ServiceConnection {
                 data.createFloatArray();
                 data.createStringArray();
                 if (DspSnapshot.isTrackedCode(u) && ints != null && ints.length > 0) {
-                    liveSnapshot.record(u, ints);
+                    // Ignore stale in-flight U=34 echoes immediately after restoreBackup() optimistically updated liveSnapshot.
+                    if (u != 34 || SystemClock.elapsedRealtime() >= restoreHoldUntilMs) {
+                        liveSnapshot.record(u, ints);
+                    }
                     if (u == 93 && origMicGain == null) {
                         origMicGain = ints[0];
                     }
@@ -108,6 +115,18 @@ public class SyuDspClient implements ServiceConnection {
 
     public void disconnect() {
         if (!bound) return;
+        // Flush any queued TA / mic-preamp restore writes on writerExec BEFORE clearing remote and unbinding.
+        if (remote != null) {
+            final CountDownLatch flushed = new CountDownLatch(1);
+            try {
+                writerExec.execute(flushed::countDown);
+                if (!flushed.await(400, TimeUnit.MILLISECONDS)) {
+                    Log.w(TAG, "Timed out waiting for pending DSP writes before disconnect");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable ignored) {}
+        }
         IBinder r = remote;
         if (r != null) {
             for (int u : DspSnapshot.TRACKED_U_CODES) unregisterCode(r, u);
@@ -129,10 +148,6 @@ public class SyuDspClient implements ServiceConnection {
         for (int u : DspSnapshot.TRACKED_U_CODES) registerCode(service, u, 1);
         mainHandler.post(() -> {
             if (listener != null) listener.onDspConnectionChanged(true);
-            // Crash-recovery: if previous session died while neutral bypass was active, restore automatically!
-            if (prefs.getBoolean(KEY_BYPASS_ACTIVE, false)) {
-                mainHandler.postDelayed(() -> restoreBackup(null), 500);
-            }
         });
     }
 
@@ -171,9 +186,9 @@ public class SyuDspClient implements ServiceConnection {
         }
     }
 
-    public void sendCmd(int cmdCode, int[] ints) {
+    public boolean sendCmd(int cmdCode, int[] ints) {
         IBinder r = remote;
-        if (r == null || ints == null) return;
+        if (r == null || ints == null) return false;
         Parcel data = Parcel.obtain();
         try {
             data.writeInterfaceToken(REMOTE_DESC);
@@ -181,9 +196,10 @@ public class SyuDspClient implements ServiceConnection {
             data.writeIntArray(ints);
             data.writeFloatArray(null);
             data.writeStringArray(null);
-            r.transact(1, data, null, IBinder.FLAG_ONEWAY);
+            return r.transact(1, data, null, IBinder.FLAG_ONEWAY);
         } catch (Exception e) {
             Log.e(TAG, "cmd failed c=" + cmdCode + " ints=" + Arrays.toString(ints), e);
+            return false;
         } finally {
             data.recycle();
         }
@@ -217,7 +233,12 @@ public class SyuDspClient implements ServiceConnection {
             return;
         }
         writerExec.execute(() -> {
+            if (remote == null) {
+                if (onDone != null) mainHandler.post(onDone);
+                return;
+            }
             saveTaBackupIfNeeded();
+            restoreHoldUntilMs = 0L;
             for (int mask : TA_MASKS) {
                 sendCmd(32, new int[] { mask, 0 });
                 sleepQuiet(8);
@@ -276,6 +297,10 @@ public class SyuDspClient implements ServiceConnection {
             return;
         }
         writerExec.execute(() -> {
+            if (remote == null) {
+                if (onDone != null) mainHandler.post(onDone);
+                return;
+            }
             // Source values: the saved original TA if a TA override is already active, else the live TA.
             DspSnapshot src = liveSnapshot.copy();
             if (prefs.getBoolean(KEY_BYPASS_ACTIVE, false)) {
@@ -292,6 +317,7 @@ public class SyuDspClient implements ServiceConnection {
                 return;
             }
             saveTaBackupIfNeeded();
+            restoreHoldUntilMs = 0L;
             for (int i = 0; i < 4; i++) { sendCmd(32, new int[] { TA_MAIN4[i], next[i] }); sleepQuiet(8); }
             for (int i = 0; i < 2; i++) {
                 if (next[4 + i] >= 0) { sendCmd(32, new int[] { TA_AUX[i], next[4 + i] }); sleepQuiet(8); }
@@ -323,22 +349,42 @@ public class SyuDspClient implements ServiceConnection {
             String raw = prefs.getString(KEY_BACKUP, null);
             boolean overrideActive = prefs.getBoolean(KEY_BYPASS_ACTIVE, false);
             if (raw != null && !raw.isEmpty() && (overrideActive || neutralActive)) {
+                if (remote == null) {
+                    // Binder disconnected before writerExec ran: keep KEY_BYPASS_ACTIVE so next launch recovers!
+                    Log.w(TAG, "Skipped TA restore because com.syu.ms disconnected; keeping backup active for recovery");
+                    if (onDone != null) mainHandler.post(onDone);
+                    return;
+                }
                 DspSnapshot target = DspSnapshot.fromJson(raw);
                 TreeMap<Integer, Integer> ta = target.indexed.get(34);
+                boolean allSent = true;
                 if (ta != null) {
+                    // Hold off stale in-flight U=34 rebase echoes briefly while our optimistic restore settles.
+                    restoreHoldUntilMs = SystemClock.elapsedRealtime() + 250L;
                     for (int mask : TA_MASKS) {
                         Integer val = ta.get(mask);
                         if (val != null) {
-                            sendCmd(32, new int[] { mask, val });
+                            if (sendCmd(32, new int[] { mask, val })) {
+                                // Optimistically update liveSnapshot so rapid ON->OFF->ON never backs up stale TA.
+                                liveSnapshot.record(34, new int[] { mask, val });
+                            } else {
+                                allSent = false;
+                            }
                             sleepQuiet(8);
                         }
                     }
+                    scheduleNotify();
+                }
+                if (!allSent) {
+                    Log.w(TAG, "Partial TA restore failure; keeping KEY_BYPASS_ACTIVE for recovery");
+                    if (onDone != null) mainHandler.post(onDone);
+                    return;
                 }
                 Log.i(TAG, "Restored exact pre-karaoke AK7739 Time Alignment (C=32 only)");
             }
             neutralActive = false;
             lastRebaseSavedMs = 0f;
-            prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).apply();
+            prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).commit();
             if (onDone != null) mainHandler.post(onDone);
         });
     }
