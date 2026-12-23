@@ -184,6 +184,8 @@ public class UiKit {
         SeekBar sb = new SeekBar(ctx);
         sb.setMax(steps);
         sb.setProgress(Math.max(0, Math.min(steps, Math.round((initial - min) / step))));
+        int vPad = dp(ctx, 8);
+        sb.setPadding(sb.getPaddingLeft(), vPad, sb.getPaddingRight(), vPad);
 
         Button minus = smallStepBtn(ctx, "−");
         Button plus = smallStepBtn(ctx, "+");

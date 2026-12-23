@@ -20,6 +20,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Verified DUDU7 AK7739 DSP client over com.syu.ms.sound (IRemoteModule).
@@ -48,7 +49,7 @@ public class SyuDspClient implements ServiceConnection {
 
     private volatile IBinder remote;
     private boolean bound = false;
-    private boolean notifyPending = false;
+    private final AtomicBoolean notifyPending = new AtomicBoolean(false);
     private volatile boolean neutralActive = false;
     private volatile long restoreHoldUntilMs = 0L;
     private Integer origMicGain = null;
@@ -81,7 +82,7 @@ public class SyuDspClient implements ServiceConnection {
     private final Runnable notifyRunnable = new Runnable() {
         @Override
         public void run() {
-            notifyPending = false;
+            notifyPending.set(false);
             if (listener != null) listener.onDspStateUpdated(liveSnapshot.copy());
         }
     };
@@ -94,9 +95,17 @@ public class SyuDspClient implements ServiceConnection {
     }
 
     private void scheduleNotify() {
-        if (!notifyPending) {
-            notifyPending = true;
+        if (notifyPending.compareAndSet(false, true)) {
             mainHandler.postDelayed(notifyRunnable, 80);
+        }
+    }
+
+    private void executeWriter(Runnable task, Runnable onRejected) {
+        try {
+            writerExec.execute(task);
+        } catch (Throwable rejected) {
+            Log.w(TAG, "writerExec rejected task: " + rejected.getMessage());
+            if (onRejected != null) mainHandler.post(onRejected);
         }
     }
 
@@ -114,26 +123,30 @@ public class SyuDspClient implements ServiceConnection {
     }
 
     public void disconnect() {
-        if (!bound) return;
-        // Flush any queued TA / mic-preamp restore writes on writerExec BEFORE clearing remote and unbinding.
-        if (remote != null) {
-            final CountDownLatch flushed = new CountDownLatch(1);
-            try {
-                writerExec.execute(flushed::countDown);
-                if (!flushed.await(400, TimeUnit.MILLISECONDS)) {
-                    Log.w(TAG, "Timed out waiting for pending DSP writes before disconnect");
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } catch (Throwable ignored) {}
+        mainHandler.removeCallbacks(notifyRunnable);
+        notifyPending.set(false);
+        if (bound) {
+            // Flush any queued TA / mic-preamp restore writes on writerExec BEFORE clearing remote and unbinding.
+            if (remote != null) {
+                final CountDownLatch flushed = new CountDownLatch(1);
+                try {
+                    writerExec.execute(flushed::countDown);
+                    if (!flushed.await(400, TimeUnit.MILLISECONDS)) {
+                        Log.w(TAG, "Timed out waiting for pending DSP writes before disconnect");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (Throwable ignored) {}
+            }
+            IBinder r = remote;
+            if (r != null) {
+                for (int u : DspSnapshot.TRACKED_U_CODES) unregisterCode(r, u);
+            }
+            try { appContext.unbindService(this); } catch (Exception ignored) {}
+            bound = false;
+            remote = null;
         }
-        IBinder r = remote;
-        if (r != null) {
-            for (int u : DspSnapshot.TRACKED_U_CODES) unregisterCode(r, u);
-        }
-        try { appContext.unbindService(this); } catch (Exception ignored) {}
-        bound = false;
-        remote = null;
+        writerExec.shutdown();
     }
 
     public boolean isConnected() { return remote != null; }
@@ -208,13 +221,13 @@ public class SyuDspClient implements ServiceConnection {
     /** C=93: AK7739 hardware mic pre-amp gain (-10..30, reg 0x0004). */
     public void setMicPreampGain(int gain) {
         int clamped = Math.max(-10, Math.min(30, gain));
-        writerExec.execute(() -> sendCmd(93, new int[] { clamped }));
+        executeWriter(() -> sendCmd(93, new int[] { clamped }), null);
     }
 
     public void restoreMicPreampGain() {
         if (origMicGain != null && remote != null) {
             int g = origMicGain;
-            writerExec.execute(() -> sendCmd(93, new int[] { g }));
+            executeWriter(() -> sendCmd(93, new int[] { g }), null);
         }
     }
 
@@ -232,7 +245,7 @@ public class SyuDspClient implements ServiceConnection {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
-        writerExec.execute(() -> {
+        executeWriter(() -> {
             if (remote == null) {
                 if (onDone != null) mainHandler.post(onDone);
                 return;
@@ -246,7 +259,7 @@ public class SyuDspClient implements ServiceConnection {
             neutralActive = true;
             Log.i(TAG, "Applied safe AK7739 TA=0 (6 channels only)");
             if (onDone != null) mainHandler.post(onDone);
-        });
+        }, onDone);
     }
 
     /** Saves the live TA snapshot once (before the first TA write) so restoreBackup() can undo it. Writer thread only. */
@@ -296,7 +309,7 @@ public class SyuDspClient implements ServiceConnection {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
-        writerExec.execute(() -> {
+        executeWriter(() -> {
             if (remote == null) {
                 if (onDone != null) mainHandler.post(onDone);
                 return;
@@ -327,7 +340,7 @@ public class SyuDspClient implements ServiceConnection {
             Log.i(TAG, "Applied imaging-preserving TA rebase " + Arrays.toString(cur) + " -> " + Arrays.toString(next)
                 + String.format(java.util.Locale.US, " (saves %.1f ms)", (cur[0] - next[0]) * 0.08));
             if (onDone != null) mainHandler.post(onDone);
-        });
+        }, onDone);
     }
 
     /**
@@ -345,7 +358,7 @@ public class SyuDspClient implements ServiceConnection {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
-        writerExec.execute(() -> {
+        executeWriter(() -> {
             String raw = prefs.getString(KEY_BACKUP, null);
             boolean overrideActive = prefs.getBoolean(KEY_BYPASS_ACTIVE, false);
             if (raw != null && !raw.isEmpty() && (overrideActive || neutralActive)) {
@@ -386,7 +399,7 @@ public class SyuDspClient implements ServiceConnection {
             lastRebaseSavedMs = 0f;
             prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).commit();
             if (onDone != null) mainHandler.post(onDone);
-        });
+        }, onDone);
     }
 
     /** ms of latency removed by the last applyRebasedMinLatency() (0 if none / restored). */
@@ -402,7 +415,7 @@ public class SyuDspClient implements ServiceConnection {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
-        writerExec.execute(() -> {
+        executeWriter(() -> {
             // 1. Balance/Fader center (8, 8)
             sendCmd(3, new int[] { 8, 8 }); sleepQuiet(12);
             // 2. Surround off, mode 0
@@ -442,7 +455,7 @@ public class SyuDspClient implements ServiceConnection {
             prefs.edit().putBoolean(KEY_BYPASS_ACTIVE, false).apply();
             Log.i(TAG, "Repaired all 4 speakers (Balance, Gains, C=68, C=69, TA)");
             if (onDone != null) mainHandler.post(onDone);
-        });
+        }, onDone);
     }
 
     private static int cmdCodeForUpdate(int u) {
@@ -488,7 +501,7 @@ public class SyuDspClient implements ServiceConnection {
             if (onDone != null) mainHandler.post(onDone);
             return;
         }
-        writerExec.execute(() -> {
+        executeWriter(() -> {
             for (int u : APPLY_ORDER) {
                 int c = cmdCodeForUpdate(u);
                 if (c < 0) continue;
@@ -508,7 +521,7 @@ public class SyuDspClient implements ServiceConnection {
             }
             Log.i(TAG, "Restored AK7739 DSP snapshot");
             if (onDone != null) mainHandler.post(onDone);
-        });
+        }, onDone);
     }
 
     private static void sleepQuiet(long ms) {

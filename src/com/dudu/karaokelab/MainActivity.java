@@ -11,6 +11,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
@@ -66,6 +67,7 @@ import java.util.Set;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity implements SyuDspClient.Listener, KaraokeService.ActionListener {
@@ -85,9 +87,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private final EngineConfig activeConfig = new EngineConfig();
     private UsbDevice selectedUsbDevice;
     private final List<UsbDevice> usbAudioDevices = new ArrayList<>();
-    private boolean engineOpen = false;
+    private volatile boolean engineOpen = false;
     private boolean karaokeOn = false;
     private volatile boolean desiredKaraokeOn = false;
+    private boolean activityResumed = false;
+    private boolean pendingAutorunKaraokeOn = false;
     private boolean sweepActive = false;
     private boolean recoveringDisconnect = false;
     private volatile boolean suppressRtErrUntilReopen = false;
@@ -207,7 +211,10 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private VocalRemoverSession vocalRemover;
     private float vocalRemovalPct = 0f; // 0 = OFF
     private boolean vrProjectionPending = false;
-    private boolean vrRootForeground = false; // foreground service requested for the running root capture
+    private boolean vrPendingProjectionOnResume = false;
+    private boolean vrProjectionResultReceived = false;
+    private boolean vrRootForeground = false; // foreground service requested for root capture replay
+    private boolean vrWasLiveOrActive = false;
     private SeekBar simpleVrSb;
     private TextView simpleVrStatusTv;
     private TextView vrDiagTv;
@@ -217,7 +224,30 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             vocalRemover.stop("slider 0%");
         }
     };
+    private final Runnable vrProjectionGraceCheck = () -> {
+        if (activityResumed && vrProjectionPending && !vrProjectionResultReceived && !KaraokeService.isProjectionForeground()) {
+            Log.w("DUDU_VR", "Clearing stale vrProjectionPending after onResume grace period");
+            vrProjectionPending = false;
+            if (vocalRemover == null || !vocalRemover.isRunning()) {
+                setVocalRemovalSliderSilently(0f);
+            }
+            updateVocalRemovalUi();
+        }
+    };
     private volatile boolean fastMixerWatcherActive = false;
+    private final Runnable vrFastMixerCheck = () -> {
+        if (isFinishing() || sweepActive || halBusy || recoveringDisconnect || fastMixerWatcherActive) return;
+        if (!karaokeOn || !desiredKaraokeOn || !engineOpen) return;
+        if (activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) return;
+        if (activeConfig.perfMode != EngineConfig.PERF_LOW_LATENCY) return;
+        String tel = (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST)
+            ? javaEngine.getTelemetryJson() : NativeAudioEngine.nativeGetTelemetryJson();
+        Boolean fast = CarKaraokeModeManager.isFastMixerGranted(tel);
+        if (!Boolean.TRUE.equals(fast)) {
+            Log.w(TAG, "FastMixer (F1) lost after Vocal Removal transition (fast=" + fast + ") — reopening engine");
+            applyActiveEngineAsync(desiredKaraokeOn);
+        }
+    };
     private VuMeterView vuMeterView;
     private TextView liveGateHowlTv;
     private Button musicFriendlyBtn;
@@ -302,6 +332,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                         && usbHelper.hasPermission(dev)) {
                         resumeOnUsbAttach = false;
                         selectedUsbDevice = dev;
+                        desiredKaraokeOn = true;
                         toast("USB mic re-attached — resuming karaoke...");
                         applyActiveEngineAsync(true);
                     }
@@ -312,11 +343,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     resumeOnUsbAttach = karaokeOn;
                     karaokeOn = false;
                     desiredKaraokeOn = false;
-                    openGeneration.incrementAndGet();
+                    recoveringDisconnect = false;
+                    suppressRtErrUntilReopen = false;
                     applySpotifyDuck(false);
                     syncVocalRemoverMusicLevel();
+                    exitCarModeIfActive();
                     KaraokeService.stop(MainActivity.this);
-                    stopAndCloseAllEngines();
+                    releaseWakeLockIfHeld();
+                    stopAndCloseAllEnginesAsync();
                     updateKaraokeUi();
                     toast("USB mic unplugged (will auto-resume when replugged)");
                 }
@@ -357,29 +391,54 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         vocalRemover = VocalRemoverSession.get(this);
         vocalRemover.setDucker(musicDucker);
         vocalRemover.setListener((running, status) -> {
-            if (running && !vrRootForeground && vocalRemover.isRootCaptureLive()) {
-                // Keeps the replay alive while Spotify / Maps is in front (reuses the music-capture foreground
-                // state). Only once the helper is connected: an instant root failure would otherwise stop the
-                // service before it reached startForeground(), which crashes the app.
+            if (running && vocalRemover.isRootCaptureLive()) {
                 vrRootForeground = true;
-                KaraokeService.startForProjection(this, activeConfig.shortSummary());
             }
             if (!running) {
-                vrRootForeground = false;
+                if (vrRootForeground) {
+                    vrRootForeground = false;
+                    KaraokeService.stopMediaReplay(this);
+                }
                 mainHandler.removeCallbacks(vrStopDebounce);
                 if (!vrProjectionPending && (musicBridge == null || !musicBridge.isRunning())) {
                     KaraokeService.stopProjection(this);
                 }
-                if (status.startsWith("ERROR") && !isFinishing()) toast("Vocal Removal " + status);
+                if (status.startsWith("ERROR") && !isFinishing()) toastLong("Vocal Removal " + status);
+            }
+            boolean nowLiveOrActive = running && (vocalRemover.isRootCaptureLive() || status.startsWith("ACTIVE"));
+            boolean shouldCheckF1 = false;
+            if (nowLiveOrActive && !vrWasLiveOrActive) {
+                vrWasLiveOrActive = true;
+                shouldCheckF1 = true;
+            } else if (!running && vrWasLiveOrActive) {
+                vrWasLiveOrActive = false;
+                shouldCheckF1 = true;
+            }
+            if (shouldCheckF1 && karaokeOn && desiredKaraokeOn) {
+                mainHandler.removeCallbacks(vrFastMixerCheck);
+                mainHandler.postDelayed(vrFastMixerCheck, 400);
             }
             updateVocalRemovalUi();
         });
         vocalRemover.setRootUnavailableListener(why -> {
             Log.w("DUDU_VR", "Root capture unavailable (" + why + "), falling back to MediaProjection");
+            if (vrRootForeground) {
+                vrRootForeground = false;
+                KaraokeService.stopMediaReplay(this);
+            }
             if (isFinishing() || isDestroyed() || vocalRemovalPct <= 0f || vocalRemover.isRunning()) return;
+            if (!activityResumed) {
+                vrPendingProjectionOnResume = true;
+                updateVocalRemovalUi();
+                return;
+            }
             requestVocalRemovalProjection();
         });
-        if (vocalRemover.isRunning()) vocalRemovalPct = vocalRemover.getPct(); // activity re-created
+        if (vocalRemover.isRunning()) {
+            vocalRemovalPct = vocalRemover.getPct(); // activity re-created
+            vrRootForeground = vocalRemover.isRootCaptureLive();
+            vrWasLiveOrActive = vocalRemover.isRootCaptureLive() || vocalRemover.getStatus().startsWith("ACTIVE");
+        }
 
         // Read native AudioManager rate & burst so OpenSL & AAudio match HAL period!
         AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -396,6 +455,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KaraokeLab::Audio");
         }
 
+        String launchAutorun = getIntent() != null ? getIntent().getStringExtra("autorun") : null;
+        pendingAutorunKaraokeOn = "karaoke_on".equals(launchAutorun);
         loadUserPrefs();
         buildUi();
         registerUsbReceiver();
@@ -449,7 +510,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         } else if ("karaoke_on".equals(mode) || "karaoke_off".equals(mode) || "karaoke_toggle".equals(mode)) {
             // Also used by the floating overlay when MainActivity had been destroyed.
             final String m = mode;
+            if ("karaoke_on".equals(m)) pendingAutorunKaraokeOn = true;
             mainHandler.postDelayed(() -> {
+                pendingAutorunKaraokeOn = false;
                 boolean want = "karaoke_toggle".equals(m) ? !karaokeOn : "karaoke_on".equals(m);
                 if (sweepActive) { toast("Wait for latency sweep to finish"); updateKaraokeUi(); return; }
                 if (want != karaokeOn) setKaraokeActive(want); else updateKaraokeUi();
@@ -462,9 +525,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             int p = intent.getIntExtra("preset", -1);
             int sr = intent.getIntExtra("rate", 0);
             int fmt = intent.getIntExtra("format", -1);
-            if (p >= 0) { activeConfig.inputPreset = p; stopAndCloseAllEngines(); }
-            if (sr != 0) { activeConfig.sampleRate = sr; stopAndCloseAllEngines(); }
-            if (fmt >= 0) { activeConfig.format = fmt; stopAndCloseAllEngines(); }
+            boolean cfgChanged = false;
+            if (p >= 0) { activeConfig.inputPreset = p; cfgChanged = true; }
+            if (sr != 0) { activeConfig.sampleRate = sr; cfgChanged = true; }
+            if (fmt >= 0) { activeConfig.format = fmt; cfgChanged = true; }
+            if (cfgChanged) stopAndCloseAllEnginesAsync();
             mainHandler.postDelayed(() -> { selectTab(2); runSingleTestAsync(); }, 500);
         } else if ("repair_speakers".equals(mode)) {
             mainHandler.postDelayed(() -> {
@@ -511,7 +576,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             mainHandler.postDelayed(() -> {
                 selectTab(2);
                 refreshDevicesAndUsb();
-                stopAndCloseAllEngines();
+                stopAndCloseAllEnginesAsync();
                 activeConfig.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
                 activeConfig.bufferBursts = bursts > 0 ? bursts : 1;
                 activeConfig.exactBufferBursts = explicitBursts;
@@ -529,7 +594,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             mainHandler.postDelayed(() -> {
                 selectTab(1);
                 refreshDevicesAndUsb();
-                stopAndCloseAllEngines();
+                stopAndCloseAllEnginesAsync();
                 activeConfig.backend = EngineConfig.BACKEND_USB_UAC_DUPLEX;
                 activeConfig.sampleRate = 48000;
                 if (musicGain >= 0f) NativeAudioEngine.nativeSetMusicMixGain(musicGain);
@@ -546,6 +611,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     return;
                 }
                 selectedUsbDevice = d;
+                if (karaoke) desiredKaraokeOn = true;
                 applyActiveEngineAsync(karaoke, () -> {
                     Log.i("DUDU_E3", "E3 " + (engineOpen ? "RUNNING" : "FAILED") + ": " + activeConfig.shortSummary());
                     Log.i("DUDU_E3", "E3 telemetry: " + NativeAudioEngine.nativeGetTelemetryJson());
@@ -624,48 +690,93 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         metersActive = true;
         Choreographer.getInstance().postFrameCallback(meterFrameCb);
         refreshHalUi();
         // Returning from "Display over other apps": show the overlay if it was requested and is now permitted.
         KaraokeService.restoreOverlayFromPrefs(this);
-        KaraokeService.syncKaraokeState(karaokeOn);
-        refreshOverlayBtn();
+        if (!pendingAutorunKaraokeOn || karaokeOn) {
+            KaraokeService.syncKaraokeState(karaokeOn);
+        }
+        updateHeaderCompaction();
         refreshSimpleUsbBanner();
         refreshStatusPill();
+        if (vrPendingProjectionOnResume) {
+            vrPendingProjectionOnResume = false;
+            if (vocalRemovalPct > 0f && vocalRemover != null && !vocalRemover.isRunning() && !vrProjectionPending) {
+                requestVocalRemovalProjection();
+            }
+        } else if (vrProjectionPending) {
+            mainHandler.removeCallbacks(vrProjectionGraceCheck);
+            mainHandler.postDelayed(vrProjectionGraceCheck, 800);
+        }
         updateVocalRemovalUi();
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        activityResumed = false;
         metersActive = false;
+        mainHandler.removeCallbacks(vrProjectionGraceCheck);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        updateHeaderCompaction();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        activityResumed = false;
         metersActive = false;
-        // P0-5: Never tear down audio if Android is merely rotating/resizing for split-screen!
-        if (isChangingConfigurations()) return;
+        mainHandler.removeCallbacks(vrStopDebounce);
+        mainHandler.removeCallbacks(vrProjectionGraceCheck);
+        mainHandler.removeCallbacks(vrFastMixerCheck);
+        // P0-5: Never tear down live audio if Android is merely rotating/resizing for split-screen;
+        // still release Activity-bound receivers/listeners/bindings so nothing leaks.
+        if (isChangingConfigurations()) {
+            KaraokeService.setActionListener(null);
+            mainHandler.removeCallbacksAndMessages(null);
+            if (vocalRemover != null) {
+                vocalRemover.setListener(null);
+                vocalRemover.setRootUnavailableListener(null);
+            }
+            if (musicDucker != null) musicDucker.unregister();
+            if (dspClient != null) dspClient.disconnect();
+            try { unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
+            engineExec.shutdown();
+            return;
+        }
 
         KaraokeService.setActionListener(null);
         KaraokeService.syncKaraokeState(false); // overlay (if enabled) stays alive; a tap relaunches the app
         if (musicBridge != null) musicBridge.stop("activity destroyed");
-        mainHandler.removeCallbacks(vrStopDebounce);
+        vrProjectionPending = false;
+        vrPendingProjectionOnResume = false;
+        vrProjectionResultReceived = false;
+        vrRootForeground = false;
         if (vocalRemover != null) {
             vocalRemover.setListener(null);
             vocalRemover.setRootUnavailableListener(null);
             // Wait up to 350 ms on the non-daemon AppOps restore thread so swiping away never leaves Spotify muted.
             vocalRemover.stopAndAwaitRestore("activity destroyed", 350);
         }
+        KaraokeService.stopMediaReplay(this);
         KaraokeService.stopProjection(this);
         KaraokeService.stop(this);
         if (sweepRunner != null) sweepRunner.cancel();
         fastMixerWatcherActive = false;
         openGeneration.incrementAndGet();
         desiredKaraokeOn = false;
-        stopAndCloseAllEngines();
+        recoveringDisconnect = false;
+        suppressRtErrUntilReopen = false;
+        try {
+            engineExec.submit(this::closeAllEnginesOnExec).get(400, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {}
         engineExec.shutdownNow();
         if (musicDucker != null) musicDucker.unregister();
         if (carMode != null) {
@@ -677,12 +788,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             dspClient.disconnect();
         }
         try { unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
-        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        releaseWakeLockIfHeld();
     }
 
     // Foreground Service notification callbacks
     @Override public void onServicePanic() { mainHandler.post(this::triggerPanicMute); }
-    @Override public void onServiceToggleMute() { mainHandler.post(() -> setKaraokeActive(!karaokeOn)); }
+    @Override public void onServiceToggleMute(boolean unmuted) {
+        mainHandler.post(() -> setKaraokeActive(unmuted, !unmuted));
+    }
     @Override public void onServiceToggleKaraoke() {
         mainHandler.post(() -> {
             if (sweepActive) { toast("Wait for latency sweep to finish"); updateKaraokeUi(); return; }
@@ -692,26 +805,46 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     }
     @Override public void onServiceOverlayChanged(boolean showing) { mainHandler.post(this::refreshOverlayBtn); }
     @Override public void onServiceStop() {
-        mainHandler.post(() -> {
-            if (musicBridge != null) musicBridge.stop("notification Stop");
-            mainHandler.removeCallbacks(vrStopDebounce);
-            vrProjectionPending = false;
-            setVocalRemovalSliderSilently(0f);
-            if (vocalRemover != null) vocalRemover.stop("notification Stop");
-            karaokeOn = false;
-            desiredKaraokeOn = false;
-            openGeneration.incrementAndGet();
-            applySpotifyDuck(false);
+        mainHandler.post(() -> stopFromService(false, "notification Stop"));
+    }
+    @Override public void onServiceTaskRemoved() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopFromService(true, "task removed");
+        } else {
+            mainHandler.post(() -> stopFromService(true, "task removed"));
+        }
+    }
+
+    private void stopFromService(boolean keepOverlay, String reason) {
+        if (musicBridge != null) musicBridge.stop(reason);
+        mainHandler.removeCallbacks(vrStopDebounce);
+        mainHandler.removeCallbacks(vrProjectionGraceCheck);
+        mainHandler.removeCallbacks(vrFastMixerCheck);
+        vrProjectionPending = false;
+        vrPendingProjectionOnResume = false;
+        vrProjectionResultReceived = false;
+        vrRootForeground = false;
+        vrWasLiveOrActive = false;
+        setVocalRemovalSliderSilently(0f);
+        if (vocalRemover != null) vocalRemover.stop(reason);
+        KaraokeService.stopMediaReplay(this);
+        karaokeOn = false;
+        desiredKaraokeOn = false;
+        resumeOnUsbAttach = false;
+        pendingAutorunKaraokeOn = false;
+        recoveringDisconnect = false;
+        suppressRtErrUntilReopen = false;
+        applySpotifyDuck(false);
+        syncVocalRemoverMusicLevel();
+        if (!keepOverlay) {
             FloatingKaraokeOverlay.setEnabled(this, false);
             onServiceOverlayChanged(false);
-            stopAndCloseAllEngines();
-            if (carMode != null) {
-                int prevPreset = carMode.exit(this, this::refreshCarModeUi);
-                if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);
-            }
-            updateKaraokeUi();
-            updateVocalRemovalUi();
-        });
+        }
+        stopAndCloseAllEnginesAsync();
+        exitCarModeIfActive();
+        releaseWakeLockIfHeld();
+        updateKaraokeUi();
+        updateVocalRemovalUi();
     }
 
     // ==================== UI CONSTRUCTION ====================
@@ -762,13 +895,44 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         b.setTextSize(13);
         b.setSingleLine(true);
         b.setPadding(UiKit.dp(this, 10), 0, UiKit.dp(this, 10), 0);
-        b.setMinHeight(UiKit.dp(this, 46));
-        b.setMinimumHeight(UiKit.dp(this, 46));
+        b.setMinHeight(UiKit.dp(this, 48));
+        b.setMinimumHeight(UiKit.dp(this, 48));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            widthDp > 0 ? UiKit.dp(this, widthDp) : LinearLayout.LayoutParams.WRAP_CONTENT, UiKit.dp(this, 46));
+            widthDp > 0 ? UiKit.dp(this, widthDp) : LinearLayout.LayoutParams.WRAP_CONTENT, UiKit.dp(this, 48));
         lp.leftMargin = UiKit.dp(this, 6);
         b.setLayoutParams(lp);
         return b;
+    }
+
+    private boolean isCompactHeader() {
+        return getResources().getConfiguration().screenWidthDp < 540;
+    }
+
+    private void updateHeaderCompaction() {
+        boolean compact = isCompactHeader();
+        int padH = UiKit.dp(this, compact ? 7 : 10);
+        int gap = UiKit.dp(this, compact ? 4 : 6);
+        float btnSp = compact ? 12f : 13f;
+        Button[] hdrBtns = { headerHalBtn, overlayBtn, panicBtn, modeToggleBtn };
+        for (Button b : hdrBtns) {
+            if (b == null) continue;
+            b.setTextSize(btnSp);
+            b.setPadding(padH, 0, padH, 0);
+            if (b.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+                ((LinearLayout.LayoutParams) b.getLayoutParams()).leftMargin = gap;
+            }
+        }
+        if (headerLatencyBadge != null) {
+            headerLatencyBadge.setVisibility((advancedMode && !compact) ? View.VISIBLE : View.GONE);
+        }
+        if (panicBtn != null) {
+            panicBtn.setText((advancedMode && !compact) ? "PANIC MUTE" : "PANIC");
+        }
+        if (modeToggleBtn != null) {
+            modeToggleBtn.setText(advancedMode ? "‹ SIMPLE" : (compact ? "ADV ›" : "ADVANCED ›"));
+        }
+        refreshOverlayBtn();
+        updateHeaderTitle();
     }
 
     private View buildGlobalHeader() {
@@ -831,6 +995,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         modeToggleBtn = headerButton("ADVANCED ›", UiKit.CYAN, UiKit.BG, 0);
         modeToggleBtn.setOnClickListener(v -> setAdvancedMode(!advancedMode));
         hdr.addView(modeToggleBtn);
+        updateHeaderCompaction();
         return hdr;
     }
 
@@ -840,14 +1005,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (advancedView != null) advancedView.setVisibility(adv ? View.VISIBLE : View.GONE);
         if (simpleView != null) simpleView.setVisibility(adv ? View.GONE : View.VISIBLE);
         if (modeToggleBtn != null) {
-            modeToggleBtn.setText(adv ? "‹ SIMPLE" : "ADVANCED ›");
             modeToggleBtn.setBackground(UiKit.roundedBg(this, adv ? UiKit.PANEL_ALT : UiKit.CYAN, adv ? UiKit.CYAN : 0, 10));
             modeToggleBtn.setTextColor(adv ? UiKit.CYAN : UiKit.BG);
         }
-        if (panicBtn != null) panicBtn.setText(adv ? "PANIC MUTE" : "PANIC");
         if (headerEngineTv != null) headerEngineTv.setVisibility(adv ? View.VISIBLE : View.GONE);
         if (statusPillTv != null) statusPillTv.setVisibility(adv ? View.GONE : View.VISIBLE);
-        if (headerLatencyBadge != null) headerLatencyBadge.setVisibility(adv ? View.VISIBLE : View.GONE);
         if (adv) {
             if (flipper != null) selectTab(currentTab);
         } else {
@@ -856,7 +1018,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             refreshSimpleUsbBanner();
             refreshStatusPill();
         }
-        updateHeaderTitle();
+        updateHeaderCompaction();
         refreshHalUi();
     }
 
@@ -971,6 +1133,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             fxRow.addView(b);
         }
         left.addView(fxRow);
+
+        musicRejectSeg = UiKit.segmentedRow(this, "MUSIC REJECT (IDLE GATE)",
+            new String[] { "Low", "Med", "High" }, new int[] { REJECT_LOW_DB, REJECT_MED_DB, REJECT_HIGH_DB },
+            musicRejectStep(), v -> { setGateThreshold(v); syncVocalSliders(); });
+        ((LinearLayout.LayoutParams) musicRejectSeg.getLayoutParams()).topMargin = UiKit.dp(this, 8);
+        ((LinearLayout.LayoutParams) musicRejectSeg.getLayoutParams()).bottomMargin = 0;
+        left.addView(musicRejectSeg);
+
         lsv.addView(left);
         row.addView(lsv);
 
@@ -998,14 +1168,26 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             v -> { if (!syncingSliders) onVocalRemovalSliderRelease(v); });
         simpleVrSb = (SeekBar) vrRow.getTag();
         simpleVrStatusTv = UiKit.mono(this, "OFF", 13, UiKit.SUBTEXT);
-        simpleVrStatusTv.setPadding(UiKit.dp(this, 6), 0, UiKit.dp(this, 10), 0);
-        ((LinearLayout) vrRow.getChildAt(0)).addView(simpleVrStatusTv, 1); // right next to the label
+        simpleVrStatusTv.setSingleLine(true);
+        simpleVrStatusTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        simpleVrStatusTv.setPadding(UiKit.dp(this, 6), 0, UiKit.dp(this, 8), 0);
+        simpleVrStatusTv.setOnClickListener(v -> {
+            if (vocalRemover == null || vocalRemovalPct <= 0f || vocalRemover.isRunning() || vrProjectionPending) return;
+            if (vrPendingProjectionOnResume) {
+                vrPendingProjectionOnResume = false;
+                requestVocalRemovalProjection();
+            } else if (vocalRemover.getStatus().startsWith("ERROR")) {
+                startVocalRemovalCapture();
+            }
+        });
+        LinearLayout vrTop = (LinearLayout) vrRow.getChildAt(0);
+        if (vrTop.getChildAt(0) instanceof TextView) {
+            TextView vrTitle = (TextView) vrTop.getChildAt(0);
+            vrTitle.setSingleLine(true);
+            vrTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        }
+        vrTop.addView(simpleVrStatusTv, 1); // right next to the label
         right.addView(vrRow);
-
-        musicRejectSeg = UiKit.segmentedRow(this, "Music Reject (raise if music leaks through an idle mic)",
-            new String[] { "Low", "Med", "High" }, new int[] { REJECT_LOW_DB, REJECT_MED_DB, REJECT_HIGH_DB },
-            musicRejectStep(), v -> { setGateThreshold(v); syncVocalSliders(); });
-        right.addView(musicRejectSeg);
 
         LinearLayout echoRow = UiKit.sliderRow(this, "Echo / Reverb", 0f, 60f, 2f, reverbWet * 100f, "%", v -> {
             if (!syncingSliders) {
@@ -1048,7 +1230,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             LinearLayout hdr = new LinearLayout(this);
             hdr.setOrientation(LinearLayout.HORIZONTAL);
             hdr.setGravity(Gravity.CENTER_VERTICAL);
-            hdr.setMinimumHeight(UiKit.dp(this, 44));
+            hdr.setMinimumHeight(UiKit.dp(this, 48));
             simpleAfSummaryTv = UiKit.label(this, "", 13, UiKit.CYAN, true);
             simpleAfSummaryTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             TextView chev = UiKit.label(this, "Tune ▾", 13, UiKit.TEXT, true);
@@ -1331,7 +1513,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void refreshOverlayBtn() {
         if (overlayBtn == null) return;
         boolean on = isOverlayOn();
-        overlayBtn.setText(on ? "FLOAT: ON" : "FLOAT");
+        boolean compact = isCompactHeader();
+        overlayBtn.setText(on ? (compact ? "FLT:ON" : "FLOAT: ON") : (compact ? "FLT" : "FLOAT"));
         overlayBtn.setBackground(UiKit.roundedBg(this, on ? UiKit.GREEN : UiKit.PANEL_ALT, on ? UiKit.GREEN : UiKit.CYAN, 10));
         overlayBtn.setTextColor(on ? UiKit.BG : UiKit.TEXT);
     }
@@ -2336,6 +2519,11 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     }
 
     private void setKaraokeActive(boolean on) {
+        setKaraokeActive(on, false);
+    }
+
+    private void setKaraokeActive(boolean on, boolean keepNotificationMuted) {
+        pendingAutorunKaraokeOn = false;
         karaokeOn = on;
         desiredKaraokeOn = on;
         syncVocalRemoverMusicLevel();
@@ -2371,17 +2559,33 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             if (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST) javaEngine.setKaraokeEnabled(true);
             else NativeAudioEngine.nativeSetKaraokeEnabled(true);
         } else {
+            resumeOnUsbAttach = false;
+            recoveringDisconnect = false;
+            suppressRtErrUntilReopen = false;
+            mainHandler.removeCallbacks(vrFastMixerCheck);
             if (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST) javaEngine.setKaraokeEnabled(false);
             else NativeAudioEngine.nativeSetKaraokeEnabled(false);
             applySpotifyDuck(false);
-            if (carMode != null && carMode.isActive()) {
-                int prevPreset = carMode.exit(this, this::refreshCarModeUi);
-                if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);
+            exitCarModeIfActive();
+            if (keepNotificationMuted) {
+                KaraokeService.startOrUpdate(this, activeConfig.shortSummary(), false);
+            } else {
+                KaraokeService.stop(this);
             }
-            KaraokeService.stop(this);
-            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+            releaseWakeLockIfHeld();
         }
         updateKaraokeUi();
+    }
+
+    private void exitCarModeIfActive() {
+        if (carMode != null && carMode.isActive()) {
+            int prevPreset = carMode.exit(this, this::refreshCarModeUi);
+            if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);
+        }
+    }
+
+    private void releaseWakeLockIfHeld() {
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
     }
 
     private void applySpotifyDuck(boolean active) {
@@ -2393,19 +2597,35 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void triggerPanicMute() {
         karaokeOn = false;
         desiredKaraokeOn = false;
+        resumeOnUsbAttach = false;
+        pendingAutorunKaraokeOn = false;
+        recoveringDisconnect = false;
+        suppressRtErrUntilReopen = false;
         openGeneration.incrementAndGet();
+        mainHandler.removeCallbacks(vrStopDebounce);
+        mainHandler.removeCallbacks(vrProjectionGraceCheck);
+        mainHandler.removeCallbacks(vrFastMixerCheck);
         NativeAudioEngine.nativePanicMute();
+        if (musicBridge != null && (musicBridge.isRunning() || musicCaptureStarting)) {
+            musicBridge.stop("panic mute");
+        }
         setVocalRemovalSliderSilently(0f);
         vrProjectionPending = false;
+        vrPendingProjectionOnResume = false;
+        vrProjectionResultReceived = false;
+        vrRootForeground = false;
+        vrWasLiveOrActive = false;
         if (vocalRemover != null) vocalRemover.stop("panic mute"); // also restores Spotify's own playback
+        KaraokeService.stopMediaReplay(this);
+        KaraokeService.stopProjection(this);
         javaEngine.setKaraokeEnabled(false);
         applySpotifyDuck(false);
-        if (carMode != null && carMode.isActive()) {
-            int prevPreset = carMode.exit(this, this::refreshCarModeUi);
-            if (prevPreset >= 0 && prevPreset != activePresetIdx) applyVocalPreset(prevPreset, false);
-        }
+        syncVocalRemoverMusicLevel();
+        exitCarModeIfActive();
         KaraokeService.stop(this);
+        releaseWakeLockIfHeld();
         updateKaraokeUi();
+        updateVocalRemovalUi();
         toast("PANIC MUTE ENGAGED — Car settings restored");
     }
 
@@ -2618,7 +2838,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     refreshDiagnostics();
                     toast((r.ok ? "4ms HAL: " : "4ms HAL failed: ") + r.message);
                     Log.i("DUDU_HAL", "Restarting engine " + activeConfig.shortSummary() + " on new HAL");
-                    applyActiveEngineAsync(karaokeWasOn);
+                    applyActiveEngineAsync(karaokeWasOn && desiredKaraokeOn);
                 } else {
                     halBusy = false;
                     refreshHalUi();
@@ -2646,7 +2866,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     refreshHalUi();
                     refreshDiagnostics();
                     toast(r.ok ? r.message : "Restore failed: " + r.message);
-                    applyActiveEngineAsync(karaokeWasOn);
+                    applyActiveEngineAsync(karaokeWasOn && desiredKaraokeOn);
                 } else {
                     halBusy = false;
                     refreshHalUi();
@@ -2681,72 +2901,96 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
      */
     private void startFastMixerCatchWatcher() {
         fastMixerWatcherActive = true;
+        final int gen = openGeneration.incrementAndGet();
+        final EngineConfig cfgCopy = activeConfig.copy();
         refreshCarModeUi();
-        new Thread(() -> {
-            long deadline = System.currentTimeMillis() + 25_000L;
-            boolean locked = false;
-            try {
-                // Close any slow NormalMixer stream first, then claim USB ONCE outside the poll loop
-                // so each FastMixer probe takes only ~15 ms (catches the ~1.5s DuduOS restart window reliably!).
-                stopAndCloseAllEngines();
-                EngineConfig c = activeConfig.copy();
-                boolean isUsb = (c.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO || c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
-                boolean usbClaimed = false;
-                if (isUsb) {
-                    UsbDevice dev = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
-                    if (dev != null && usbHelper.hasPermission(dev)) {
-                        usbClaimed = (usbHelper.claimAndConfigure(dev, c, c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) == null);
-                    }
+        try {
+            engineExec.execute(() -> {
+                if (gen != openGeneration.get() || !fastMixerWatcherActive || isFinishing()) {
+                    fastMixerWatcherActive = false;
+                    mainHandler.post(this::refreshCarModeUi);
+                    return;
                 }
-                while (fastMixerWatcherActive && System.currentTimeMillis() < deadline && !isFinishing()) {
-                    boolean opened = false;
+                long deadline = System.currentTimeMillis() + 25_000L;
+                boolean locked = false;
+                try {
+                    // Close any slow NormalMixer stream first, then claim USB ONCE outside the poll loop
+                    // so each FastMixer probe takes only ~15 ms (catches the ~1.5s DuduOS restart window reliably!).
+                    closeAllEnginesOnExec();
+                    EngineConfig c = cfgCopy.copy();
+                    boolean isUsb = (c.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO || c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
+                    boolean usbClaimed = false;
                     if (isUsb) {
-                        if (usbClaimed) opened = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
-                    } else if (c.backend != EngineConfig.BACKEND_JAVA_FAST) {
-                        opened = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
-                    }
-
-                    if (opened) {
-                        String tel = NativeAudioEngine.nativeGetTelemetryJson();
-                        if (Boolean.TRUE.equals(CarKaraokeModeManager.isFastMixerGranted(tel))) {
-                            locked = true;
-                            engineOpen = true;
-                            break;
+                        UsbDevice dev = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
+                        if (dev != null && usbHelper.hasPermission(dev)) {
+                            usbClaimed = (usbHelper.claimAndConfigure(dev, c, c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) == null);
                         }
-                        // Still blocked by Session-0 Visualizer -> close AAudio stream only (keep USB claimed) and retry!
-                        NativeAudioEngine.nativeClose();
                     }
-                    try { Thread.sleep(200); } catch (InterruptedException ignored) { break; }
+                    while (fastMixerWatcherActive && gen == openGeneration.get()
+                            && System.currentTimeMillis() < deadline && !isFinishing()) {
+                        boolean opened = false;
+                        if (isUsb) {
+                            if (usbClaimed) opened = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
+                        } else if (c.backend != EngineConfig.BACKEND_JAVA_FAST) {
+                            opened = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
+                        }
+
+                        if (opened) {
+                            String tel = NativeAudioEngine.nativeGetTelemetryJson();
+                            if (Boolean.TRUE.equals(CarKaraokeModeManager.isFastMixerGranted(tel))) {
+                                if (gen != openGeneration.get() || isFinishing()) {
+                                    closeAllEnginesOnExec();
+                                } else {
+                                    locked = true;
+                                    engineOpen = true;
+                                }
+                                break;
+                            }
+                            // Still blocked by Session-0 Visualizer -> close AAudio stream only (keep USB claimed) and retry!
+                            NativeAudioEngine.nativeClose();
+                        }
+                        try { Thread.sleep(200); } catch (InterruptedException ignored) { break; }
+                    }
+                    if (!locked && usbClaimed) {
+                        usbHelper.releaseClaimed(true);
+                    }
+                } finally {
+                    fastMixerWatcherActive = false;
                 }
-                if (!locked && usbClaimed) {
-                    usbHelper.releaseClaimed(true);
-                }
-            } finally {
-                fastMixerWatcherActive = false;
-            }
-            final boolean ok = locked;
-            mainHandler.post(() -> {
-                if (ok) {
-                    pushVocalParams();
-                    pushAntiFeedbackParams();
-                    updateKaraokeUi();
-                    refreshTelemetryUi();
-                    toast("FastMixer LOCKED ON (~59 ms)! Ready to sing!");
-                    try {
-                        Intent back = new Intent(MainActivity.this, MainActivity.class);
-                        back.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                        startActivity(back);
-                    } catch (Throwable ignored) {}
-                } else {
-                    refreshCarModeUi();
-                }
+                final boolean ok = locked;
+                mainHandler.post(() -> {
+                    if (gen != openGeneration.get() || isFinishing()) {
+                        refreshCarModeUi();
+                        return;
+                    }
+                    if (ok) {
+                        pushVocalParams();
+                        pushAntiFeedbackParams();
+                        updateKaraokeUi();
+                        refreshTelemetryUi();
+                        toast("FastMixer LOCKED ON (~59 ms)! Ready to sing!");
+                        try {
+                            Intent back = new Intent(MainActivity.this, MainActivity.class);
+                            back.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                            startActivity(back);
+                        } catch (Throwable ignored) {}
+                    } else {
+                        refreshCarModeUi();
+                    }
+                });
             });
-        }, "FastMixerCatcher").start();
+        } catch (Throwable rejected) {
+            fastMixerWatcherActive = false;
+            Log.w(TAG, "engineExec rejected FastMixerCatcher: " + rejected.getMessage());
+            refreshCarModeUi();
+        }
     }
 
     private void updateKaraokeUi() {
         // Keep the floating overlay pill in sync with every karaokeOn change (app, notification, overlay, panic...)
-        KaraokeService.syncKaraokeState(karaokeOn);
+        if (!pendingAutorunKaraokeOn || karaokeOn) {
+            KaraokeService.syncKaraokeState(karaokeOn);
+        }
         if (simpleKaraokeBtn != null) {
             simpleKaraokeBtn.setText(karaokeOn ? "KARAOKE  ● ON" : "KARAOKE  OFF");
             simpleKaraokeBtn.setBackground(UiKit.roundedBg(this, karaokeOn ? UiKit.GREEN : UiKit.PANEL_ALT,
@@ -2811,17 +3055,19 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     private void applyActiveEngineAsync(boolean enableKaraokeAfter, Runnable after) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            recoveringDisconnect = false;
+            suppressRtErrUntilReopen = false;
             ensurePermissions();
             return;
         }
-        if (enableKaraokeAfter) desiredKaraokeOn = true;
+        fastMixerWatcherActive = false;
         final int gen = openGeneration.incrementAndGet();
         final EngineConfig cfgCopy = activeConfig.copy();
         headerStatusTv.setText(advancedMode ? "KARAOKE LAB  ●  OPENING ENGINE..." : "KARAOKE  ●  OPENING...");
         try {
             engineExec.execute(() -> {
                 if (gen != openGeneration.get()) return;
-                stopAndCloseAllEngines();
+                closeAllEnginesOnExec();
                 if (gen != openGeneration.get()) return;
                 EngineConfig c = cfgCopy.copy();
                 boolean ok = false;
@@ -2858,7 +3104,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
                 // If superseded by a newer open or stop while opening, tear down what we just opened.
                 if (gen != openGeneration.get()) {
-                    if (ok) stopAndCloseAllEngines();
+                    if (ok) closeAllEnginesOnExec();
                     return;
                 }
 
@@ -2884,11 +3130,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                         karaokeOn = false;
                         desiredKaraokeOn = false;
                         syncVocalRemoverMusicLevel();
-                        if (carMode != null && carMode.isActive()) {
-                            int prev = carMode.exit(this, this::refreshCarModeUi);
-                            if (prev >= 0 && prev != activePresetIdx) applyVocalPreset(prev, false);
-                        }
+                        exitCarModeIfActive();
                         KaraokeService.stop(this);
+                        releaseWakeLockIfHeld();
                         toast("Engine open failed" + (finalErr.isEmpty() ? "" : ": " + finalErr));
                     }
                     updateKaraokeUi();
@@ -2897,15 +3141,29 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 });
             });
         } catch (Throwable rejected) {
+            recoveringDisconnect = false;
+            suppressRtErrUntilReopen = false;
             Log.w(TAG, "engineExec rejected task: " + rejected.getMessage());
         }
     }
 
-    private void stopAndCloseAllEngines() {
+    /** Must ONLY be called on engineExec so USB claim/open/close never race across threads. */
+    private void closeAllEnginesOnExec() {
         NativeAudioEngine.nativeClose();
         javaEngine.close();
         usbHelper.releaseClaimed(true);
         engineOpen = false;
+    }
+
+    private void stopAndCloseAllEnginesAsync() {
+        openGeneration.incrementAndGet();
+        fastMixerWatcherActive = false;
+        engineOpen = false;
+        try {
+            engineExec.execute(this::closeAllEnginesOnExec);
+        } catch (Throwable rejected) {
+            Log.w(TAG, "engineExec rejected close task: " + rejected.getMessage());
+        }
     }
 
     // ==================== SINGLE TEST & ADAPTIVE SWEEP ====================
@@ -2916,49 +3174,69 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             ensurePermissions();
             return;
         }
-        testerProgressTv.setText("Running acoustic chirp test on " + activeConfig.shortSummary() + " ...");
-        new Thread(() -> {
-            if (!engineOpen) {
-                EngineConfig c = activeConfig.copy();
-                boolean ok = false;
-                String openErr = "";
-                if (c.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO || c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) {
-                    UsbDevice dev = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
-                    if (dev == null) {
-                        openErr = "No USB Audio device attached";
-                    } else if (!usbHelper.hasPermission(dev)) {
-                        mainHandler.post(() -> usbHelper.requestPermission(dev));
-                        openErr = "Approve USB permission popup, then tap Single Test again";
-                    } else {
-                        String claimErr = usbHelper.claimAndConfigure(dev, c, c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
-                        if (claimErr != null) {
-                            openErr = claimErr;
+        fastMixerWatcherActive = false;
+        final int gen = openGeneration.get();
+        final EngineConfig cfgCopy = activeConfig.copy();
+        final int sigType = testSignalType;
+        final double distM = speakerMicDistM;
+        final double tempC = cabinTempC;
+        final int chMask = testChanMask;
+        final float txGain = testTxGainDb;
+        testerProgressTv.setText("Running acoustic chirp test on " + cfgCopy.shortSummary() + " ...");
+        try {
+            engineExec.execute(() -> {
+                if (gen != openGeneration.get() || sweepActive || isFinishing()) return;
+                if (!engineOpen) {
+                    EngineConfig c = cfgCopy.copy();
+                    boolean ok = false;
+                    String openErr = "";
+                    if (c.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO || c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) {
+                        UsbDevice dev = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
+                        if (dev == null) {
+                            openErr = "No USB Audio device attached";
+                        } else if (!usbHelper.hasPermission(dev)) {
+                            mainHandler.post(() -> usbHelper.requestPermission(dev));
+                            openErr = "Approve USB permission popup, then tap Single Test again";
                         } else {
-                            ok = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
-                            if (!ok) usbHelper.releaseClaimed(true);
+                            String claimErr = usbHelper.claimAndConfigure(dev, c, c.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX);
+                            if (claimErr != null) {
+                                openErr = claimErr;
+                            } else {
+                                ok = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
+                                if (!ok) usbHelper.releaseClaimed(true);
+                            }
                         }
+                    } else if (c.backend == EngineConfig.BACKEND_JAVA_FAST) {
+                        ok = javaEngine.open(c) && javaEngine.start();
+                    } else {
+                        ok = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
                     }
-                } else if (c.backend == EngineConfig.BACKEND_JAVA_FAST) {
-                    ok = javaEngine.open(c) && javaEngine.start();
-                } else {
-                    ok = NativeAudioEngine.open(c) && NativeAudioEngine.nativeStart();
+                    if (gen != openGeneration.get() || sweepActive || isFinishing()) {
+                        if (ok) closeAllEnginesOnExec();
+                        return;
+                    }
+                    engineOpen = ok;
+                    if (!ok) {
+                        final String msg = openErr.isEmpty() ? "Failed to open engine for test." : openErr;
+                        mainHandler.post(() -> testerProgressTv.setText(msg));
+                        return;
+                    }
+                    mainHandler.post(() -> { pushVocalParams(); pushAntiFeedbackParams(); updateKaraokeUi(); });
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) { return; }
+                    if (gen != openGeneration.get() || sweepActive || isFinishing()) return;
                 }
-                engineOpen = ok;
-                if (!ok) {
-                    final String msg = openErr.isEmpty() ? "Failed to open engine for test." : openErr;
-                    mainHandler.post(() -> testerProgressTv.setText(msg));
-                    return;
-                }
-                mainHandler.post(() -> { pushVocalParams(); updateKaraokeUi(); });
-                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
-            }
 
-            String js = (activeConfig.backend == EngineConfig.BACKEND_JAVA_FAST)
-                ? javaEngine.runSingleLatencyTest(testSignalType, speakerMicDistM, cabinTempC, testChanMask, testTxGainDb, 1000.0)
-                : NativeAudioEngine.nativeRunSingleLatencyTest(testSignalType, speakerMicDistM, cabinTempC, testChanMask, testTxGainDb, 1000.0);
+                String js = (cfgCopy.backend == EngineConfig.BACKEND_JAVA_FAST)
+                    ? javaEngine.runSingleLatencyTest(sigType, distM, tempC, chMask, txGain, 1000.0)
+                    : NativeAudioEngine.nativeRunSingleLatencyTest(sigType, distM, tempC, chMask, txGain, 1000.0);
 
-            mainHandler.post(() -> displaySingleTrialJson(js));
-        }, "SingleLatencyTest").start();
+                mainHandler.post(() -> {
+                    if (!isFinishing()) displaySingleTrialJson(js);
+                });
+            });
+        } catch (Throwable rejected) {
+            Log.w(TAG, "engineExec rejected single test: " + rejected.getMessage());
+        }
     }
 
     private void displaySingleTrialJson(String js) {
@@ -3010,14 +3288,39 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         sweepActive = true;
         karaokeOn = false;
         desiredKaraokeOn = false;
-        openGeneration.incrementAndGet();
+        recoveringDisconnect = false;
+        suppressRtErrUntilReopen = false;
+        fastMixerWatcherActive = false;
+        mainHandler.removeCallbacks(vrFastMixerCheck);
+        final int gen = openGeneration.incrementAndGet();
+        applySpotifyDuck(false);
+        syncVocalRemoverMusicLevel();
+        exitCarModeIfActive();
         KaraokeService.stop(this);
-        stopAndCloseAllEngines();
+        releaseWakeLockIfHeld();
+        engineOpen = false;
         updateKaraokeUi();
         sweepRows.clear();
         rebuildResultsTable();
         cancelSweepBtn.setVisibility(View.VISIBLE);
 
+        // Close any active engine on engineExec FIRST so SweepRunner never races USB/AAudio open/close.
+        try {
+            engineExec.execute(() -> {
+                closeAllEnginesOnExec();
+                mainHandler.post(() -> {
+                    if (!sweepActive || gen != openGeneration.get() || isFinishing()) return;
+                    launchSweepRunner(full);
+                });
+            });
+        } catch (Throwable rejected) {
+            sweepActive = false;
+            cancelSweepBtn.setVisibility(View.GONE);
+            Log.w(TAG, "engineExec rejected sweep pre-close: " + rejected.getMessage());
+        }
+    }
+
+    private void launchSweepRunner(boolean full) {
         sweepRunner.runSweep(full, speakerMicDistM, cabinTempC, testTxGainDb, testSignalType, selectedUsbDevice, new SweepRunner.Callback() {
             @Override public void onProgress(int idx, int total, String message) {
                 mainHandler.post(() -> testerProgressTv.setText(String.format(Locale.US, "[%d/%d] %s", idx, total, message)));
@@ -3162,27 +3465,40 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (rtErr < -800 && engineOpen && !sweepActive && !recoveringDisconnect && !halBusy && !suppressRtErrUntilReopen) {
             recoveringDisconnect = true;
             toast("Audio route disconnected (code " + rtErr + ") — auto-reopening...");
-            mainHandler.postDelayed(() -> applyActiveEngineAsync(karaokeOn), 250);
+            mainHandler.postDelayed(() -> {
+                if (isFinishing() || sweepActive || !engineOpen) {
+                    recoveringDisconnect = false;
+                    suppressRtErrUntilReopen = false;
+                    return;
+                }
+                applyActiveEngineAsync(karaokeOn && desiredKaraokeOn);
+            }, 250);
         } else if (rtErr < 0 && rtErr >= -200 && engineOpen && !sweepActive && !recoveringDisconnect && !halBusy && !suppressRtErrUntilReopen) {
             recoveringDisconnect = true;
             final boolean wasKaraokeOn = karaokeOn;
             toast("USB mic error (" + rtErr + ") — checking USB link...");
             mainHandler.postDelayed(() -> {
-                if (isFinishing() || sweepActive) { recoveringDisconnect = false; return; }
+                if (isFinishing() || sweepActive) {
+                    recoveringDisconnect = false;
+                    suppressRtErrUntilReopen = false;
+                    return;
+                }
                 refreshDevicesAndUsb();
                 UsbDevice d = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
                 if (d != null && usbHelper.hasPermission(d)) {
-                    applyActiveEngineAsync(wasKaraokeOn);
+                    applyActiveEngineAsync(wasKaraokeOn && desiredKaraokeOn);
                 } else {
                     recoveringDisconnect = false;
-                    resumeOnUsbAttach = wasKaraokeOn;
+                    suppressRtErrUntilReopen = false;
+                    resumeOnUsbAttach = wasKaraokeOn && desiredKaraokeOn;
                     karaokeOn = false;
                     desiredKaraokeOn = false;
-                    openGeneration.incrementAndGet();
                     applySpotifyDuck(false);
                     syncVocalRemoverMusicLevel();
+                    exitCarModeIfActive();
                     KaraokeService.stop(MainActivity.this);
-                    stopAndCloseAllEngines();
+                    releaseWakeLockIfHeld();
+                    stopAndCloseAllEnginesAsync();
                     updateKaraokeUi();
                     toast("USB mic disconnected — replug adapter to resume");
                 }
@@ -3225,7 +3541,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     /** True while the vocal remover holds (or is about to hold) the MediaProjection foreground type. */
     private boolean isVocalRemovalProjectionBusy() {
-        return vrProjectionPending || (vocalRemover != null && vocalRemover.isRunning());
+        return vrProjectionPending || (vocalRemover != null && vocalRemover.isRunning() && !vrRootForeground);
     }
 
     private void setVocalRemovalSliderSilently(float pct) {
@@ -3245,6 +3561,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void onVocalRemovalSliderDrag(float v) {
         vocalRemovalPct = v;
         mainHandler.removeCallbacks(vrStopDebounce);
+        if (v <= 0f) {
+            vrProjectionPending = false;
+            vrPendingProjectionOnResume = false;
+            vrProjectionResultReceived = false;
+            mainHandler.removeCallbacks(vrProjectionGraceCheck);
+        }
         if (vocalRemover == null) return;
         vocalRemover.setPct(v);
         if (v <= 0f && vocalRemover.isRunning()) {
@@ -3261,8 +3583,21 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (vocalRemover == null) return;
         vocalRemover.setPct(v);
         if (v <= 0f) {
-            if (vocalRemover.isRunning()) vocalRemover.stop("slider 0%");
+            vrProjectionPending = false;
+            vrPendingProjectionOnResume = false;
+            vrProjectionResultReceived = false;
+            mainHandler.removeCallbacks(vrProjectionGraceCheck);
+            if (vocalRemover.isRunning()) {
+                vocalRemover.stop("slider 0%");
+            } else {
+                if (vrRootForeground) {
+                    vrRootForeground = false;
+                    KaraokeService.stopMediaReplay(this);
+                }
+                if (musicBridge == null || !musicBridge.isRunning()) KaraokeService.stopProjection(this);
+            }
         } else if (!vocalRemover.isRunning() && !vrProjectionPending) {
+            vrPendingProjectionOnResume = false;
             startVocalRemovalCapture();
         }
         updateVocalRemovalUi();
@@ -3271,7 +3606,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     /** Root capture first (no consent dialog, works on Spotify); MediaProjection consent only if it is unavailable. */
     private void startVocalRemovalCapture() {
         stopMusicBridgeForVocalRemoval();
+        // Start mediaPlayback FGS immediately while MainActivity is still in the foreground (avoids Android 12/13 BAL block).
+        vrRootForeground = true;
+        KaraokeService.startForMediaReplay(this, activeConfig.shortSummary());
         if (!vocalRemover.startWithRootCapture(Math.round(vocalRemovalPct), spotifyLevelPct, karaokeOn)) {
+            vrRootForeground = false;
+            KaraokeService.stopMediaReplay(this);
             requestVocalRemovalProjection();
         }
     }
@@ -3285,33 +3625,42 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     private void requestVocalRemovalProjection() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            toast("Vocal Removal needs the microphone/recording permission");
+            toastLong("Vocal Removal needs the microphone/recording permission");
             ensurePermissions();
             setVocalRemovalSliderSilently(0f);
+            return;
+        }
+        if (!activityResumed) {
+            vrPendingProjectionOnResume = true;
+            updateVocalRemovalUi();
             return;
         }
         stopMusicBridgeForVocalRemoval();
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mpm == null) {
-            toast("MediaProjection not available");
+            toastLong("MediaProjection not available");
             setVocalRemovalSliderSilently(0f);
             return;
         }
         try {
+            vrProjectionResultReceived = false;
+            vrPendingProjectionOnResume = false;
             vrProjectionPending = true;
             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_VR_PROJECTION);
         } catch (Exception e) {
             vrProjectionPending = false;
-            toast("Cannot request capture: " + e.getMessage());
+            toastLong("Cannot request capture: " + e.getMessage());
             setVocalRemovalSliderSilently(0f);
         }
         updateVocalRemovalUi();
     }
 
     private void onVocalRemovalProjectionResult(int resultCode, Intent data) {
+        vrProjectionResultReceived = true;
+        mainHandler.removeCallbacks(vrProjectionGraceCheck);
         if (resultCode != RESULT_OK || data == null) {
             vrProjectionPending = false;
-            toast("Vocal Removal needs the audio-capture permission");
+            toastLong("Vocal Removal needs the audio-capture permission");
             setVocalRemovalSliderSilently(0f);
             return;
         }
@@ -3334,7 +3683,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     }
                     vrProjectionPending = false;
                     if (musicBridge == null || !musicBridge.isRunning()) KaraokeService.stopProjection(MainActivity.this);
-                    toast("Vocal Removal: projection service did not start");
+                    toastLong("Vocal Removal: projection service did not start");
                     setVocalRemovalSliderSilently(0f);
                     return;
                 }
@@ -3355,7 +3704,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         vrProjectionPending = false;
         if (!ok) {
             if (musicBridge == null || !musicBridge.isRunning()) KaraokeService.stopProjection(this);
-            toast("Vocal Removal failed: " + (mp == null ? "no MediaProjection" : vocalRemover.getStatus()));
+            toastLong("Vocal Removal failed: " + (mp == null ? "no MediaProjection" : vocalRemover.getStatus()));
             setVocalRemovalSliderSilently(0f);
         }
         updateVocalRemovalUi();
@@ -3374,20 +3723,28 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (vrProjectionPending) {
             txt = "ALLOW CAPTURE…";
             col = UiKit.AMBER;
+        } else if (vrPendingProjectionOnResume && vocalRemovalPct > 0f) {
+            txt = "TAP TO ALLOW…";
+            col = UiKit.AMBER;
         } else if (st.startsWith("ACTIVE")) {
-            txt = "ACTIVE · " + Math.round(vocalRemover.getPct()) + "%";
+            txt = "ACTIVE";
             col = UiKit.GREEN;
         } else if (st.startsWith("MONO")) {
             txt = "MONO BYPASS";
             col = UiKit.AMBER;
+        } else if (st.startsWith("STARTING") || st.startsWith("CONNECTING")
+            || (st.startsWith("WAITING") && vrRootForeground && vocalRemover != null
+                && vocalRemover.isRunning() && !vocalRemover.isRootCaptureLive())) {
+            txt = "CONNECTING…";
+            col = UiKit.AMBER;
         } else if (st.startsWith("WAITING")) {
-            txt = "WAITING FOR MUSIC…";
+            txt = "PLAY MUSIC…";
             col = UiKit.AMBER;
         } else if (st.startsWith("MUTING")) {
             txt = "STARTING…";
             col = UiKit.AMBER;
         } else if (st.startsWith("ERROR") && vocalRemovalPct > 0f) {
-            txt = "ERROR";
+            txt = st.toLowerCase(Locale.US).contains("no music") ? "NO MUSIC · RETRY" : "ERR · RETRY";
             col = UiKit.RED;
         } else if (vocalRemovalPct > 0f) {
             txt = "RELEASE TO START";
@@ -3403,6 +3760,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void forceRestoreMusicAudio() {
         setVocalRemovalSliderSilently(0f);
         vrProjectionPending = false;
+        vrPendingProjectionOnResume = false;
+        vrProjectionResultReceived = false;
+        mainHandler.removeCallbacks(vrProjectionGraceCheck);
         toast("Restoring Spotify / YouTube audio...");
         VocalRemoverSession.forceRestoreAllAsync(this, (ok, msg) -> {
             toast((ok ? "Music audio restored: " : "Restore incomplete: ") + msg);
@@ -3418,9 +3778,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             musicBridge.stop("user");
             return;
         }
-        if (vocalRemover != null && (vocalRemover.isRunning() || vrProjectionPending)) {
+        if (vocalRemover != null && (vocalRemover.isRunning() || vrProjectionPending || vrPendingProjectionOnResume)) {
             setVocalRemovalSliderSilently(0f);
             vrProjectionPending = false;
+            vrPendingProjectionOnResume = false;
+            vrProjectionResultReceived = false;
+            mainHandler.removeCallbacks(vrProjectionGraceCheck);
             vocalRemover.stop("E3 music capture");
             toast("Vocal Removal turned OFF (E3 Music Capture uses the same capture)");
         }
@@ -3658,15 +4021,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 akBypassBtn.setText("AK7739: Normal");
                 akBypassBtn.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, 0, 10));
                 akBypassBtn.setTextColor(UiKit.TEXT);
-                toast("AK7739 Time Alignment & EQ restored");
+                toast("AK7739 Time Alignment restored");
             });
         } else {
             dspClient.applyNeutralMinLatency(() -> {
                 activeConfig.ak7739Bypass = true;
-                akBypassBtn.setText("AK7739: NEUTRAL");
+                akBypassBtn.setText("AK7739: TA override");
                 akBypassBtn.setBackground(UiKit.roundedBg(this, UiKit.AMBER, 0, 10));
                 akBypassBtn.setTextColor(UiKit.BG);
-                toast("AK7739 TA=0 & EQ/Surround bypassed");
+                toast("AK7739 TA=0 applied (Time Alignment only)");
             });
         }
     }
@@ -3806,5 +4169,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     private void toast(String msg) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+
+    private void toastLong(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
     }
 }

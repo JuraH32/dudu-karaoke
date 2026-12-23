@@ -42,8 +42,10 @@ public class KaraokeService extends Service {
 
     public interface ActionListener {
         void onServicePanic();
-        void onServiceToggleMute();
+        void onServiceToggleMute(boolean unmuted);
         void onServiceStop();
+        /** App task swiped away: stop mic/VR/car mode without clearing the floating overlay preference. */
+        void onServiceTaskRemoved();
         /** Floating overlay single tap: toggle Karaoke Mode ON/OFF. */
         void onServiceToggleKaraoke();
         /** Floating overlay was hidden from the notification (so the UI can update its button). */
@@ -52,12 +54,14 @@ public class KaraokeService extends Service {
 
     private static final String TAG = "KaraokeService";
     private static volatile ActionListener actionListener;
-    /** Mic monitoring wants the service (startOrUpdate) vs. explicitly stopped (stop). */
+    /** Mic monitoring wants the service (startOrUpdate, including notification-muted state) vs. explicitly stopped (stop). */
     private static volatile boolean sMicWanted = false;
     /** Music capture wants the mediaProjection foreground type. */
     private static volatile boolean sProjectionRequested = false;
     /** True once startForeground() succeeded WITH the mediaProjection type (safe to getMediaProjection). */
     private static volatile boolean sProjectionForeground = false;
+    /** Root-capture vocal removal replay wants the mediaPlayback foreground type (started immediately on slider release). */
+    private static volatile boolean sMediaReplayRequested = false;
     /** The floating quick-toggle overlay is enabled (keeps the service alive even with karaoke OFF). */
     private static volatile boolean sOverlayWanted = false;
     /** Last Karaoke Mode state pushed by MainActivity (drives the overlay pill). */
@@ -84,8 +88,8 @@ public class KaraokeService extends Service {
 
     public static void stop(Context ctx) {
         sMicWanted = false;
-        if (sProjectionRequested || sOverlayWanted) {
-            // Music capture / the floating overlay still need the service: keep it, just update it.
+        if (sProjectionRequested || sMediaReplayRequested || sOverlayWanted) {
+            // Music capture / vocal removal / floating overlay still need the service: keep it, just update it.
             Intent i = new Intent(ctx, KaraokeService.class);
             i.setAction(ACTION_START);
             i.putExtra(EXTRA_MONITOR_ON, false);
@@ -95,6 +99,36 @@ public class KaraokeService extends Service {
         try {
             ctx.stopService(new Intent(ctx, KaraokeService.class));
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Starts/updates the service with FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK for root-capture vocal
+     * removal replay. Call immediately on slider release while MainActivity is still in the foreground.
+     */
+    public static void startForMediaReplay(Context ctx, String summary) {
+        sMediaReplayRequested = true;
+        Intent i = new Intent(ctx, KaraokeService.class);
+        i.setAction(ACTION_START);
+        if (summary != null) i.putExtra(EXTRA_SUMMARY, summary);
+        try {
+            ctx.startForegroundService(i);
+        } catch (Throwable t) {
+            sMediaReplayRequested = false;
+            Log.e(TAG, "startForegroundService(mediaPlayback) failed", t);
+        }
+    }
+
+    /** Root-capture vocal removal ended: revert/update or stop if nothing else needs the service. */
+    public static void stopMediaReplay(Context ctx) {
+        if (!sMediaReplayRequested) return;
+        sMediaReplayRequested = false;
+        if (sMicWanted || sProjectionRequested || sOverlayWanted) {
+            Intent i = new Intent(ctx, KaraokeService.class);
+            i.setAction(ACTION_START);
+            try { ctx.startForegroundService(i); } catch (Throwable ignored) {}
+        } else {
+            try { ctx.stopService(new Intent(ctx, KaraokeService.class)); } catch (Throwable ignored) {}
+        }
     }
 
     /**
@@ -110,6 +144,8 @@ public class KaraokeService extends Service {
         try {
             ctx.startForegroundService(i);
         } catch (Throwable t) {
+            sProjectionRequested = false;
+            sProjectionForeground = false;
             Log.e(TAG, "startForegroundService(mediaProjection) failed", t);
         }
     }
@@ -119,7 +155,7 @@ public class KaraokeService extends Service {
         if (!sProjectionRequested && !sProjectionForeground) return;
         sProjectionRequested = false;
         sProjectionForeground = false;
-        if (sMicWanted || sOverlayWanted) {
+        if (sMicWanted || sMediaReplayRequested || sOverlayWanted) {
             Intent i = new Intent(ctx, KaraokeService.class);
             i.setAction(ACTION_START);
             try { ctx.startForegroundService(i); } catch (Throwable ignored) {}
@@ -157,7 +193,7 @@ public class KaraokeService extends Service {
         sOverlayWanted = on;
         KaraokeService svc = sInstance;
         if (on || svc != null) {
-            if (!on && svc != null && !sMicWanted && !sProjectionRequested) {
+            if (!on && svc != null && !sMicWanted && !sProjectionRequested && !sMediaReplayRequested) {
                 svc.syncOverlay();
                 try { ctx.stopService(new Intent(ctx, KaraokeService.class)); } catch (Throwable ignored) {}
                 return;
@@ -245,19 +281,29 @@ public class KaraokeService extends Service {
         }
 
         if (ACTION_PANIC.equals(action)) {
+            sMicWanted = false;
+            sProjectionRequested = false;
+            sProjectionForeground = false;
+            sMediaReplayRequested = false;
             monitorOn = false;
             sKaraokeOn = false;
             NativeAudioEngine.nativePanicMute();
             ActionListener l = actionListener;
-            if (l != null) l.onServicePanic();
+            if (l != null) {
+                l.onServicePanic();
+            } else {
+                VocalRemoverSession vr = VocalRemoverSession.get(this);
+                if (vr.isRunning()) vr.stop("notification Panic");
+            }
         } else if (ACTION_TOGGLE_MUTE.equals(action)) {
+            sMicWanted = true; // keep notification alive in muted state so "Unmute" stays reachable
             monitorOn = !sKaraokeOn;
             sKaraokeOn = monitorOn;
             // Unmuting must never leave a latched HowlGuard mute (from a panic/runaway) silencing the mic.
             if (monitorOn) NativeAudioEngine.nativeResetHowl();
             NativeAudioEngine.nativeSetKaraokeEnabled(monitorOn);
             ActionListener l = actionListener;
-            if (l != null) l.onServiceToggleMute();
+            if (l != null) l.onServiceToggleMute(monitorOn);
         } else if (ACTION_OVERLAY_OFF.equals(action)) {
             // Notification "Hide overlay" (overlay-only mode)
             FloatingKaraokeOverlay.setEnabled(this, false);
@@ -265,7 +311,7 @@ public class KaraokeService extends Service {
             syncOverlay();
             ActionListener l = actionListener;
             if (l != null) l.onServiceOverlayChanged(false);
-            if (!sMicWanted && !sProjectionRequested) {
+            if (!sMicWanted && !sProjectionRequested && !sMediaReplayRequested) {
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf();
                 return START_NOT_STICKY;
@@ -275,6 +321,7 @@ public class KaraokeService extends Service {
             sMicWanted = false;
             sProjectionRequested = false;
             sProjectionForeground = false;
+            sMediaReplayRequested = false;
             sOverlayWanted = false;
             sKaraokeOn = false;
             monitorOn = false;
@@ -294,16 +341,17 @@ public class KaraokeService extends Service {
         }
 
         Notification notif = buildNotification();
+        final boolean nothingWanted = !sMicWanted && !sProjectionRequested && !sMediaReplayRequested && !sOverlayWanted;
         final boolean wantProjection = sProjectionRequested;
         final int projType = wantProjection ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION : 0;
-        final boolean overlayOnly = sOverlayWanted && !sMicWanted && !sProjectionRequested;
+        final boolean mediaPlaybackOnly = !sMicWanted && !sProjectionRequested;
         boolean projOk = false;
-        if (Build.VERSION.SDK_INT >= 30 && overlayOnly) {
-            // Karaoke OFF, only the floating quick toggle: no microphone type needed.
+        if (Build.VERSION.SDK_INT >= 30 && mediaPlaybackOnly) {
+            // Overlay-only or root-capture media replay (no mic / no MediaProjection): mediaPlayback type only.
             try {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             } catch (Throwable t) {
-                Log.w(TAG, "startForeground(overlay-only) failed: " + t.getMessage());
+                Log.w(TAG, "startForeground(mediaPlayback) failed: " + t.getMessage());
             }
         } else if (Build.VERSION.SDK_INT >= 30) {
             try {
@@ -325,6 +373,13 @@ public class KaraokeService extends Service {
             projOk = wantProjection;
         }
         sProjectionForeground = projOk && sProjectionRequested;
+        if (nothingWanted) {
+            // Stopped before startForegroundService() was delivered: satisfy startForeground() first, then stop cleanly.
+            syncOverlay();
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         syncOverlay();
         return START_NOT_STICKY;
     }
@@ -341,7 +396,7 @@ public class KaraokeService extends Service {
         openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent openPi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
 
-        if (sOverlayWanted && !sMicWanted && !sProjectionRequested) {
+        if (sOverlayWanted && !sMicWanted && !sProjectionRequested && !sMediaReplayRequested) {
             Notification.Builder ob = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
@@ -353,16 +408,34 @@ public class KaraokeService extends Service {
             return ob.build();
         }
 
+        String title;
+        if (monitorOn && sMicWanted) {
+            title = "Karaoke Mic LIVE";
+        } else if (sMicWanted) {
+            title = "Karaoke Mic MUTED";
+        } else if (sProjectionRequested) {
+            title = "Karaoke Music Capture";
+        } else if (sMediaReplayRequested) {
+            title = "Karaoke Vocal Removal";
+        } else {
+            title = "Karaoke Lab";
+        }
+
+        String text = lastSummary;
+        if (sProjectionRequested) text = lastSummary + " · Music capture ON";
+        else if (sMediaReplayRequested) text = lastSummary + " · Vocal Removal ON";
+
         Notification.Builder b = new Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
-            .setContentTitle(monitorOn && sMicWanted ? "Karaoke Mic LIVE"
-                : (sProjectionRequested && !sMicWanted ? "Karaoke Music Capture" : "Karaoke Mic MUTED"))
-            .setContentText(sProjectionRequested ? (lastSummary + " · Music capture ON") : lastSummary)
-            .setContentIntent(openPi)
-            .addAction(makeAction(ACTION_TOGGLE_MUTE, monitorOn ? "Mute" : "Unmute", 1))
-            .addAction(makeAction(ACTION_PANIC, "PANIC", 2))
-            .addAction(makeAction(ACTION_STOP, "Stop", 3));
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(openPi);
+        if (sMicWanted) {
+            b.addAction(makeAction(ACTION_TOGGLE_MUTE, monitorOn ? "Mute" : "Unmute", 1));
+        }
+        b.addAction(makeAction(ACTION_PANIC, "PANIC", 2))
+         .addAction(makeAction(ACTION_STOP, "Stop", 3));
         if (Build.VERSION.SDK_INT >= 31) {
             b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
@@ -381,14 +454,16 @@ public class KaraokeService extends Service {
         sMicWanted = false;
         sProjectionRequested = false;
         sProjectionForeground = false;
+        sMediaReplayRequested = false;
         sKaraokeOn = false;
         monitorOn = false;
         ActionListener l = actionListener;
         if (l != null) {
-            l.onServiceStop();
-        } else {
-            VocalRemoverSession vr = VocalRemoverSession.get(this);
-            if (vr.isRunning()) vr.stopAndAwaitRestore("task removed", 350);
+            l.onServiceTaskRemoved();
+        }
+        VocalRemoverSession vr = VocalRemoverSession.get(this);
+        if (vr.isRunning() || VocalRemoverSession.hasPendingMuteRestore(this)) {
+            vr.stopAndAwaitRestore("task removed", 350);
         }
         if (sOverlayWanted) {
             // Keep the floating quick toggle alive (overlay-only foreground notification).
