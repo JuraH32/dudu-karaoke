@@ -131,6 +131,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     // Car anti-feedback A/B state (0 added latency; persisted; pushed via nativeSetAntiFeedbackParams)
     private static final String UI_PREFS = "dudu_simple_ui";
+    private static final String CAL_PREFS = "dudu_calibrated_cfg";
+    private boolean sweepAutoApplyBest = false;
+    private TextView calibrateStatusTv;
     private static final float CABIN_LPF_HZ = 7000f;
     /** Noise-gate threshold (dB) as set by the user: Music Reject pills, Advanced slider or a tapped preset. */
     private static final String PREF_GATE_THR = "gate_thr_db";
@@ -467,9 +470,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         pushAntiFeedbackParams();
         KaraokeService.restoreOverlayFromPrefs(this);
         refreshDevicesAndUsb();
-        if (selectedUsbDevice != null) {
+        boolean hadCalibrated = loadCalibratedConfig();
+        if (!hadCalibrated && selectedUsbDevice != null) {
             activeConfig.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
             updateKaraokeUi();
+        }
+        if (selectedUsbDevice != null && activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO) {
             String ar = getIntent() != null ? getIntent().getStringExtra("autorun") : null;
             if ((ar == null || ar.isEmpty()) && usbHelper.hasPermission(selectedUsbDevice)) {
                 mainHandler.postDelayed(() -> {
@@ -2024,6 +2030,96 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         uiPrefs().edit().putFloat(PREF_GATE_THR, gateThrDb).apply();
     }
 
+    private void saveCalibratedConfig(EngineConfig c, String label, double rtMs) {
+        if (c == null) return;
+        getSharedPreferences(CAL_PREFS, MODE_PRIVATE).edit()
+            .putBoolean("saved", true)
+            .putInt("backend", c.backend)
+            .putInt("topology", c.topology)
+            .putInt("perfMode", c.perfMode)
+            .putInt("sharingMode", c.sharingMode)
+            .putInt("mmapPolicy", c.mmapPolicy)
+            .putInt("inputPreset", c.inputPreset)
+            .putInt("outputUsage", c.outputUsage)
+            .putInt("sampleRate", c.sampleRate)
+            .putInt("openSlStreamType", c.openSlStreamType)
+            .putInt("format", c.format)
+            .putInt("inChannels", c.inChannels)
+            .putInt("bufferBursts", c.bufferBursts)
+            .putBoolean("exactBufferBursts", c.exactBufferBursts)
+            .putBoolean("usbReapInCallback", c.usbReapInCallback)
+            .putBoolean("ak7739Bypass", c.ak7739Bypass)
+            .putString("label", label != null ? label : c.shortSummary())
+            .putFloat("rt_ms", (float) rtMs)
+            .apply();
+        updateCalibrateStatusUi();
+    }
+
+    private boolean loadCalibratedConfig() {
+        SharedPreferences sp = getSharedPreferences(CAL_PREFS, MODE_PRIVATE);
+        if (!sp.getBoolean("saved", false)) {
+            updateCalibrateStatusUi();
+            return false;
+        }
+        int savedBackend = sp.getInt("backend", activeConfig.backend);
+        if ((savedBackend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO || savedBackend == EngineConfig.BACKEND_USB_UAC_DUPLEX)
+                && selectedUsbDevice == null) {
+            updateCalibrateStatusUi();
+            return false; // USB mic not attached right now; keep safe fallback
+        }
+        activeConfig.backend = savedBackend;
+        activeConfig.topology = sp.getInt("topology", activeConfig.topology);
+        activeConfig.perfMode = sp.getInt("perfMode", activeConfig.perfMode);
+        activeConfig.sharingMode = sp.getInt("sharingMode", activeConfig.sharingMode);
+        activeConfig.mmapPolicy = sp.getInt("mmapPolicy", activeConfig.mmapPolicy);
+        activeConfig.inputPreset = sp.getInt("inputPreset", activeConfig.inputPreset);
+        activeConfig.outputUsage = sp.getInt("outputUsage", activeConfig.outputUsage);
+        activeConfig.sampleRate = sp.getInt("sampleRate", activeConfig.sampleRate);
+        activeConfig.openSlStreamType = sp.getInt("openSlStreamType", activeConfig.openSlStreamType);
+        activeConfig.format = sp.getInt("format", activeConfig.format);
+        activeConfig.inChannels = sp.getInt("inChannels", activeConfig.inChannels);
+        activeConfig.bufferBursts = sp.getInt("bufferBursts", activeConfig.bufferBursts);
+        activeConfig.exactBufferBursts = sp.getBoolean("exactBufferBursts", activeConfig.exactBufferBursts);
+        activeConfig.usbReapInCallback = sp.getBoolean("usbReapInCallback", activeConfig.usbReapInCallback);
+        activeConfig.ak7739Bypass = sp.getBoolean("ak7739Bypass", activeConfig.ak7739Bypass);
+        float rt = sp.getFloat("rt_ms", -1f);
+        if (rt > 0f) {
+            lastMeasuredRtMs = rt;
+            updateLatencyBadge(rt);
+        }
+        updateCalibrateStatusUi();
+        updateKaraokeUi();
+        return true;
+    }
+
+    private void clearCalibratedConfig() {
+        getSharedPreferences(CAL_PREFS, MODE_PRIVATE).edit().clear().apply();
+        EngineConfig def = new EngineConfig();
+        def.nativeRate = activeConfig.nativeRate;
+        def.nativeBurst = activeConfig.nativeBurst;
+        if (selectedUsbDevice != null) def.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
+        copyIntoActive(def);
+        updateCalibrateStatusUi();
+        applyActiveEngineAsync(false);
+        toast("Cleared saved calibration — restored defaults");
+    }
+
+    private void updateCalibrateStatusUi() {
+        if (calibrateStatusTv == null) return;
+        SharedPreferences sp = getSharedPreferences(CAL_PREFS, MODE_PRIVATE);
+        if (sp.getBoolean("saved", false)) {
+            String lbl = sp.getString("label", activeConfig.shortSummary());
+            float rt = sp.getFloat("rt_ms", -1f);
+            calibrateStatusTv.setText(rt > 0f
+                ? String.format(Locale.US, "Calibrated: %s (%.1f ms) · auto-loads on startup", lbl, rt)
+                : ("Calibrated: " + lbl + " · auto-loads on startup"));
+            calibrateStatusTv.setTextColor(UiKit.GREEN);
+        } else {
+            calibrateStatusTv.setText("Tests USB UAC, AAudio, OpenSL, Java, bursts & DSP — applies & saves lowest-latency stable config");
+            calibrateStatusTv.setTextColor(UiKit.SUBTEXT);
+        }
+    }
+
     /** Music Reject pill nearest to the current gate threshold (the Advanced slider can sit in between). */
     private int musicRejectStep() {
         if (gateThrDb < (REJECT_LOW_DB + REJECT_MED_DB) / 2f) return REJECT_LOW_DB;
@@ -2050,6 +2146,39 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         sv.setLayoutParams(slp);
 
         LinearLayout left = UiKit.card(this);
+
+        // One-tap Auto-Calibrate Best Latency card
+        LinearLayout calBox = new LinearLayout(this);
+        calBox.setOrientation(LinearLayout.VERTICAL);
+        calBox.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 8), UiKit.dp(this, 10), UiKit.dp(this, 8));
+        calBox.setBackground(UiKit.roundedBg(this, 0xFF142822, UiKit.GREEN, 8));
+        LinearLayout.LayoutParams calLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        calLp.bottomMargin = UiKit.dp(this, 10);
+        calBox.setLayoutParams(calLp);
+
+        LinearLayout calRow = new LinearLayout(this);
+        calRow.setOrientation(LinearLayout.HORIZONTAL);
+        calRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button autoCalLabBtn = UiKit.pillButton(this, "⚡ Auto-Calibrate Best Latency", UiKit.GREEN, UiKit.BG);
+        autoCalLabBtn.setOnClickListener(v -> startAutoCalibrate());
+        calRow.addView(autoCalLabBtn);
+
+        Button resetCalBtn = UiKit.pillButton(this, "Reset", UiKit.PANEL_ALT, UiKit.SUBTEXT);
+        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rclp.leftMargin = UiKit.dp(this, 8);
+        resetCalBtn.setLayoutParams(rclp);
+        resetCalBtn.setOnClickListener(v -> clearCalibratedConfig());
+        calRow.addView(resetCalBtn);
+        calBox.addView(calRow);
+
+        calibrateStatusTv = UiKit.mono(this, "", 11, UiKit.SUBTEXT);
+        calibrateStatusTv.setPadding(0, UiKit.dp(this, 6), 0, 0);
+        calBox.addView(calibrateStatusTv);
+        left.addView(calBox);
+        updateCalibrateStatusUi();
+
         left.addView(UiKit.segmentedRow(this, "AUDIO BACKEND (USB→AA bypasses Android USB HAL like WaveEditor!)",
             new String[] { "AAudio", "OpenSL", "USB→AA", "USB Dup", "Java" },
             new int[] { EngineConfig.BACKEND_AAUDIO, EngineConfig.BACKEND_OPENSL,
@@ -2213,14 +2342,17 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
 
+        Button autoCalBtn = UiKit.pillButton(this, "⚡ Auto-Calibrate Best", UiKit.GREEN, UiKit.BG);
+        autoCalBtn.setOnClickListener(v -> startAutoCalibrate());
+
         Button singleBtn = UiKit.pillButton(this, "▶ Single Test", UiKit.CYAN, UiKit.BG);
         singleBtn.setOnClickListener(v -> runSingleTestAsync());
 
-        Button quickBtn = UiKit.pillButton(this, "▶▶ Quick Sweep (~30s)", UiKit.GREEN, UiKit.BG);
-        quickBtn.setOnClickListener(v -> startSweep(false));
+        Button quickBtn = UiKit.pillButton(this, "▶▶ Quick Sweep (~30s)", UiKit.PANEL_ALT, UiKit.GREEN);
+        quickBtn.setOnClickListener(v -> startSweep(false, false));
 
         Button fullBtn = UiKit.pillButton(this, "▶▶▶ Full Sweep (~80s)", UiKit.AMBER, UiKit.BG);
-        fullBtn.setOnClickListener(v -> startSweep(true));
+        fullBtn.setOnClickListener(v -> startSweep(true, false));
 
         cancelSweepBtn = UiKit.pillButton(this, "Stop", UiKit.RED, 0xFFFFFFFF);
         cancelSweepBtn.setVisibility(View.GONE);
@@ -2248,7 +2380,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             distValTv.setText(String.format(Locale.US, "%.1fm", speakerMicDistM));
         });
 
-        addWithGap(bar, singleBtn, 0);
+        addWithGap(bar, autoCalBtn, 0);
+        addWithGap(bar, singleBtn, 6);
         addWithGap(bar, quickBtn, 6);
         addWithGap(bar, fullBtn, 6);
         addWithGap(bar, cancelSweepBtn, 6);
@@ -3279,13 +3412,25 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         }
     }
 
+    private void startAutoCalibrate() {
+        if (sweepActive) { toast("Calibration already running"); return; }
+        selectTab(2);
+        toastLong("Auto-Calibrating: testing all audio paths & picking lowest-latency stable config...");
+        startSweep(true, true);
+    }
+
     private void startSweep(boolean full) {
+        startSweep(full, false);
+    }
+
+    private void startSweep(boolean full, boolean autoApplyBest) {
         if (sweepActive) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ensurePermissions();
             return;
         }
         sweepActive = true;
+        sweepAutoApplyBest = autoApplyBest;
         karaokeOn = false;
         desiredKaraokeOn = false;
         recoveringDisconnect = false;
@@ -3345,22 +3490,35 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
             @Override public void onSweepComplete(List<SweepRunner.SweepRow> rows, String summaryText, String exportPath) {
                 mainHandler.post(() -> {
+                    boolean autoApply = sweepAutoApplyBest;
+                    sweepAutoApplyBest = false;
                     sweepActive = false;
                     cancelSweepBtn.setVisibility(View.GONE);
                     lastSummaryText = summaryText;
 
-                    SweepRunner.SweepRow best = null;
-                    for (SweepRunner.SweepRow r : rows) {
-                        if (r.ok && (best == null || r.medianRtMs < best.medianRtMs)) best = r;
-                    }
+                    SweepRunner.SweepRow best = SweepRunner.pickBestCalibratedConfig(rows);
                     if (best != null) {
                         lastMeasuredRtMs = best.medianRtMs;
                         updateLatencyBadge(best.medianRtMs);
-                        liveLastTestTv.setText(String.format(Locale.US, "Sweep BEST: %s -> %.1f ms", best.id, best.medianRtMs));
+                        liveLastTestTv.setText(String.format(Locale.US, "Best: %s -> %.1f ms", best.id, best.medianRtMs));
                     }
                     rebuildQuickPresets();
-                    testerProgressTv.setText("SWEEP COMPLETE! Saved: " + exportPath + " (tap Use on winner!)");
-                    toast("Saved results to " + exportPath);
+                    if (autoApply && best != null) {
+                        copyIntoActive(best.config);
+                        saveCalibratedConfig(best.config, best.id + " " + best.label, best.medianRtMs);
+                        applyActiveEngineAsync(false);
+                        String msg = String.format(Locale.US,
+                            "CALIBRATED! Best: %s (%s) -> %.1f ms — applied & saved!",
+                            best.id, best.label, best.medianRtMs);
+                        testerProgressTv.setText(msg);
+                        toastLong(msg);
+                    } else if (autoApply) {
+                        testerProgressTv.setText("CALIBRATION COMPLETE: no valid acoustic loopback detected (increase speaker volume or bring mic closer).");
+                        toastLong("Calibration: no valid loopback detected — raise volume slightly and retry");
+                    } else {
+                        testerProgressTv.setText("SWEEP COMPLETE! Saved: " + exportPath + " (tap Use on winner!)");
+                        toast("Saved results to " + exportPath);
+                    }
                 });
             }
         });
@@ -3408,9 +3566,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 useBtn.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 2), UiKit.dp(this, 10), UiKit.dp(this, 2));
                 useBtn.setOnClickListener(v -> {
                     copyIntoActive(r.config);
+                    saveCalibratedConfig(r.config, r.id + " " + r.label, r.medianRtMs);
                     lastMeasuredRtMs = r.medianRtMs;
                     updateLatencyBadge(r.medianRtMs);
-                    if (r.medianRtMs >= 30.0 && r.medianRtMs <= 65.0) applyVocalPreset(3, false);
                     applyActiveEngineAsync(false);
                     selectTab(0);
                 });

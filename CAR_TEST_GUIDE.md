@@ -9,7 +9,7 @@
 
 ## 1. Connect & Install on DUDU7
 ```bash
-cd /Users/jura_hostic/Documents/repos/dudu-karaoke
+cd /path/to/dudu-karaoke
 adb connect 172.20.10.2:5555
 ./scripts/dudu_adb_diag.sh install       # installs APK v1.1, grants mic + notif + background whitelist
 ./scripts/dudu_adb_diag.sh levers on     # optional: enables fixed CPU perf mode for fewer xruns

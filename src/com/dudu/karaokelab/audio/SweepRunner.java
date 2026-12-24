@@ -179,11 +179,28 @@ public class SweepRunner {
             if (hasUsbPerm) {
                 EngineConfig e2 = base.copy();
                 e2.backend = EngineConfig.BACKEND_USB_UAC_TO_AAUDIO;
+                e2.outputUsage = EngineConfig.USAGE_NAV_GUIDANCE;
                 e2.sharingMode = EngineConfig.SHARING_EXCLUSIVE;
-                e2.bufferBursts = 1; // 57 ms output + ~3 ms USB UAC input = ~63 ms!
+                e2.bufferBursts = 1;
+                e2.exactBufferBursts = true;
                 e2.usbReapInCallback = true;
                 e2.inDeviceLabel = "Direct USB UAC";
-                stageA.add(new SweepSpec("E2", "E", "Direct USB UAC (1×b) → Car Spk", e2, true, false, false));
+                stageA.add(new SweepSpec("E2", "E", "Direct USB UAC (NAV 1×b) → Car Spk", e2, true, false, false));
+
+                EngineConfig e2_2b = e2.copy();
+                e2_2b.bufferBursts = 2;
+                e2_2b.exactBufferBursts = false;
+                stageA.add(new SweepSpec("E2_2", "E", "Direct USB UAC (NAV 2×b) → Car Spk", e2_2b, true, false, false));
+
+                if (full) {
+                    EngineConfig e2g = e2.copy();
+                    e2g.outputUsage = EngineConfig.USAGE_GAME;
+                    stageA.add(new SweepSpec("E2g", "E", "Direct USB UAC (GAME 1×b) → Car Spk", e2g, true, false, false));
+
+                    EngineConfig e2m = e2.copy();
+                    e2m.outputUsage = EngineConfig.USAGE_MEDIA;
+                    stageA.add(new SweepSpec("E2m", "E", "Direct USB UAC (MEDIA 1×b) → Car Spk", e2m, true, false, false));
+                }
             }
 
             EngineConfig a1b = base.copy(); a1b.bufferBursts = 1;
@@ -370,10 +387,10 @@ public class SweepRunner {
                 EngineConfig gCfg = (carSpeakerBest != null ? carSpeakerBest.config.copy() : bestSoFar.copy());
                 boolean gUsb = (gCfg.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO);
                 gCfg.ak7739Bypass = true;
-                SweepSpec spG = new SweepSpec("G1", "G", "Winner + AK7739 Neutral (TA=0)", gCfg, gUsb, false, true);
+                SweepSpec spG = new SweepSpec("G1", "G", "Winner + AK7739 TA-Rebase (min delay)", gCfg, gUsb, false, true);
 
                 CountDownLatch latch = new CountDownLatch(1);
-                dspClient.applyNeutralMinLatency(latch::countDown);
+                dspClient.applyRebasedMinLatency(latch::countDown);
                 latch.await(3, TimeUnit.SECONDS);
                 dspNeutralApplied = true;
                 sleepQuiet(150);
@@ -398,6 +415,34 @@ public class SweepRunner {
         String summary = buildHumanSummary(allRows, distMeters, winnerChain.toString());
         String exportPath = exportResults(allRows, summary, distMeters, cabinTempC);
         cb.onSweepComplete(allRows, summary, exportPath);
+    }
+
+    /**
+     * Picks the lowest-latency, stable, car-speaker-capable configuration from a calibration sweep.
+     * Penalizes xruns (+15 ms each) so a glitchy 1x burst never beats a clean 2x burst, and gives
+     * a small 2 ms tie-breaker preference to USAGE_NAV_GUIDANCE (which allows independent Spotify ducking).
+     */
+    public static SweepRow pickBestCalibratedConfig(List<SweepRow> rows) {
+        SweepRow best = null;
+        double bestScore = Double.POSITIVE_INFINITY;
+        for (SweepRow r : rows) {
+            if (!r.ok || r.confMedian < 0.55 || r.medianRtMs <= 0 || r.config == null) continue;
+            if (r.config.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX || r.config.outDeviceId > 0) continue;
+            double score = r.medianRtMs + Math.max(0, r.xruns) * 15.0;
+            if (r.config.outputUsage == EngineConfig.USAGE_NAV_GUIDANCE) score -= 2.0;
+            if (score < bestScore) {
+                bestScore = score;
+                best = r;
+            }
+        }
+        if (best != null) return best;
+        // Fallback: any successful row (e.g. if only USB duplex succeeded)
+        for (SweepRow r : rows) {
+            if (r.ok && r.medianRtMs > 0 && r.config != null && (best == null || r.medianRtMs < best.medianRtMs)) {
+                best = r;
+            }
+        }
+        return best;
     }
 
     private SweepRow pickStageWinner(List<SweepRow> rows, boolean skipUsbDirect) {
