@@ -109,12 +109,12 @@ public:
             win_[size_t(n)] = float(std::sqrt(0.5 - 0.5 * std::cos(2.0 * kVrPi * double(n) / double(kN))));
         for (int k = 0; k < kBins; ++k) {
             const double f = double(k) * double(kFs) / double(kN);
-            double b = smooth(180.0, 220.0, f) * (1.0 - smooth(6000.0, 6500.0, f));
+            double b = smooth(120.0, 160.0, f) * (1.0 - smooth(7800.0, 9000.0, f));
             if (k == 0 || k == kN / 2) b = 0.0; // zero DC and Nyquist
             band_[size_t(k)] = b;
         }
-        monoK0_ = int(std::ceil(220.0 * kN / kFs));
-        monoK1_ = int(std::floor(6000.0 * kN / kFs));
+        monoK0_ = int(std::ceil(160.0 * kN / kFs));
+        monoK1_ = int(std::floor(7800.0 * kN / kFs));
         reset();
     }
 
@@ -162,18 +162,18 @@ public:
     float monoRho() const { return rho_.load(std::memory_order_relaxed); }
     long long overflowFrames() const { return overflowFrames_; }
 
-    /** Piecewise-linear depth curve: (0,0 dB) (0.70,10 dB) (0.85,16 dB) (1.0,32 dB). */
+    /** Piecewise-linear depth curve: (0,0 dB) (0.50,12 dB) (0.75,20 dB) (1.0,36 dB). */
     static double pctToDepthDb(double pct) {
         const double x = std::max(0.0, std::min(1.0, pct / 100.0));
-        static const double xs[4] = {0.0, 0.70, 0.85, 1.0};
-        static const double ds[4] = {0.0, 10.0, 16.0, 32.0};
+        static const double xs[4] = {0.0, 0.50, 0.75, 1.0};
+        static const double ds[4] = {0.0, 12.0, 20.0, 36.0};
         for (int i = 0; i < 3; ++i) {
             if (x <= xs[i + 1]) {
                 const double t = (x - xs[i]) / (xs[i + 1] - xs[i]);
                 return ds[i] + t * (ds[i + 1] - ds[i]);
             }
         }
-        return 32.0;
+        return 36.0;
     }
     /** Linear subtraction gain g = 1 - 10^(-depth/20) (0 at 0 %). */
     static float pctToGain(float pct) {
@@ -276,6 +276,11 @@ private:
         }
         fft_.transform(re_.data(), im_.data(), false);
 
+        const float pctNow = pct_.load(std::memory_order_relaxed);
+        // Above 65 %, blend balanced center bins toward full karaoke Mid-Side cut so vocals with
+        // stereo reverb/doublers or overlapping stereo instruments are still carved out strongly.
+        const double msBlend = smooth(65.0, 100.0, double(pctNow));
+
         double sumA = 0.0, sumB = 0.0, sumC = 0.0;
         for (int k = 0; k < kBins; ++k) {
             const int km = (kN - k) & (kN - 1);
@@ -300,10 +305,13 @@ private:
             const double sa = std::sqrt(A), sb = std::sqrt(B);
             const double p = std::fabs(sa - sb) / (sa + sb + kEps);
             const double r = std::max(-1.0, std::min(1.0, C / std::sqrt(A * B + kEps * kEps)));
-            const double P = 1.0 - smooth(0.05, 0.32, p);
-            const double Q = smooth(0.55, 0.96, r);
-            const double W = std::max(0.0, std::min(1.0, 2.0 * C / (A + B + kEps)));
-            D_[size_t(k)] = P * Q * std::sqrt(W) * smooth(1e-12, 1e-10, A + B);
+            const double P = 1.0 - smooth(0.15, 0.55, p);
+            const double Q = smooth(0.15, 0.65, r);
+            // At high slider values, any L/R-balanced bin with positive coherence gets strong
+            // center-cut even when overlapping stereo instruments/reverb lower r below 0.65.
+            const double Qms = smooth(-0.05, 0.25, r);
+            const double mask = P * std::max(Q, msBlend * Qms);
+            D_[size_t(k)] = mask * smooth(1e-12, 1e-10, A + B);
             if (k >= monoK0_ && k <= monoK1_) {
                 sumA += A; sumB += B; sumC += C;
             }
@@ -404,9 +412,9 @@ private:
             const double rho = sC_ / std::sqrt(sA_ * sB_ + kEps * kEps);
             rho_.store(float(rho), std::memory_order_relaxed);
             if (monoBypass_) {
-                belowSec_ = (rho < 0.90) ? belowSec_ + dt : 0.0;
-                aboveSec_ = (rho > 0.96) ? aboveSec_ + dt : 0.0;
-                if (belowSec_ >= 0.75 - 1e-9) {
+                belowSec_ = (rho < 0.94) ? belowSec_ + dt : 0.0;
+                aboveSec_ = (rho > 0.97) ? aboveSec_ + dt : 0.0;
+                if (belowSec_ >= 0.35 - 1e-9) {
                     monoBypass_ = false;
                     monoDecided_ = true;
                     belowSec_ = aboveSec_ = 0.0;
@@ -414,7 +422,7 @@ private:
                     monoDecided_ = true; // initial state confirmed as mono
                 }
             } else {
-                aboveSec_ = (rho > 0.96) ? aboveSec_ + dt : 0.0;
+                aboveSec_ = (rho > 0.97) ? aboveSec_ + dt : 0.0;
                 if (aboveSec_ >= 0.5 - 1e-9) {
                     monoBypass_ = true;
                     monoDecided_ = true;
