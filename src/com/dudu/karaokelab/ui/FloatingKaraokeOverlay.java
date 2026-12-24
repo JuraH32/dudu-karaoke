@@ -135,8 +135,13 @@ public class FloatingKaraokeOverlay {
         lp = new WindowManager.LayoutParams(
             UiKit.dp(ctx, W_DP), UiKit.dp(ctx, H_DP),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT);
+        if (Build.VERSION.SDK_INT >= 30) {
+            lp.setFitInsetsTypes(0);
+        }
         lp.gravity = Gravity.TOP | Gravity.START;
         DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
         int defX = Math.max(0, dm.widthPixels - UiKit.dp(ctx, W_DP) - UiKit.dp(ctx, 24));
@@ -243,34 +248,22 @@ public class FloatingKaraokeOverlay {
     }
 
     private Rect safeDragBounds() {
-        int pad = UiKit.dp(ctx, 8);
+        int pad = UiKit.dp(ctx, 4);
         int w, h;
-        int insL = pad, insT = Math.max(pad, UiKit.dp(ctx, 32)), insR = pad, insB = pad;
         if (Build.VERSION.SDK_INT >= 30 && wm != null) {
             try {
-                WindowMetrics metrics = wm.getCurrentWindowMetrics();
-                Rect b = metrics.getBounds();
+                Rect b = wm.getCurrentWindowMetrics().getBounds();
                 w = b.width();
                 h = b.height();
-                Insets sys = metrics.getWindowInsets().getInsetsIgnoringVisibility(
-                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                insL = Math.max(pad, sys.left + pad);
-                insT = Math.max(UiKit.dp(ctx, 32), sys.top + pad);
-                insR = Math.max(pad, sys.right + pad);
-                insB = Math.max(pad, sys.bottom + pad);
-                return new Rect(insL, insT, Math.max(insL, w - UiKit.dp(ctx, W_DP) - insR),
-                    Math.max(insT, h - UiKit.dp(ctx, H_DP) - insB));
+                return new Rect(pad, 0, Math.max(pad, w - UiKit.dp(ctx, W_DP) - pad),
+                    Math.max(0, h - UiKit.dp(ctx, H_DP) - pad));
             } catch (Throwable ignored) {}
         }
         DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
         w = dm.widthPixels;
         h = dm.heightPixels;
-        int resId = ctx.getResources().getIdentifier("status_bar_height", "dimen", "android");
-        if (resId > 0) {
-            try { insT = Math.max(insT, ctx.getResources().getDimensionPixelSize(resId) + pad); } catch (Throwable ignored) {}
-        }
-        return new Rect(insL, insT, Math.max(insL, w - UiKit.dp(ctx, W_DP) - insR),
-            Math.max(insT, h - UiKit.dp(ctx, H_DP) - insB));
+        return new Rect(pad, 0, Math.max(pad, w - UiKit.dp(ctx, W_DP) - pad),
+            Math.max(0, h - UiKit.dp(ctx, H_DP) - pad));
     }
 
     private int clampX(int x) {
