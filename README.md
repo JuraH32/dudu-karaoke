@@ -49,11 +49,11 @@ Free and open source under the [MIT License](LICENSE).
 
 ## Installation
 
-### Option A: Install Pre-Built APK via ADB
+### Option A: Download Pre-Built APK (Easiest)
+Download `dudu-karaoke-lab.apk` from the [**Latest Release**](https://github.com/JuraH32/dudu-karaoke/releases/latest) and install it directly on your head unit, or via ADB:
 ```bash
-adb install -r --no-incremental build/out/dudu-karaoke-lab.apk
+adb install -r --no-incremental dudu-karaoke-lab.apk
 ```
-Or copy the APK to a USB drive / download it on the head unit and install normally.
 
 ### Option B: Build from Source
 Requirements: Android SDK (`platform-33` or newer, `build-tools 35.0.1`), Android NDK (r26+), JDK 17+.
