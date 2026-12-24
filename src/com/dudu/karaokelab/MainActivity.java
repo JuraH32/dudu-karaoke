@@ -108,7 +108,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean bypassVocalDsp = false;
     private MusicSessionDucker musicDucker;
     private float spotifyLevelPct = 55f; // ducks Spotify/YouTube via per-session DynamicsProcessing (-11.2 dB default)
-    private float micGainDb = 14f;
+    private float micGainDb = 0f;
     private float masterGainDb = 0f;
     private float dryGainDb = 0f;
     private float reverbWet = 0.0f;
@@ -124,7 +124,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean compEnabled = true;
     private float compThrDb = -22f;
     private float compRatio = 3.2f;
-    private float compMakeupDb = 1.5f;   // was +5 dB of unnecessary open-mic loop gain
+    private float compMakeupDb = 0f;     // 0 dB default: Spotify slider handles balance without adding feedback loop gain
     private boolean musicFriendly = true;
     private boolean howlGuardOn = true;
     private int activePresetIdx = 1; // 0=Clean, 1=Car Karaoke, 2=Hall Echo, 3=Echo Mask
@@ -1150,7 +1150,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         rsv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.25f));
         LinearLayout right = UiKit.card(this);
 
-        LinearLayout micRow = UiKit.sliderRow(this, "Mic Volume", -12f, 36f, 1f, micGainDb, "dB", v -> {
+        LinearLayout micRow = UiKit.sliderRow(this, "Mic Volume", -12f, 24f, 1f, micGainDb, "dB", v -> {
             if (!syncingSliders) { micGainDb = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); }
         });
         simpleMicSb = (SeekBar) micRow.getTag();
@@ -1931,7 +1931,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             if (!syncingSliders) { setSpotifyLevel(v); syncVocalSliders(); }
         });
         advSpotifySb = (SeekBar) spRow.getTag(); col3.addView(spRow);
-        LinearLayout mgRow = UiKit.sliderRow(this, "Mic Digital Gain", -12f, 36f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
+        LinearLayout mgRow = UiKit.sliderRow(this, "Mic Digital Gain", -12f, 24f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
         advMicSb = (SeekBar) mgRow.getTag(); col3.addView(mgRow);
         col3.addView(UiKit.sliderRow(this, "Monitor Level", -30f, 12f, 1f, masterGainDb, "dB", v -> { if (!syncingSliders) { masterGainDb = v; pushVocalParams(); } }));
         LinearLayout rRow = UiKit.sliderRow(this, "Reverb Wet", 0f, 1f, 0.05f, reverbWet, "", v -> { if (!syncingSliders) { reverbWet = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
@@ -1963,7 +1963,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 1) { // Car Karaoke (default: dry/zero-echo for 2 mics, feedback-safe, strong music reject)
             hpfHz = 170f; eqPresDb = 0f; eqAirDb = 0f; gateThrDb = -26f;
-            compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 1.5f;
+            compThrDb = -22f; compRatio = 3.2f; compMakeupDb = 0f;
             reverbWet = 0.0f; reverbRoom = 0.25f; slapbackWet = 0f; dryGainDb = 0f;
         } else if (idx == 2) { // Hall Echo
             hpfHz = 160f; eqPresDb = 1.5f; eqAirDb = 0f; gateThrDb = -24f;
