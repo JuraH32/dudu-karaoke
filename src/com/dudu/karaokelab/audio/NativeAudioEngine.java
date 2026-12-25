@@ -15,7 +15,9 @@ public class NativeAudioEngine {
         int usbFd, int usbInEp, int usbInMaxPkt, int usbInCh, int usbInSubframe,
         int usbInRate, int usbInBInterval, boolean usbIsUac2, boolean usbReapInCb,
         int usbOutEp, int usbOutMaxPkt, int usbOutCh, int usbOutSubframe, int usbOutRate, int usbOutBInterval,
-        int bufferFrames, boolean exactBufferBursts
+        int bufferFrames, boolean exactBufferBursts,
+        int usb2Fd, int usb2InEp, int usb2InMaxPkt, int usb2InCh, int usb2InSubframe,
+        int usb2InRate, int usb2InBInterval, boolean usb2IsUac2
     );
 
     public static boolean open(EngineConfig c) {
@@ -29,7 +31,9 @@ public class NativeAudioEngine {
             c.usbFd, c.usbInEp, c.usbInMaxPkt, c.usbInChannels, c.usbInSubframeBytes,
             c.usbInSampleRate, c.usbInBInterval, c.usbIsUac2, c.usbReapInCallback,
             c.usbOutEp, c.usbOutMaxPkt, c.usbOutChannels, c.usbOutSubframeBytes, c.usbOutSampleRate, c.usbOutBInterval,
-            c.bufferFrames, c.exactBufferBursts
+            c.bufferFrames, c.exactBufferBursts,
+            c.usb2Fd, c.usb2InEp, c.usb2InMaxPkt, c.usb2InChannels, c.usb2InSubframeBytes,
+            c.usb2InSampleRate, c.usb2InBInterval, c.usb2IsUac2
         );
     }
 
@@ -53,6 +57,10 @@ public class NativeAudioEngine {
 
     public static native void nativeSetKaraokeEnabled(boolean enabled);
     public static native void nativeSetInputChannelMode(int mode);
+    /** Controls optional 2nd USB mic input and zero-latency stereo output pan (-1=L, 0=C, +1=R). */
+    public static native void nativeSetMic2AndPan(boolean mic2Enabled, float mic2GainDb, float outputPan);
+    /** Returns [in2Peak, in2Rms, gate2Open ? 1 : 0, mic2Active ? 1 : 0]. */
+    public static native void nativeGetMic2Meters(float[] out4);
     public static native void nativeSetVocalParams(
         boolean bypassDsp, float micGainDb, float masterGainDb, float dryGainDb,
         float reverbWet, float reverbRoom,

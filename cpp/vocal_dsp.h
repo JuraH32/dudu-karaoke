@@ -146,6 +146,22 @@ struct NoiseGate {
         closeThr = dbToLin(db - 8.0);
     }
 
+    void resetState() {
+        scHp.reset();
+        scLp.reset();
+        lowLp.reset();
+        highHp.reset();
+        env = 0.f;
+        floorEnv = openThr * 0.4f;
+        outEnv = 0.f;
+        voiceDom = 0.f;
+        voiceMemory = 0;
+        floorContaminated = false;
+        g = floorGain;
+        holdLeft = 0;
+        open.store(false, std::memory_order_relaxed);
+    }
+
     inline float process(float x) {
         if (!enabled) {
             open.store(true, std::memory_order_relaxed);
@@ -730,16 +746,20 @@ struct VocalParams {
     std::atomic<bool> cabinLpfOn{true};       // tweeter-to-mic howl LPF
     std::atomic<float> cabinLpfHz{7000.0f};
     std::atomic<bool> polarityInvert{false};  // x(-1) on input, ramped (click-free)
+    // ---- Optional secondary USB mic & stereo output pan ----
+    std::atomic<bool> mic2Enabled{true};
+    std::atomic<float> mic2GainDb{0.0f};
+    std::atomic<float> outputPan{0.0f};       // -1 = Left, 0 = Center, +1 = Right
     std::atomic<uint32_t> dirtySeq{1};
 };
 
 struct VocalChain {
-    DcBlocker dc;
+    DcBlocker dc, dc2;
     Biquad hpf, hpf2, eqLow, eqPres, eqAir, cabinLpf;
     NotchBank notch;
     FeedbackShifter shifter;
     AfsDetector afs; // owns the tap ring + NotchCmd; thread started/stopped by the engine (jni_bridge)
-    NoiseGate gate;
+    NoiseGate gate, gate2;
     VocalCompressor comp;
     Reverb rev;
     HowlGuard howl;
@@ -748,6 +768,7 @@ struct VocalChain {
     double fs_ = 48000.0;
     uint32_t appliedSeq_ = 0;
     float inGainCur_ = 1.f, inGainTgt_ = 1.f;
+    float inGain2Cur_ = 1.f, inGain2Tgt_ = 1.f;
     float masterCur_ = 0.f, masterTgt_ = 0.f;
     float dryGain_ = 1.f;
     float smoothCoef_ = 0.999f;
@@ -763,6 +784,7 @@ struct VocalChain {
     void prepare(double fs) {
         fs_ = (fs > 0.0) ? fs : 48000.0;
         dc.reset();
+        dc2.reset();
         hpf.highpass(fs_, 120.0);
         hpf2.highpass(fs_, 120.0);
         hpf2.reset();
@@ -774,6 +796,7 @@ struct VocalChain {
         eqPres.peaking(fs_, 3200.0, 4.0, 0.9);
         eqAir.highShelf(fs_, 10000.0, 2.0);
         gate.prepare(fs_);
+        gate2.prepare(fs_);
         comp.prepare(fs_);
         rev.prepare(fs_);
         howl.prepare(fs_);
@@ -781,6 +804,8 @@ struct VocalChain {
         smoothCoef_ = coefForMs(15.0, fs_);
         appliedSeq_ = 0;
         wasEnabled_ = false;
+        inGainCur_ = inGainTgt_ = 1.f;
+        inGain2Cur_ = inGain2Tgt_ = 1.f;
         bypassDsp_ = false;
         dspReturn_ = 1.f;
     }
@@ -803,6 +828,9 @@ struct VocalChain {
             rev.clear();
             if (masterCur_ < 1e-4f) {
                 dc.reset();
+                dc2.reset();
+                gate.resetState();
+                gate2.resetState();
                 hpf.reset();
                 hpf2.reset();
                 eqLow.reset();
@@ -814,8 +842,10 @@ struct VocalChain {
         }
         wasEnabled_ = on;
         // Polarity flip folded into the smoothed input gain: ramps through 0 in ~15 ms (no click, 0 CPU)
-        inGainTgt_ = dbToLin(p.micGainDb.load(std::memory_order_relaxed)) *
-                     (p.polarityInvert.load(std::memory_order_relaxed) ? -1.f : 1.f);
+        const float pol = p.polarityInvert.load(std::memory_order_relaxed) ? -1.f : 1.f;
+        inGainTgt_ = dbToLin(p.micGainDb.load(std::memory_order_relaxed)) * pol;
+        inGain2Tgt_ = p.mic2Enabled.load(std::memory_order_relaxed)
+            ? (dbToLin(p.mic2GainDb.load(std::memory_order_relaxed)) * pol) : 0.f;
         masterTgt_ = on ? dbToLin(p.masterGainDb.load(std::memory_order_relaxed)) : 0.f;
         dryGain_ = dbToLin(p.dryGainDb.load(std::memory_order_relaxed));
         const bool bypass = p.bypassDsp.load(std::memory_order_relaxed);
@@ -855,9 +885,14 @@ struct VocalChain {
             notch.setEnabled(afsOn_);
             eqPres.peaking(fs_, 3200.0, p.eqPresDb.load(std::memory_order_relaxed), 0.9);
             eqAir.highShelf(fs_, 10000.0, p.eqAirDb.load(std::memory_order_relaxed));
-            gate.enabled = p.gateEnabled.load(std::memory_order_relaxed);
+            const bool gateEn = p.gateEnabled.load(std::memory_order_relaxed);
+            const float gateEffThr = p.gateThrDb.load(std::memory_order_relaxed) + (mf ? 4.f : 0.f);
+            gate.enabled = gateEn;
             gate.musicReject = mf;
-            gate.setThresholdDb(p.gateThrDb.load(std::memory_order_relaxed) + (mf ? 4.f : 0.f));
+            gate.setThresholdDb(gateEffThr);
+            gate2.enabled = gateEn;
+            gate2.musicReject = mf;
+            gate2.setThresholdDb(gateEffThr);
 
             comp.enabled = p.compEnabled.load(std::memory_order_relaxed);
             comp.thrDb = p.compThrDb.load(std::memory_order_relaxed);
@@ -884,9 +919,13 @@ struct VocalChain {
     bool isMuted() const { return howl.muteLatched.load(std::memory_order_relaxed); }
     bool isHowling() const { return howl.howling.load(std::memory_order_relaxed); }
     bool isGateOpen() const { return gate.open.load(std::memory_order_relaxed); }
+    bool isGate2Open() const { return gate2.open.load(std::memory_order_relaxed); }
 
     void clearSignalPath() {
         dc.reset();
+        dc2.reset();
+        gate.resetState();
+        gate2.resetState();
         hpf.reset();
         hpf2.reset();
         eqLow.reset();
@@ -928,6 +967,48 @@ struct VocalChain {
             if (dspReturn_ < 1.f) {
                 dspReturn_ = std::min(1.f, dspReturn_ + rev.rampStep);
                 y = dspReturn_ * y + (1.f - dspReturn_) * x * inGainCur_;
+            }
+            out = limiter.process(howl.process(y) * masterCur_);
+        }
+        if (!std::isfinite(out)) {
+            resetFiltersAfterNonFinite();
+            return 0.f;
+        }
+        return out;
+    }
+
+    /**
+     * Dual USB Mic path: each mic runs its own DC blocker, smoothed gain, and independent NoiseGate
+     * BEFORE summing into the shared downstream chain (HPF/AFS/EQ/Compressor/Reverb/Shifter/HowlGuard),
+     * so an idle 2nd mic stays muted and adds zero cabin bleed or feedback loop gain.
+     */
+    inline float processDual(float x1, float x2) {
+        x1 = std::isfinite(x1) ? std::clamp(x1, -4.f, 4.f) : 0.f;
+        x2 = std::isfinite(x2) ? std::clamp(x2, -4.f, 4.f) : 0.f;
+        inGainCur_ = smoothCoef_ * inGainCur_ + (1.f - smoothCoef_) * inGainTgt_;
+        inGain2Cur_ = smoothCoef_ * inGain2Cur_ + (1.f - smoothCoef_) * inGain2Tgt_;
+        masterCur_ = smoothCoef_ * masterCur_ + (1.f - smoothCoef_) * masterTgt_;
+        if (masterCur_ < 1e-6f && masterTgt_ == 0.f) return 0.f;
+
+        float out;
+        if (bypassDsp_) {
+            const float sum = x1 * inGainCur_ + x2 * inGain2Cur_;
+            out = limiter.process(howl.process(sum) * masterCur_);
+        } else {
+            const float m1 = gate.process(dc.process(x1) * inGainCur_);
+            const float m2 = gate2.process(dc2.process(x2) * inGain2Cur_);
+            float h = hpf.process(m1 + m2);
+            if (hpf4_) h = hpf2.process(h);
+            if (afsOn_) afs.tap.push(h);  // post-HPF, pre-notch analysis tap
+            h = notch.process(h);
+            float d = eqAir.process(eqPres.process(eqLow.process(h)));
+            if (cabinLpfOn_) d = cabinLpf.process(d);
+            d = comp.process(d);
+            float y = d * dryGain_ + rev.process(d);
+            y = shifter.process(y);
+            if (dspReturn_ < 1.f) {
+                dspReturn_ = std::min(1.f, dspReturn_ + rev.rampStep);
+                y = dspReturn_ * y + (1.f - dspReturn_) * (x1 * inGainCur_ + x2 * inGain2Cur_);
             }
             out = limiter.process(howl.process(y) * masterCur_);
         }

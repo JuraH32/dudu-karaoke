@@ -10,7 +10,7 @@ Free and open source under the [MIT License](LICENSE).
 
 ## Key Features
 
-- **Direct USB UAC1/UAC2 Mic Bypass (`E2`):** Claims your USB mic / USB audio adapter directly via Android `UsbManager` + Linux `usbdevfs` isochronous URBs in C++17, bypassing Android's slow `AudioRecord` USB HAL (~2–4 ms USB input latency) with automatic min-fill drift servo (zero pitch drift or buffer bloat).
+- **Direct USB UAC1/UAC2 Mic Bypass (`E2`, Single or Dual USB Mic):** Claims one or **two** USB mics / USB audio adapters directly on separate USB ports via Android `UsbManager` + Linux `usbdevfs` isochronous URBs in C++17, bypassing Android's slow `AudioRecord` USB HAL (~2–4 ms USB input latency) with independent drift servos and **independent per-mic noise gates** (so an idle 2nd mic stays muted and adds zero feedback bleed).
 - **4 ms HAL Low-Latency Mode (DUDU7 / FYT UIS7870):** Non-persistent, crash-safe bind-mount of `/odm/etc/audio_pcm.xml` (`192×2` @ 96 kHz = 4 ms ALSA ring, `FastMixer F1 = 6.1 ms`, 0 underruns). Never flashes or modifies `/odm` or `/system` — a hard reboot restores stock firmware cleanly, and optional laptop-free auto-re-enable restores 4 ms mode on boot.
 - **One-Tap Auto-Calibrate Best Latency (`Advanced → ENGINE` or `TESTER`):** Runs an adaptive multi-stage acoustic chirp sweep across Direct USB UAC (`NAV_GUIDANCE`, `GAME`, `MEDIA`, 1×/2× burst), AAudio (`Low-Latency`, `MMAP`, `FLOAT`/`I16`, `VOICE_PERFORMANCE`/`UNPROCESSED`/`VOICE_RECOGNITION`, Mode-A Full-Duplex), OpenSL ES, Java Fast, and AK7739 Time-Alignment rebase — then automatically picks, applies, and saves the lowest-latency stable config for your specific head unit.
 - **Independent Music Volume Slider (Spotify / YouTube / etc.):** Uses per-session `DynamicsProcessing` to duck music apps smoothly even on FYT head units that hard-lock `STREAM_MUSIC` volume to 36/36, while keeping your karaoke mic on `USAGE_NAV_GUIDANCE` (`STREAM_SYSTEM`) at full clarity.
@@ -20,7 +20,7 @@ Free and open source under the [MIT License](LICENSE).
   - 11-slot dynamic **Multi-Notch Auto Feedback Suppressor (AFS)** with vibrato veto & harmonic protection
   - Adaptive **Music-Reject Noise Gate** (`Low / Med / High`) with treble-burst recovery for duets
   - 4th-order HPF (170 Hz), 7 kHz cabin LPF, soft compressor/limiter, Polarity Flip, and HowlGuard safety limiter
-- **Minimal-Interference DSP Save & Restore (AK7739 / `com.syu.ms`):** Only rebases Time Alignment (`C=32`) to minimum delay while Karaoke Mode is ON — never wipes your EQ, crossover, or surround settings — and automatically restores your exact saved Time Alignment when Karaoke Mode turns OFF (including crash/process-death recovery).
+- **Minimal-Interference DSP Save & Restore (AK7739 / `com.syu.ms`):** Only rebases Time Alignment (`C=32`) — plus optional **Speaker Zone** (`C=53`: `All` / `Rear Focus` / `Rear Min-Front`) to bias sound toward rear passengers — while Karaoke Mode is ON. Never wipes your EQ, crossover, or surround settings, and automatically restores your exact saved settings when Karaoke Mode turns OFF (including crash/process-death recovery). Also includes zero-latency **Mic Output L/R Pan** for external stereo channel-splitting setups.
 - **Driver-Friendly Simple UI + Floating Quick-Toggle Pill:** Clean one-screen Simple mode (`ON/OFF`, `Mic Volume`, `Music Volume`, `Vocal Removal`, `Echo / Reverb`, `Effects`, `Music Reject`, collapsible `Anti-Feedback`), plus a draggable `🎤 ON / 🎤 OFF` floating overlay you can place anywhere on screen (including the very top edge) over Spotify, YouTube, or Maps.
 
 ---
@@ -37,9 +37,9 @@ Free and open source under the [MIT License](LICENSE).
 
 ## Hardware Setup
 
-1. **USB Microphone or USB Audio Adapter:**
-   - Recommended: **Axagon ADA-12** (TI PCM2902, UAC1 48 kHz mono mic input) or any standard UAC1/UAC2 USB microphone / USB sound card.
-   - Plug into one of the head unit's USB data ports.
+1. **USB Microphone or USB Audio Adapter (1 or 2 devices):**
+   - Any standard UAC1/UAC2 USB microphone or USB sound card works (development and testing were done with an Axagon ADA-12 / TI PCM2902 adapter, mentioned only as a tested example — not a specific recommendation).
+   - Plug into one of the head unit's USB data ports. To connect **more microphones at once**, plug a **second** USB mic or USB audio adapter into another USB data port — Karaoke Lab detects it automatically (even two identical adapters by device path), gives **Mic 2** its own volume slider and independent noise gate, and keeps Mic 1 running uninterrupted if Mic 2 is unplugged.
    - If using wireless handheld microphones, plug the wireless receiver's 3.5 mm output into the USB adapter's **Mic In** jack.
 2. **Volume & Gain Tip (Prevents Feedback!):**
    - Keep **Mic Volume** near **`0 dB`** (the default) and adjust **Music Volume** down to balance your voice against Spotify/YouTube instead of boosting mic gain.
@@ -106,6 +106,11 @@ After that one-time command:
 - **Music Reject (`Low / Med / High`):** Sets the idle noise-gate threshold (`-32 / -26 / -20 dB`) so the mic stays silent when nobody is singing while opening cleanly for solo or 2-mic duets.
 - **Effects (`Dry / Light Room / Hall`) & `Echo / Reverb`:** Subtle room reverb / slapback (defaults to `Dry`).
 - **Floating Overlay (`FLOAT` button):** Shows a draggable `🎤 ON / 🎤 OFF` pill over Spotify / YouTube / Maps. Single tap toggles Karaoke Mode; long-press brings Karaoke Lab to the front; drag it anywhere (including the top bar).
+- **Speaker Zone & Channel Mixing (Back-Passenger Karaoke):**
+  - On DUDU7 head units, Android's internal speaker bus (`all-i2s`) is strictly **2-channel stereo (`L/R`)** — both Spotify and Karaoke Lab are mixed into one stereo stream before entering the AK7739 DSP, which then drives `FL/FR/RL/RR/C/Sub`. Because of that hardware bus, **sending music to all speakers while sending ONLY the mic to the rear speakers is not possible in software alone** (it would require a multi-zone AAOS audio bus or a 4-channel external amp fed by a separate USB DAC for rear channels).
+  - What *is* supported right now:
+    - **AK7739 Speaker Zone (`C=53`: `All` / `Rear Focus` / `Rear Min-Front`):** Attenuates `FL`/`FR`/`Center` while leaving `RL`/`RR` untouched (moves both music + singing toward the back passengers and adds +4 to +8 dB extra feedback headroom up front; exact saved `U=53` gains auto-restore on exit/crash).
+    - **Mic Output L/R Pan (`Left` / `Center` / `Right` in `Advanced → ENGINE`):** Zero-latency stereo panning of the vocal output for external L/R channel-splitting setups.
 
 ---
 

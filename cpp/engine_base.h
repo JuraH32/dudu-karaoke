@@ -20,9 +20,12 @@ struct SharedEngineState {
     vox::VocalParams vocalParams{};
     vox::VocalChain vocalChain{};
     ChannelMixer inputMixer{};
+    ChannelMixer inputMixer2{};
 
     SpscRing<float> liveRing{65536};
     DriftResampler resampler{};
+    SpscRing<float> liveRing2{65536};
+    DriftResampler resampler2{};
     TaggedCaptureRing captureRing{262144};
 
     LockFreeLog<CbStamp, 4096> txCbLog{};
@@ -63,6 +66,12 @@ struct SharedEngineState {
     std::atomic<int64_t> usbOutUrbErr{0};
     std::atomic<int64_t> usbSubmitErrIn{0};
     std::atomic<int64_t> usbSubmitErrOut{0};
+    // Secondary USB mic meters & counters
+    std::atomic<float> in2Peak{0.f};
+    std::atomic<float> in2Rms{0.f};
+    std::atomic<bool> mic2Active{false};
+    std::atomic<int64_t> usb2PktsOk{0};
+    std::atomic<int64_t> usb2PktsErr{0};
 
     // ---- E3 AudioPlaybackCapture stereo music FIFO ----
     // Interleaved int16 L/R. Producer = PlaybackCaptureBridge reader thread (JNI push),
@@ -134,6 +143,8 @@ struct SharedEngineState {
     inline void resumeLiveAfterTest() {
         liveRing.skip(liveRing.availableToRead());
         resampler.primed = false;
+        liveRing2.skip(liveRing2.availableToRead());
+        resampler2.primed = false;
     }
 
     void invalidateTrials() {
@@ -186,6 +197,13 @@ struct SharedEngineState {
         usbOutUrbErr.store(0, std::memory_order_relaxed);
         usbSubmitErrIn.store(0, std::memory_order_relaxed);
         usbSubmitErrOut.store(0, std::memory_order_relaxed);
+        in2Peak.store(0.f, std::memory_order_relaxed);
+        in2Rms.store(0.f, std::memory_order_relaxed);
+        mic2Active.store(false, std::memory_order_relaxed);
+        usb2PktsOk.store(0, std::memory_order_relaxed);
+        usb2PktsErr.store(0, std::memory_order_relaxed);
+        liveRing2.reset();
+        inputMixer2.reset();
         musicUnderruns.store(0, std::memory_order_relaxed);
         musicTrims.store(0, std::memory_order_relaxed);
         // musicRing itself is NOT reset here (producer may be pushing concurrently); the consumer
@@ -193,6 +211,17 @@ struct SharedEngineState {
         musicClearReq.store(true, std::memory_order_release);
         inputChannelMode.store(cfg.inputChannelMode, std::memory_order_relaxed);
         vocalChain.prepare(fsOut > 0.0 ? fsOut : 48000.0);
+    }
+
+    void resetMic2Runtime(double fsIn2, double fsOut, double marginFrames2, double in2BurstFrames) {
+        liveRing2.reset();
+        resampler2.reset(fsIn2, fsOut, marginFrames2, in2BurstFrames);
+        inputMixer2.reset();
+        in2Peak.store(0.f, std::memory_order_relaxed);
+        in2Rms.store(0.f, std::memory_order_relaxed);
+        usb2PktsOk.store(0, std::memory_order_relaxed);
+        usb2PktsErr.store(0, std::memory_order_relaxed);
+        mic2Active.store(true, std::memory_order_relaxed);
     }
 
     // ---- AFS (automatic feedback suppressor) analysis thread lifecycle ----
@@ -220,6 +249,18 @@ struct SharedEngineState {
         float prevPk = inPeak.load(std::memory_order_relaxed);
         inPeak.store(std::max(pk, prevPk * 0.85f), std::memory_order_relaxed);
         inRms.store(std::sqrt(s2 / std::max(1, n)), std::memory_order_relaxed);
+    }
+
+    inline void updateIn2Meters(const float* mono, int n) {
+        float pk = 0.f, s2 = 0.f;
+        for (int i = 0; i < n; ++i) {
+            float a = std::fabs(mono[i]);
+            if (a > pk) pk = a;
+            s2 += mono[i] * mono[i];
+        }
+        float prevPk = in2Peak.load(std::memory_order_relaxed);
+        in2Peak.store(std::max(pk, prevPk * 0.85f), std::memory_order_relaxed);
+        in2Rms.store(std::sqrt(s2 / std::max(1, n)), std::memory_order_relaxed);
     }
 
     inline void updateOutMeters(const float* mono, int n) {
@@ -333,7 +374,12 @@ inline std::string telemetryToJson(const EngineTelemetry& t, const EngineConfig&
       << ",\"cb_mean_ms\":" << t.cbMeanPeriodMs << ",\"cb_max_ms\":" << t.cbMaxPeriodMs
       << ",\"cb_work_max_ms\":" << t.cbMaxWorkMs
       << ",\"ts_source_in\":\"" << jsonEscape(t.tsSourceIn) << "\""
-      << ",\"ts_source_out\":\"" << jsonEscape(t.tsSourceOut) << "\"";
+      << ",\"ts_source_out\":\"" << jsonEscape(t.tsSourceOut) << "\""
+      << ",\"mic2_active\":" << (t.mic2Active ? "true" : "false")
+      << ",\"rate_in2\":" << t.actualRateIn2
+      << ",\"usb2_pkts_ok\":" << t.usb2PacketsOk
+      << ",\"usb2_pkts_err\":" << t.usb2PacketsErr
+      << ",\"ring2_fill_ms\":" << t.ring2FillMs;
     o << "}}";
     return o.str();
 }

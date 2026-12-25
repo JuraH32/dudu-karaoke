@@ -34,6 +34,15 @@ public class SyuDspClient implements ServiceConnection {
     private static final String PREFS = "dudu_karaoke_dsp_backup";
     private static final String KEY_BACKUP = "backup_snapshot_json";
     private static final String KEY_BYPASS_ACTIVE = "bypass_active";
+    private static final String KEY_SPK_BACKUP = "spk_backup_json";
+    private static final String KEY_SPK_ACTIVE = "spk_zone_active";
+
+    public static final int ZONE_ALL = 0;
+    public static final int ZONE_REAR_FOCUS = 1;
+    public static final int ZONE_REAR_MIN_FRONT = 2;
+
+    private static final int[] FRONT_SPK_MASKS = new int[] { 0x11000, 0x12000, 0x10000 };
+    private static final int[] SPK_GAIN_MASKS = new int[] { 0x11000, 0x12000, 0x10000, 0x21000, 0x22000 };
 
     public interface Listener {
         void onDspConnectionChanged(boolean connected);
@@ -52,6 +61,8 @@ public class SyuDspClient implements ServiceConnection {
     private final AtomicBoolean notifyPending = new AtomicBoolean(false);
     private volatile boolean neutralActive = false;
     private volatile long restoreHoldUntilMs = 0L;
+    private volatile boolean spkZoneActive = false;
+    private volatile long spkRestoreHoldUntilMs = 0L;
     private Integer origMicGain = null;
 
     private final Binder callback = new Binder() {
@@ -64,8 +75,9 @@ public class SyuDspClient implements ServiceConnection {
                 data.createFloatArray();
                 data.createStringArray();
                 if (DspSnapshot.isTrackedCode(u) && ints != null && ints.length > 0) {
-                    // Ignore stale in-flight U=34 echoes immediately after restoreBackup() optimistically updated liveSnapshot.
-                    if (u != 34 || SystemClock.elapsedRealtime() >= restoreHoldUntilMs) {
+                    // Ignore stale in-flight U=34 / U=53 echoes immediately after optimistic restore.
+                    long nowMs = SystemClock.elapsedRealtime();
+                    if ((u != 34 || nowMs >= restoreHoldUntilMs) && (u != 53 || nowMs >= spkRestoreHoldUntilMs)) {
                         liveSnapshot.record(u, ints);
                     }
                     if (u == 93 && origMicGain == null) {
@@ -92,6 +104,7 @@ public class SyuDspClient implements ServiceConnection {
         this.listener = listener;
         this.prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         this.neutralActive = prefs.getBoolean(KEY_BYPASS_ACTIVE, false);
+        this.spkZoneActive = prefs.getBoolean(KEY_SPK_ACTIVE, false);
     }
 
     private void scheduleNotify() {
@@ -151,6 +164,7 @@ public class SyuDspClient implements ServiceConnection {
 
     public boolean isConnected() { return remote != null; }
     public boolean isNeutralActive() { return neutralActive; }
+    public boolean isSpeakerZoneActive() { return spkZoneActive; }
     private volatile float lastRebaseSavedMs = 0f;
     public DspSnapshot captureCurrent() { return liveSnapshot.copy(); }
 
@@ -404,6 +418,99 @@ public class SyuDspClient implements ServiceConnection {
 
     /** ms of latency removed by the last applyRebasedMinLatency() (0 if none / restored). */
     public float getLastRebaseSavedMs() { return lastRebaseSavedMs; }
+
+    /**
+     * Reversible, crash-safe AK7739 Speaker Zone attenuation (C=53 ONLY).
+     * Leaves RL (0x21000) and RR (0x22000) untouched and attenuates FL/FR/Center.
+     * Note: On DUDU7's 2-channel stereo I2S bus, this affects music + mic together.
+     */
+    public void applySpeakerZone(int mode, Runnable onDone) {
+        if (remote == null) {
+            if (onDone != null) mainHandler.post(onDone);
+            return;
+        }
+        executeWriter(() -> {
+            if (remote == null) {
+                if (onDone != null) mainHandler.post(onDone);
+                return;
+            }
+            if (mode == ZONE_ALL) {
+                restoreSpeakerZoneLocked();
+                if (onDone != null) mainHandler.post(onDone);
+                return;
+            }
+            DspSnapshot src = liveSnapshot.copy();
+            if (prefs.getBoolean(KEY_SPK_ACTIVE, false)) {
+                String raw = prefs.getString(KEY_SPK_BACKUP, null);
+                if (raw != null && !raw.isEmpty()) src = DspSnapshot.fromJson(raw);
+            } else {
+                prefs.edit()
+                    .putString(KEY_SPK_BACKUP, src.toJson().toString())
+                    .putBoolean(KEY_SPK_ACTIVE, true)
+                    .commit();
+            }
+            spkRestoreHoldUntilMs = 0L;
+            TreeMap<Integer, Integer> gMap = src.indexed.get(53);
+            for (int mask : FRONT_SPK_MASKS) {
+                Integer saved = (gMap != null) ? gMap.get(mask) : null;
+                int base = (saved != null) ? saved : 8;
+                int target = (mode == ZONE_REAR_FOCUS) ? Math.max(0, base - 4) : 0;
+                sendCmd(53, new int[] { mask, target });
+                sleepQuiet(8);
+            }
+            spkZoneActive = true;
+            Log.i(TAG, "Applied AK7739 Speaker Zone mode=" + mode + " (C=53 front cut; rear untouched)");
+            if (onDone != null) mainHandler.post(onDone);
+        }, onDone);
+    }
+
+    public void restoreSpeakerZone(Runnable onDone) {
+        if (remote == null) {
+            if (prefs.getString(KEY_SPK_BACKUP, null) == null) {
+                spkZoneActive = false;
+                prefs.edit().putBoolean(KEY_SPK_ACTIVE, false).apply();
+            }
+            if (onDone != null) mainHandler.post(onDone);
+            return;
+        }
+        executeWriter(() -> {
+            restoreSpeakerZoneLocked();
+            if (onDone != null) mainHandler.post(onDone);
+        }, onDone);
+    }
+
+    private void restoreSpeakerZoneLocked() {
+        String raw = prefs.getString(KEY_SPK_BACKUP, null);
+        boolean overrideActive = prefs.getBoolean(KEY_SPK_ACTIVE, false);
+        if (raw != null && !raw.isEmpty() && (overrideActive || spkZoneActive)) {
+            if (remote == null) {
+                Log.w(TAG, "Skipped C=53 restore because com.syu.ms disconnected; keeping backup for recovery");
+                return;
+            }
+            DspSnapshot target = DspSnapshot.fromJson(raw);
+            TreeMap<Integer, Integer> gMap = target.indexed.get(53);
+            boolean allSent = true;
+            spkRestoreHoldUntilMs = SystemClock.elapsedRealtime() + 250L;
+            for (int mask : SPK_GAIN_MASKS) {
+                Integer saved = (gMap != null) ? gMap.get(mask) : null;
+                int val = (saved != null) ? saved : 8;
+                if (sendCmd(53, new int[] { mask, val })) {
+                    liveSnapshot.record(53, new int[] { mask, val });
+                } else {
+                    allSent = false;
+                }
+                sleepQuiet(8);
+            }
+            scheduleNotify();
+            if (!allSent) {
+                Log.w(TAG, "Partial C=53 restore failure; keeping KEY_SPK_ACTIVE for recovery");
+                return;
+            }
+            Log.i(TAG, "Restored exact pre-karaoke AK7739 Speaker Gains (C=53)");
+        }
+        spkZoneActive = false;
+        prefs.edit().putBoolean(KEY_SPK_ACTIVE, false).commit();
+    }
 
     /**
      * One-tap speaker repair: restores Balance/Fader center, all 4 speaker gains,

@@ -86,7 +86,13 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
     private final EngineConfig activeConfig = new EngineConfig();
     private UsbDevice selectedUsbDevice;
+    private UsbDevice selectedUsbDevice2;
     private final List<UsbDevice> usbAudioDevices = new ArrayList<>();
+    private final List<UsbDevice> usbAudioDevices2 = new ArrayList<>();
+    private boolean mic2Enabled = true;
+    private float mic2GainDb = 0f;
+    private float outputPanLr = 0f; // -1=L, 0=C, +1=R
+    private boolean suppressUsb2Spinner = false;
     private volatile boolean engineOpen = false;
     private boolean karaokeOn = false;
     private volatile boolean desiredKaraokeOn = false;
@@ -173,7 +179,12 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private boolean simpleAfExpanded = false;
     private final Button[] fxBtns = new Button[3];
     private LinearLayout musicRejectSeg;
-    private SeekBar simpleMicSb, simpleMusicSb, simpleEchoSb, advMicSb, advSpotifySb;
+    private LinearLayout simpleMic2Row;
+    private SeekBar simpleMicSb, simpleMic2Sb, simpleMusicSb, simpleEchoSb, advMicSb, advMic2Sb, advSpotifySb;
+    private LinearLayout simpleSpeakerZoneWrap;
+    private LinearLayout simpleSpeakerZoneSeg;
+    private LinearLayout advSpeakerZoneSeg;
+    private LinearLayout advPanSeg;
     private static final Set<String> ENGINEERING_AUTORUNS = new HashSet<>(Arrays.asList(
         "sweep_full", "sweep_quick", "single", "repair_speakers", "test_car_mode", "usb_perm", "usb_e2", "usb_e3", "advanced"));
 
@@ -270,6 +281,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private Spinner inDeviceSpinner;
     private Spinner outDeviceSpinner;
     private Spinner usbDeviceSpinner;
+    private Spinner usbDevice2Spinner;
     private final List<Integer> inDeviceIds = new ArrayList<>();
     private final List<Integer> outDeviceIds = new ArrayList<>();
     private TextView usbLabStatusTv;
@@ -293,8 +305,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private TextView diagBodyTv;
     private JSONObject lastDiagJson;
 
-    // Meters loop (20 floats from JNI)
+    // Meters loop (20 floats from JNI + 4 floats for optional Mic 2)
     private final float[] meterBuf = new float[20];
+    private final float[] meter2Buf = new float[4];
     private long lastMeterFrameNs = 0;
     private boolean metersActive = false;
     private final Choreographer.FrameCallback meterFrameCb = new Choreographer.FrameCallback() {
@@ -317,6 +330,17 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                 boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
                 UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 if (granted && dev != null) {
+                    if (selectedUsbDevice != null && !dev.getDeviceName().equals(selectedUsbDevice.getDeviceName())) {
+                        selectedUsbDevice2 = dev;
+                        mic2Enabled = true;
+                        toast("Mic 2 USB permission granted!");
+                        refreshDevicesAndUsb();
+                        refreshDiagnostics();
+                        if (isUsbBackend() && engineOpen && !sweepActive) {
+                            applyActiveEngineAsync(desiredKaraokeOn);
+                        }
+                        return;
+                    }
                     selectedUsbDevice = dev;
                     usbHelper.setPreferredDevice(dev);
                 }
@@ -326,12 +350,29 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(act)) {
                 UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 mainHandler.postDelayed(() -> {
+                    if (dev != null && UsbAudioHelper.isUsbAudioDevice(dev)
+                        && selectedUsbDevice != null && !dev.getDeviceName().equals(selectedUsbDevice.getDeviceName())) {
+                        selectedUsbDevice2 = dev;
+                        mic2Enabled = true;
+                        refreshDevicesAndUsb();
+                        refreshDiagnostics();
+                        String nm = dev.getProductName() != null ? dev.getProductName() : UsbAudioHelper.deviceKey(dev);
+                        if (!usbHelper.hasPermission(dev)) {
+                            toast("2nd USB mic detected (" + nm + ") — requesting permission");
+                            usbHelper.requestPermission(dev);
+                        } else if (isUsbBackend() && !sweepActive && engineOpen) {
+                            toast("2nd USB mic added (" + nm + ") — enabling Dual Mic...");
+                            applyActiveEngineAsync(desiredKaraokeOn);
+                        } else {
+                            toast("2nd USB mic ready: " + nm);
+                        }
+                        return;
+                    }
                     refreshDevicesAndUsb();
                     refreshDiagnostics();
                     // P0-7: Auto-reclaim & resume if our remembered USB mic re-attached after ACC wake!
                     if (dev != null && (karaokeOn || resumeOnUsbAttach) && !sweepActive
-                        && (activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
-                            || activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX)
+                        && isUsbBackend()
                         && usbHelper.hasPermission(dev)) {
                         resumeOnUsbAttach = false;
                         selectedUsbDevice = dev;
@@ -341,8 +382,20 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                     }
                 }, 400);
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(act)) {
-                if (activeConfig.backend == EngineConfig.BACKEND_USB_UAC_TO_AAUDIO
-                    || activeConfig.backend == EngineConfig.BACKEND_USB_UAC_DUPLEX) {
+                UsbDevice detached = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                if (detached != null && selectedUsbDevice2 != null
+                    && detached.getDeviceName().equals(selectedUsbDevice2.getDeviceName())) {
+                    selectedUsbDevice2 = null;
+                    usbHelper.releaseSecondary(false);
+                    pushVocalParams();
+                    toast("Mic 2 unplugged — Mic 1 continues uninterrupted");
+                    mainHandler.postDelayed(() -> {
+                        refreshDevicesAndUsb();
+                        refreshDiagnostics();
+                    }, 300);
+                    return;
+                }
+                if (isUsbBackend()) {
                     resumeOnUsbAttach = karaokeOn;
                     karaokeOn = false;
                     desiredKaraokeOn = false;
@@ -650,10 +703,17 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         if (intent != null && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())) {
             UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
             if (dev != null && UsbAudioHelper.isUsbAudioDevice(dev)) {
-                selectedUsbDevice = dev;
-                usbHelper.setPreferredDevice(dev);
-                refreshDevicesAndUsb();
-                toast("USB Audio attached: " + (dev.getProductName() != null ? dev.getProductName() : UsbAudioHelper.deviceKey(dev)));
+                if (selectedUsbDevice != null && !dev.getDeviceName().equals(selectedUsbDevice.getDeviceName())) {
+                    selectedUsbDevice2 = dev;
+                    mic2Enabled = true;
+                    refreshDevicesAndUsb();
+                    toast("2nd USB Audio attached: " + (dev.getProductName() != null ? dev.getProductName() : UsbAudioHelper.deviceKey(dev)));
+                } else {
+                    selectedUsbDevice = dev;
+                    usbHelper.setPreferredDevice(dev);
+                    refreshDevicesAndUsb();
+                    toast("USB Audio attached: " + (dev.getProductName() != null ? dev.getProductName() : UsbAudioHelper.deviceKey(dev)));
+                }
             }
         }
     }
@@ -1085,7 +1145,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             } else if (d != null && usbHelper.hasPermission(d)) {
                 applyActiveEngineAsync(karaokeOn);
             } else {
-                toast("Plug the USB mic adapter (Axagon) into the head unit");
+                toast("Plug a USB mic or USB audio adapter into the head unit");
             }
         });
         left.addView(simpleUsbBanner);
@@ -1161,6 +1221,13 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         });
         simpleMicSb = (SeekBar) micRow.getTag();
         right.addView(micRow);
+
+        simpleMic2Row = UiKit.sliderRow(this, "Mic 2 Volume (USB #2)", -12f, 24f, 1f, mic2GainDb, "dB", v -> {
+            if (!syncingSliders) { mic2GainDb = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); }
+        });
+        simpleMic2Sb = (SeekBar) simpleMic2Row.getTag();
+        simpleMic2Row.setVisibility(View.GONE);
+        right.addView(simpleMic2Row);
 
         LinearLayout musRow = UiKit.sliderRow(this, "Music (Spotify) Volume", 10f, 100f, 5f, spotifyLevelPct, "%", v -> {
             if (!syncingSliders) { setSpotifyLevel(v); syncVocalSliders(); }
@@ -1292,6 +1359,23 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         Button polBtn = afToggleBtn(v -> { polarityInvert = !polarityInvert; onAntiFeedbackChanged(); });
         polBtns.add(polBtn);
         afBody.addView(afRow(lpfBtn, polBtn));
+
+        if (collapsible) {
+            simpleSpeakerZoneWrap = new LinearLayout(this);
+            simpleSpeakerZoneWrap.setOrientation(LinearLayout.VERTICAL);
+            simpleSpeakerZoneSeg = UiKit.segmentedRow(this, "Speaker Zone (AK7739 C=53)",
+                new String[] { "All", "Rear Focus", "Rear Min" },
+                new int[] { SyuDspClient.ZONE_ALL, SyuDspClient.ZONE_REAR_FOCUS, SyuDspClient.ZONE_REAR_MIN_FRONT },
+                carMode != null ? carMode.getSpeakerZone() : SyuDspClient.ZONE_ALL,
+                this::onSpeakerZoneSelected);
+            ((LinearLayout.LayoutParams) simpleSpeakerZoneSeg.getLayoutParams()).topMargin = UiKit.dp(this, 8);
+            ((LinearLayout.LayoutParams) simpleSpeakerZoneSeg.getLayoutParams()).bottomMargin = UiKit.dp(this, 2);
+            simpleSpeakerZoneWrap.addView(simpleSpeakerZoneSeg);
+            TextView zNote = UiKit.mono(this, "Front cut affects music + mic together on 2-ch I2S; auto-restores.", 11, UiKit.SUBTEXT);
+            simpleSpeakerZoneWrap.addView(zNote);
+            simpleSpeakerZoneWrap.setVisibility((dspClient != null && dspClient.isConnected()) ? View.VISIBLE : View.GONE);
+            afBody.addView(simpleSpeakerZoneWrap);
+        }
 
         card.addView(afBody);
         refreshAntiFeedbackUi();
@@ -1434,6 +1518,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void loadUserPrefs() {
         SharedPreferences sp = uiPrefs();
         micGainDb = sp.getFloat("mic_gain_db", micGainDb);
+        mic2GainDb = sp.getFloat("mic2_gain_db", mic2GainDb);
+        outputPanLr = sp.getFloat("output_pan_lr", outputPanLr);
         afShiftHzSel = sp.getInt("af_shift_hz", 4);
         if (afShiftHzSel != 0 && afShiftHzSel != 2 && afShiftHzSel != 4 && afShiftHzSel != 6) afShiftHzSel = 4;
         afSplit = sp.getBoolean("af_split", true);
@@ -1461,12 +1547,23 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     private void saveUserMix() {
         uiPrefs().edit()
             .putFloat("mic_gain_db", micGainDb)
+            .putFloat("mic2_gain_db", mic2GainDb)
+            .putFloat("output_pan_lr", outputPanLr)
             .putFloat("fx_reverb_wet", reverbWet)
             .putFloat("fx_reverb_room", reverbRoom)
             .putFloat("fx_slap_wet", slapbackWet)
             .putFloat("fx_slap_delay_ms", slapDelayMs)
             .putFloat("fx_slap_fb", slapFeedback)
             .apply();
+    }
+
+    private void onSpeakerZoneSelected(int mode) {
+        if (carMode != null) carMode.setSpeakerZone(mode);
+        if (simpleSpeakerZoneSeg != null) UiKit.updateSegmented(this, simpleSpeakerZoneSeg, mode);
+        if (advSpeakerZoneSeg != null) UiKit.updateSegmented(this, advSpeakerZoneSeg, mode);
+        if (karaokeOn && dspClient != null && dspClient.isConnected()) {
+            dspClient.applySpeakerZone(mode, null);
+        }
     }
 
     private void saveAntiFeedbackPrefs() {
@@ -1533,7 +1630,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         }
         UsbDevice d = (selectedUsbDevice != null) ? selectedUsbDevice : usbHelper.pickBestMicDevice();
         if (d == null) {
-            simpleUsbBanner.setText("USB MIC UNPLUGGED — plug Axagon adapter");
+            simpleUsbBanner.setText("USB MIC UNPLUGGED — plug USB mic/adapter");
             simpleUsbBanner.setBackground(UiKit.roundedBg(this, UiKit.RED, 0, 10));
             simpleUsbBanner.setTextColor(0xFFFFFFFF);
             simpleUsbBanner.setVisibility(View.VISIBLE);
@@ -1939,6 +2036,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         advSpotifySb = (SeekBar) spRow.getTag(); col3.addView(spRow);
         LinearLayout mgRow = UiKit.sliderRow(this, "Mic Digital Gain", -12f, 24f, 1f, micGainDb, "dB", v -> { if (!syncingSliders) { micGainDb = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
         advMicSb = (SeekBar) mgRow.getTag(); col3.addView(mgRow);
+        LinearLayout mg2Row = UiKit.sliderRow(this, "Mic 2 Gain (USB #2)", -12f, 24f, 1f, mic2GainDb, "dB", v -> { if (!syncingSliders) { mic2GainDb = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
+        advMic2Sb = (SeekBar) mg2Row.getTag(); col3.addView(mg2Row);
         col3.addView(UiKit.sliderRow(this, "Monitor Level", -30f, 12f, 1f, masterGainDb, "dB", v -> { if (!syncingSliders) { masterGainDb = v; pushVocalParams(); } }));
         LinearLayout rRow = UiKit.sliderRow(this, "Reverb Wet", 0f, 1f, 0.05f, reverbWet, "", v -> { if (!syncingSliders) { reverbWet = v; pushVocalParams(); saveUserMix(); syncVocalSliders(); } });
         revWetSb = (SeekBar) rRow.getTag(); col3.addView(rRow);
@@ -2010,6 +2109,8 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             setSliderVal(eqAirSb, -6f, 1f, eqAirDb);
             setSliderVal(advMicSb, -12f, 1f, micGainDb);
             setSliderVal(simpleMicSb, -12f, 1f, micGainDb);
+            setSliderVal(advMic2Sb, -12f, 1f, mic2GainDb);
+            setSliderVal(simpleMic2Sb, -12f, 1f, mic2GainDb);
             setSliderVal(advSpotifySb, 10f, 5f, spotifyLevelPct);
             setSliderVal(simpleMusicSb, 10f, 5f, spotifyLevelPct);
             setSliderVal(simpleEchoSb, 0f, 2f, reverbWet * 100f);
@@ -2257,6 +2358,45 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         });
         left.addView(usbDeviceSpinner);
 
+        // Optional 2nd Direct USB Mic Picker
+        left.addView(UiKit.label(this, "2ND USB MIC (optional dual-mic input on another port):", 13, UiKit.CYAN, true));
+        usbDevice2Spinner = new Spinner(this);
+        usbDevice2Spinner.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, UiKit.BORDER, 8));
+        usbDevice2Spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (suppressUsb2Spinner) return;
+                if (pos == 0) {
+                    selectedUsbDevice2 = null;
+                    mic2Enabled = false;
+                } else if (pos - 1 < usbAudioDevices2.size()) {
+                    selectedUsbDevice2 = usbAudioDevices2.get(pos - 1);
+                    mic2Enabled = true;
+                }
+                pushVocalParams();
+                updateSimpleMic2Visibility();
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) {}
+        });
+        left.addView(usbDevice2Spinner);
+
+        advSpeakerZoneSeg = UiKit.segmentedRow(this, "SPEAKER ZONE (AK7739 C=53 — affects music + mic, auto-restores)",
+            new String[] { "All", "Rear Focus", "Rear Min-Front" },
+            new int[] { SyuDspClient.ZONE_ALL, SyuDspClient.ZONE_REAR_FOCUS, SyuDspClient.ZONE_REAR_MIN_FRONT },
+            carMode != null ? carMode.getSpeakerZone() : SyuDspClient.ZONE_ALL,
+            this::onSpeakerZoneSelected);
+        left.addView(advSpeakerZoneSeg);
+
+        int panInit = outputPanLr < -0.5f ? -1 : (outputPanLr > 0.5f ? 1 : 0);
+        advPanSeg = UiKit.segmentedRow(this, "MIC OUTPUT L/R PAN (0 ms stereo pan for external splitters)",
+            new String[] { "Left", "Center", "Right" },
+            new int[] { -1, 0, 1 },
+            panInit, v -> {
+                outputPanLr = (float) v;
+                pushVocalParams();
+                saveUserMix();
+            });
+        left.addView(advPanSeg);
+
         left.addView(UiKit.label(this, "ANDROID INPUT DEVICE (Built-in vs HAL USB Mic):", 13, UiKit.SUBTEXT, true));
         inDeviceSpinner = new Spinner(this);
         inDeviceSpinner.setBackground(UiKit.roundedBg(this, UiKit.PANEL_ALT, UiKit.BORDER, 8));
@@ -2295,6 +2435,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         usbPermBtn.setLayoutParams(uplp);
         usbPermBtn.setOnClickListener(v -> requestSelectedUsbPermission());
 
+        Button usb2PermBtn = UiKit.pillButton(this, "Mic 2 Perm", UiKit.PANEL_ALT, UiKit.CYAN);
+        LinearLayout.LayoutParams u2lp = new LinearLayout.LayoutParams(0, UiKit.dp(this, 52), 0.7f);
+        u2lp.leftMargin = UiKit.dp(this, 8);
+        usb2PermBtn.setLayoutParams(u2lp);
+        usb2PermBtn.setOnClickListener(v -> {
+            if (selectedUsbDevice2 == null) toast("Plug a 2nd USB mic on another port first");
+            else usbHelper.requestPermission(selectedUsbDevice2);
+        });
+
         akBypassBtn = UiKit.pillButton(this, "AK7739: Normal", UiKit.PANEL_ALT, UiKit.TEXT);
         LinearLayout.LayoutParams aklp = new LinearLayout.LayoutParams(0, UiKit.dp(this, 52), 1.0f);
         aklp.leftMargin = UiKit.dp(this, 8);
@@ -2303,6 +2452,7 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
 
         actionRow.addView(applyBtn);
         actionRow.addView(usbPermBtn);
+        actionRow.addView(usb2PermBtn);
         actionRow.addView(akBypassBtn);
         left.addView(actionRow);
 
@@ -3180,6 +3330,14 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             compEnabled, compThrDb, compRatio, compMakeupDb,
             musicFriendly, howlGuardOn
         );
+        NativeAudioEngine.nativeSetMic2AndPan(mic2Enabled && selectedUsbDevice2 != null, mic2GainDb, outputPanLr);
+    }
+
+    private void updateSimpleMic2Visibility() {
+        if (simpleMic2Row != null) {
+            boolean show = mic2Enabled && selectedUsbDevice2 != null && isUsbBackend();
+            simpleMic2Row.setVisibility(show ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void applyActiveEngineAsync(boolean enableKaraokeAfter) {
@@ -3218,6 +3376,23 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
                         if (claimErr != null) {
                             err = claimErr;
                         } else {
+                            // Optional 2nd USB Mic on another port (never blocks or fails Mic 1!)
+                            UsbDevice dev2 = selectedUsbDevice2;
+                            if (mic2Enabled && dev2 != null && !dev2.getDeviceName().equals(dev.getDeviceName())) {
+                                if (usbHelper.hasPermission(dev2)) {
+                                    String claim2Err = usbHelper.claimAndConfigureSecondary(dev2, c);
+                                    if (claim2Err != null) {
+                                        Log.w("DUDU_USB", "Secondary USB Mic 2 skipped: " + claim2Err);
+                                    } else {
+                                        Log.i("DUDU_USB", String.format(Locale.US,
+                                            "USB2 claim OK: IN ep=0x%02x maxPkt=%d ch=%d %dB rate=%d int=%d",
+                                            c.usb2InEp, c.usb2InMaxPkt, c.usb2InChannels, c.usb2InSubframeBytes,
+                                            c.usb2InSampleRate, c.usb2InBInterval));
+                                    }
+                                } else {
+                                    mainHandler.post(() -> usbHelper.requestPermission(dev2));
+                                }
+                            }
                             Log.i("DUDU_USB", String.format(Locale.US,
                                 "USB claim OK: IN ep=0x%02x maxPkt=%d ch=%d %dB rate=%d int=%d | OUT ep=0x%02x maxPkt=%d ch=%d %dB rate=%d int=%d",
                                 c.usbInEp, c.usbInMaxPkt, c.usbInChannels, c.usbInSubframeBytes, c.usbInSampleRate, c.usbInBInterval,
@@ -3688,9 +3863,15 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
             String howlTxt = muted ? "MUTED" : (howling ? "DUCK!" : "OK");
             double lDb = 20.0 * Math.log10(Math.max(meterBuf[16], 1e-4f));
             double rDb = 20.0 * Math.log10(Math.max(meterBuf[17], 1e-4f));
+            NativeAudioEngine.nativeGetMic2Meters(meter2Buf);
+            String m2Txt = "";
+            if (meter2Buf[3] > 0.5f) {
+                double m2Db = 20.0 * Math.log10(Math.max(meter2Buf[1], 1e-4f));
+                m2Txt = String.format(Locale.US, " | M2:%.0fdB(%s)", m2Db, meter2Buf[2] > 0.5f ? "O" : "-");
+            }
             liveGateHowlTv.setText(String.format(Locale.US,
-                "GATE:%s HOWL:%s | L:%.0fdB R:%.0fdB | RING:%.1fms (m:%.1f) XR:%.0f/%.0f",
-                gateOpen ? "OPEN" : "shut", howlTxt, lDb, rDb, meterBuf[9], meterBuf[19], meterBuf[7], meterBuf[8]));
+                "GATE:%s HOWL:%s | L:%.0fdB R:%.0fdB%s | RING:%.1fms (m:%.1f) XR:%.0f/%.0f",
+                gateOpen ? "OPEN" : "shut", howlTxt, lDb, rDb, m2Txt, meterBuf[9], meterBuf[19], meterBuf[7], meterBuf[8]));
             liveGateHowlTv.setTextColor(muted ? UiKit.RED : (howling ? UiKit.AMBER : UiKit.TEXT));
         }
     }
@@ -4134,27 +4315,71 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
         int outSel = outDeviceIds.indexOf(prevOutId);
         if (outSel >= 0) outDeviceSpinner.setSelection(outSel, false);
 
-        // Direct USB Audio picker (sorted by mic suitability score)
+        // Direct USB Audio picker (sorted by mic suitability score; tracked by device path so duplicates work!)
+        String prevName1 = selectedUsbDevice != null ? selectedUsbDevice.getDeviceName() : null;
+        String prevName2 = selectedUsbDevice2 != null ? selectedUsbDevice2.getDeviceName() : null;
         usbAudioDevices.clear();
         usbAudioDevices.addAll(usbHelper.listAudioDevices());
         List<String> usbNames = new ArrayList<>();
+        selectedUsbDevice = null;
         if (usbAudioDevices.isEmpty()) {
             usbNames.add("(No USB Audio device attached)");
-            selectedUsbDevice = null;
         } else {
             String saved = usbHelper.getPreferredDeviceKey();
             for (UsbDevice d : usbAudioDevices) {
-                usbNames.add(String.format(Locale.US, "[score %d] %s (%s) %s",
+                String path = d.getDeviceName();
+                String shortPort = path.length() > 3 ? "#" + path.substring(path.length() - 3) : path;
+                usbNames.add(String.format(Locale.US, "[score %d] %s %s (%s) %s",
                     usbHelper.scoreDevice(d, saved),
                     d.getProductName() != null ? d.getProductName() : "USB Audio",
+                    shortPort,
                     UsbAudioHelper.deviceKey(d),
                     usbHelper.hasPermission(d) ? "[PERM OK]" : "[TAP GRANT]"));
+                if (prevName1 != null && path.equals(prevName1)) selectedUsbDevice = d;
             }
-            if (selectedUsbDevice == null || !usbAudioDevices.contains(selectedUsbDevice)) {
-                selectedUsbDevice = usbAudioDevices.get(0);
-            }
+            if (selectedUsbDevice == null) selectedUsbDevice = usbAudioDevices.get(0);
         }
         usbDeviceSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, usbNames));
+        if (selectedUsbDevice != null) {
+            int idx1 = usbAudioDevices.indexOf(selectedUsbDevice);
+            if (idx1 >= 0) usbDeviceSpinner.setSelection(idx1, false);
+        }
+
+        // Secondary USB Audio picker (any distinct port other than primary)
+        usbAudioDevices2.clear();
+        List<String> usb2Names = new ArrayList<>();
+        usb2Names.add("Off (1 USB Mic)");
+        selectedUsbDevice2 = null;
+        if (selectedUsbDevice != null) {
+            String primName = selectedUsbDevice.getDeviceName();
+            for (UsbDevice d : usbAudioDevices) {
+                if (d.getDeviceName().equals(primName)) continue;
+                usbAudioDevices2.add(d);
+                String path = d.getDeviceName();
+                String shortPort = path.length() > 3 ? "#" + path.substring(path.length() - 3) : path;
+                usb2Names.add(String.format(Locale.US, "%s %s (%s) %s",
+                    d.getProductName() != null ? d.getProductName() : "USB Audio",
+                    shortPort,
+                    UsbAudioHelper.deviceKey(d),
+                    usbHelper.hasPermission(d) ? "[PERM OK]" : "[NEED PERM]"));
+                if (prevName2 != null && path.equals(prevName2)) selectedUsbDevice2 = d;
+            }
+            if (selectedUsbDevice2 == null && mic2Enabled && !usbAudioDevices2.isEmpty()) {
+                selectedUsbDevice2 = usbHelper.pickSecondaryMicDevice(selectedUsbDevice);
+            }
+        }
+        if (usbDevice2Spinner != null) {
+            suppressUsb2Spinner = true;
+            try {
+                usbDevice2Spinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, usb2Names));
+                int sel2 = selectedUsbDevice2 != null ? (usbAudioDevices2.indexOf(selectedUsbDevice2) + 1) : 0;
+                usbDevice2Spinner.setSelection(Math.max(0, sel2), false);
+            } finally {
+                suppressUsb2Spinner = false;
+            }
+        }
+        updateSimpleMic2Visibility();
+        pushVocalParams();
 
         usbLabStatusTv.setText(usbHelper.buildDiagnosticSummary());
         if (liveDoctorTv != null) liveDoctorTv.setText(usbHelper.buildDoctorBanner());
@@ -4302,6 +4527,9 @@ public class MainActivity extends Activity implements SyuDspClient.Listener, Kar
     public void onDspConnectionChanged(boolean connected) {
         if (diagDspTv != null) {
             diagDspTv.setText(connected ? "AK7739 / com.syu.ms: CONNECTED" : "AK7739 / com.syu.ms: not available");
+        }
+        if (simpleSpeakerZoneWrap != null) {
+            simpleSpeakerZoneWrap.setVisibility(connected ? View.VISIBLE : View.GONE);
         }
         if (connected && carMode != null) {
             carMode.recoverIfNeeded();

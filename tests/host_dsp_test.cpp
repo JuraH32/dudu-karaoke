@@ -1050,6 +1050,65 @@ int main(int argc, char** argv) {
         assert(peak < 1e-4f);
     }
 
+    // 13. Dual USB Mic: independent per-mic noise gates, independent Mic 2 gain, and clean mute.
+    {
+        constexpr int rate = 96000;
+        auto chain = std::make_unique<vox::VocalChain>();
+        chain->prepare(rate);
+        vox::VocalParams p;
+        p.enabled = true;
+        p.musicFriendly = true;
+        p.gateEnabled = true;
+        p.gateThrDb = -26.f;
+        p.micGainDb = 0.f;
+        p.mic2Enabled = true;
+        p.mic2GainDb = 0.f;
+        p.masterGainDb = 0.f;
+        p.compEnabled = false;
+        p.afsEnabled = false;
+        p.howlGuardOn = false;
+        p.freqShiftMode = 0;
+        p.reverbWet = 0.f;
+        p.slapbackWet = 0.f;
+        ++p.dirtySeq;
+        chain->syncParams(p);
+
+        // Case A: Mic 1 sings a voice tone, Mic 2 receives idle cabin bass + hi-hat music bleed.
+        for (int i = 0; i < rate; ++i) {
+            const double t = double(i) / double(rate);
+            const float voice1 = float(0.15 * std::sin(2.0 * M_PI * 520.0 * t));
+            const float bleed2 = float(0.05 * std::sin(2.0 * M_PI * 75.0 * t)
+                                     + 0.04 * std::sin(2.0 * M_PI * 8200.0 * t));
+            chain->processDual(voice1, bleed2);
+        }
+        const bool g1A = chain->isGateOpen(), g2A = chain->isGate2Open();
+        assert(g1A && !g2A);
+
+        // Case B: Measure Mic 1 alone vs Mic 1 + Mic 2 @ -6 dB vs Mic 2 disabled.
+        auto measureRms = [&](float a1, float a2, bool en2, float g2Db) {
+            p.mic2Enabled = en2;
+            p.mic2GainDb = g2Db;
+            ++p.dirtySeq;
+            chain->syncParams(p);
+            double s2 = 0.0;
+            const int total = rate / 2;
+            for (int i = 0; i < total; ++i) {
+                const double t = double(i) / double(rate);
+                const float x1 = a1 * std::sin(float(2.0 * M_PI * 520.0 * t));
+                const float x2 = a2 * std::sin(float(2.0 * M_PI * 980.0 * t));
+                const float y = chain->processDual(x1, x2);
+                if (i >= total / 2) s2 += double(y) * double(y);
+            }
+            return std::sqrt(s2 / double(total / 2));
+        };
+        const double rmsBoth = measureRms(0.15f, 0.15f, true, -6.0f);
+        assert(chain->isGateOpen() && chain->isGate2Open());
+        const double rmsMic2Off = measureRms(0.15f, 0.15f, false, -6.0f);
+        assert(rmsBoth > rmsMic2Off * 1.08);
+        std::printf("[Test 13] Dual-mic: CaseA g1=%d g2=%d | rmsBoth=%.4f rmsMic2Off=%.4f (ratio=%.3f)\n",
+                    int(g1A), int(g2A), rmsBoth, rmsMic2Off, rmsBoth / std::max(1e-9, rmsMic2Off));
+    }
+
     std::printf("ALL R2 HOST C++ DSP TESTS PASSED!\n");
     return 0;
 }

@@ -632,6 +632,16 @@ struct EngineConfig {
     int usbOutSubframeBytes = 2;
     int usbOutSampleRate = 48000;
     int usbOutBInterval = 1;
+
+    // Secondary Direct USB UAC capture input (optional Dual USB Mic)
+    int usb2Fd = -1;
+    int usb2InEp = 0;
+    int usb2InMaxPkt = 0;
+    int usb2InChannels = 1;
+    int usb2InSubframeBytes = 2;
+    int usb2InSampleRate = 48000;
+    int usb2InBInterval = 1;
+    bool usb2IsUac2 = false;
 };
 
 struct EngineTelemetry {
@@ -699,6 +709,14 @@ struct EngineTelemetry {
     double cbMaxWorkMs = 0.0;
     std::string tsSourceIn = "none";
     std::string tsSourceOut = "none";
+
+    // Secondary USB mic telemetry
+    bool mic2Active = false;
+    int actualRateIn2 = 0;
+    int64_t usb2PacketsOk = 0;
+    int64_t usb2PacketsErr = 0;
+    double ring2FillMs = 0.0;
+    double drift2Ppm = 0.0;
 };
 
 #ifdef __ANDROID__

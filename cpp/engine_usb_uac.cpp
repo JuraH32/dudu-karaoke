@@ -165,6 +165,7 @@ public:
 
             const double marginFrames = std::max(double(inFramesPerUrb_), double(cfg.ringMarginMs) * 1e-3 * double(inRate_));
             st.resetRuntime(double(inRate_), double(outRate_), marginFrames, double(inFramesPerUrb_));
+            initMic2IfConfigured(cfg, st);
             return true;
         }
 
@@ -296,6 +297,7 @@ public:
         // P0-2 & P0-3: Tight min-fill margin (max(inFramesPerUrb, ringMarginMs))
         const double marginFrames = std::max(double(inFramesPerUrb_), double(cfg.ringMarginMs) * 1e-3 * double(inRate_));
         st.resetRuntime(double(inRate_), double(outRate_), marginFrames, double(inFramesPerUrb_));
+        initMic2IfConfigured(cfg, st);
         return true;
     }
 
@@ -332,6 +334,32 @@ public:
                     return false;
                 }
                 ++inFlightOut_;
+            }
+        }
+        if (hasMic2_) {
+            usb2Disconnected_.store(false, std::memory_order_relaxed);
+            startupDiscardFrames2_ = int(std::lround(0.030 * double(in2Rate_)));
+            for (auto* u : in2Urbs_) {
+                if (submitUrbOnFd(fd2_, u) < 0) {
+                    int err = errno;
+                    if ((err == ENOSPC || err == EFBIG) && inFlightIn2_ >= 8) {
+                        KLOGW("USB2 HC capped ISO IN URBs at %d (errno=%d); continuing", inFlightIn2_, err);
+                        break;
+                    }
+                    KLOGW("USB2 SUBMITURB failed (%d in flight, %s) — disabling Mic 2 and continuing with Mic 1",
+                          inFlightIn2_, errnoText(err).c_str());
+                    discardAndDrainFd(fd2_, in2Urbs_, inFlightIn2_);
+                    hasMic2_ = false;
+                    usb2Disconnected_.store(true, std::memory_order_release);
+                    st_->mic2Active.store(false, std::memory_order_relaxed);
+                    break;
+                }
+                ++inFlightIn2_;
+            }
+            if (hasMic2_ && inFlightIn2_ == 0) {
+                hasMic2_ = false;
+                usb2Disconnected_.store(true, std::memory_order_release);
+                st_->mic2Active.store(false, std::memory_order_relaxed);
             }
         }
         try {
@@ -390,12 +418,22 @@ public:
             outUrbs_.clear();
             inFlightIn_ = inFlightOut_ = 0;
         }
+        if (outstanding2() > 0) {
+            KLOGE("USB close: %d Mic 2 URBs still in flight after drain; leaking URB buffers", outstanding2());
+            in2Urbs_.clear();
+            inFlightIn2_ = 0;
+        }
         freeIsoUrbs(inUrbs_);
         freeIsoUrbs(outUrbs_);
+        freeIsoUrbs(in2Urbs_);
         fd_ = -1;
+        fd2_ = -1;
+        hasMic2_ = false;
         if (st_) {
+            st_->mic2Active.store(false, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(st_->telMutex);
             st_->tel.open = false;
+            st_->tel.mic2Active = false;
         }
         st_ = nullptr;
     }
@@ -445,6 +483,12 @@ private:
         st.tel.ringFillMs = 1000.0 * double(st.liveRing.availableToRead()) / std::max(1, inRate_);
         st.tel.ringMarginMs = 1000.0 * st.resampler.margin.load(std::memory_order_relaxed) / std::max(1, inRate_);
         st.tel.driftPpm = (st.resampler.lastRatio.load(std::memory_order_relaxed) / std::max(1e-9, st.resampler.baseRatio) - 1.0) * 1e6;
+        st.tel.mic2Active = hasMic2_ && st.mic2Active.load(std::memory_order_relaxed) && !usb2Disconnected_.load(std::memory_order_acquire);
+        st.tel.actualRateIn2 = hasMic2_ ? in2Rate_ : 0;
+        st.tel.usb2PacketsOk = st.usb2PktsOk.load(std::memory_order_relaxed);
+        st.tel.usb2PacketsErr = st.usb2PktsErr.load(std::memory_order_relaxed);
+        st.tel.ring2FillMs = (hasMic2_ && in2Rate_ > 0) ? (1000.0 * double(st.liveRing2.availableToRead()) / double(in2Rate_)) : 0.0;
+        st.tel.drift2Ppm = hasMic2_ ? ((st.resampler2.lastRatio.load(std::memory_order_relaxed) / std::max(1e-9, st.resampler2.baseRatio) - 1.0) * 1e6) : 0.0;
         st.tel.cbMaxWorkMs = st.cbMaxWorkMs.load(std::memory_order_relaxed);
         st.tel.repInMs = inUrbMs_ + double(inPeriodUs_) * 1e-3;
         if (outStream_) {
@@ -472,8 +516,73 @@ private:
     // Before launch / after join the lifecycle thread owns these counts.
     // While running only the USB reaper updates them.
     int outstanding() const { return inFlightIn_ + inFlightOut_; }
+    int outstanding2() const { return inFlightIn2_; }
+
+    void initMic2IfConfigured(const EngineConfig& cfg, SharedEngineState& st) {
+        hasMic2_ = false;
+        fd2_ = -1;
+        inFlightIn2_ = 0;
+        usb2Disconnected_.store(false, std::memory_order_relaxed);
+        if (cfg.usb2Fd < 0 || cfg.usb2InEp == 0 || cfg.usb2InMaxPkt <= 0) return;
+        const int ch2 = std::max(1, cfg.usb2InChannels);
+        const int sub2 = std::clamp(cfg.usb2InSubframeBytes, 2, 4);
+        if (cfg.usb2InMaxPkt < ch2 * sub2) {
+            KLOGW("USB2 IN maxPacketSize smaller than one frame; ignoring Mic 2");
+            return;
+        }
+        fd2_ = cfg.usb2Fd;
+        in2Ep_ = uint8_t(cfg.usb2InEp);
+        in2MaxPkt_ = cfg.usb2InMaxPkt;
+        in2Ch_ = ch2;
+        in2Subframe_ = sub2;
+        in2Rate_ = (cfg.usb2InSampleRate > 0) ? cfg.usb2InSampleRate : 48000;
+        int spd2 = ioctl(fd2_, USBDEVFS_GET_SPEED);
+        if (spd2 < 1 || spd2 > 6) spd2 = cfg.usb2IsUac2 ? 3 : 2;
+        const bool hs2 = (spd2 >= 3);
+        const int bInt2 = std::clamp(cfg.usb2InBInterval, 1, 16);
+        in2PeriodUs_ = (hs2 ? 125 : 1000) << std::min(bInt2 - 1, 6);
+        in2PktsPerUrb_ = std::clamp(int(std::lround(500.0 / std::max(125, in2PeriodUs_))), 1, 8);
+        in2UrbMs_ = double(in2PktsPerUrb_ * in2PeriodUs_) * 1e-3;
+        in2FramesPerUrb_ = std::max(1, int(std::lround(double(in2Rate_) * in2UrbMs_ * 1e-3)));
+        in2NumUrbs_ = std::clamp(int(std::ceil(16.0 / std::max(0.25, in2UrbMs_))), 8, 32);
+
+        allocIsoUrbs(in2Urbs_, in2Ep_, in2MaxPkt_, in2PktsPerUrb_, in2NumUrbs_, false);
+        size_t maxFrames2 = size_t(in2PktsPerUrb_ * in2MaxPkt_ / std::max(1, in2Subframe_ * in2Ch_) + 256);
+        usbIn2InterleavedScratch_.assign(maxFrames2 * size_t(in2Ch_), 0.f);
+        usbIn2MonoScratch_.assign(maxFrames2, 0.f);
+        outMono2Scratch_.assign(outMonoScratch_.size(), 0.f);
+
+        const double margin2 = std::max(double(in2FramesPerUrb_), double(cfg.ringMarginMs) * 1e-3 * double(in2Rate_));
+        st.resetMic2Runtime(double(in2Rate_), double(outRate_), margin2, double(in2FramesPerUrb_));
+        hasMic2_ = true;
+        KLOGI("USB2 UAC IN ready: ep=0x%02x speed=%d rate=%d ch=%d subframe=%d urbs=%d urbMs=%.2f",
+              in2Ep_, spd2, in2Rate_, in2Ch_, in2Subframe_, in2NumUrbs_, in2UrbMs_);
+    }
+
+    static void discardAndDrainFd(int fd, std::vector<struct usbdevfs_urb*>& urbs, int& inFlight) {
+        if (fd < 0 || inFlight <= 0) return;
+        for (auto* u : urbs) ioctl(fd, USBDEVFS_DISCARDURB, u);
+        struct pollfd pfd{fd, POLLOUT, 0};
+        const int64_t deadline = nowMonoNs() + 200000000LL;
+        while (inFlight > 0 && nowMonoNs() < deadline) {
+            struct usbdevfs_urb* done = nullptr;
+            if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &done) == 0) {
+                if (!done) break;
+                --inFlight;
+                continue;
+            }
+            const int err = errno;
+            if (err == ENODEV || err == ESHUTDOWN) { inFlight = 0; break; }
+            pfd.revents = 0;
+            if (err == EINTR) continue;
+            if (err != EAGAIN) break;
+            if (poll(&pfd, 1, 10) < 0 && errno != EINTR) break;
+            if (pfd.revents & POLLNVAL) break;
+        }
+    }
 
     void discardAndDrainUrbs() {
+        discardAndDrainFd(fd2_, in2Urbs_, inFlightIn2_);
         if (fd_ < 0 || outstanding() <= 0) return;
         for (auto* u : inUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
         for (auto* u : outUrbs_) ioctl(fd_, USBDEVFS_DISCARDURB, u);
@@ -571,6 +680,10 @@ private:
     }
 
     int submitUrb(struct usbdevfs_urb* u) {
+        return submitUrbOnFd(fd_, u);
+    }
+
+    static int submitUrbOnFd(int fd, struct usbdevfs_urb* u) {
         u->status = 0;
         u->actual_length = 0;
         u->error_count = 0;
@@ -579,41 +692,107 @@ private:
             u->iso_frame_desc[p].actual_length = 0;
             u->iso_frame_desc[p].status = 0;
         }
-        return ioctl(fd_, USBDEVFS_SUBMITURB, u);
+        return ioctl(fd, USBDEVFS_SUBMITURB, u);
     }
 
-    // P0-4: Decode ALL channels into interleaved float and run AUTO/L/R/SUM ChannelMixer!
-    int convertUsbPacketToMono(const uint8_t* bytes, int byteLen, float* dst, int maxDst) {
-        const int stride = inCh_ * inSubframe_;
+    static int convertUsbPacketToMono(const uint8_t* bytes, int byteLen,
+                                      int inCh, int inSubframe,
+                                      std::vector<float>& interScratch,
+                                      ChannelMixer& mixer, int chMode,
+                                      float* dst, int maxDst) {
+        const int stride = inCh * inSubframe;
         if (stride <= 0 || byteLen < stride) return 0;
         const int frames = std::min(byteLen / stride, maxDst);
-        float* inter = usbInInterleavedScratch_.data();
-        if (inSubframe_ == 2) {
+        float* inter = interScratch.data();
+        if (inSubframe == 2) {
             constexpr float inv = 1.0f / 32768.0f;
-            for (int i = 0; i < frames * inCh_; ++i) {
+            for (int i = 0; i < frames * inCh; ++i) {
                 const uint8_t* p = bytes + i * 2;
                 int16_t s = int16_t(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
                 inter[i] = float(s) * inv;
             }
-        } else if (inSubframe_ == 3) {
+        } else if (inSubframe == 3) {
             constexpr float inv = 1.0f / 2147483648.0f;
-            for (int i = 0; i < frames * inCh_; ++i) {
+            for (int i = 0; i < frames * inCh; ++i) {
                 const uint8_t* p = bytes + i * 3;
                 int32_t v = int32_t((uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16)) << 8);
                 inter[i] = float(v) * inv;
             }
         } else {
             constexpr float inv = 1.0f / 2147483648.0f;
-            for (int i = 0; i < frames * inCh_; ++i) {
+            for (int i = 0; i < frames * inCh; ++i) {
                 const uint8_t* p = bytes + i * 4;
                 int32_t v = int32_t(uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
                                     (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24));
                 inter[i] = float(v) * inv;
             }
         }
-        const int chMode = st_->inputChannelMode.load(std::memory_order_relaxed);
-        st_->inputMixer.mixInterleavedFloat(inter, frames, inCh_, chMode, dst);
+        mixer.mixInterleavedFloat(inter, frames, inCh, chMode, dst);
         return frames;
+    }
+
+    int convertUsbPacketToMono(const uint8_t* bytes, int byteLen, float* dst, int maxDst) {
+        return convertUsbPacketToMono(bytes, byteLen, inCh_, inSubframe_,
+                                      usbInInterleavedScratch_, st_->inputMixer,
+                                      st_->inputChannelMode.load(std::memory_order_relaxed),
+                                      dst, maxDst);
+    }
+
+    void processCompletedIn2Urb(struct usbdevfs_urb* done) {
+        auto* st = st_;
+        const uint8_t* base = static_cast<const uint8_t*>(done->buffer);
+        size_t off = 0;
+        int totalFrames = 0;
+        for (int p = 0; p < done->number_of_packets; ++p) {
+            const auto& d = done->iso_frame_desc[p];
+            if (d.status == 0 && d.actual_length > 0) {
+                int avail = int(usbIn2MonoScratch_.size()) - totalFrames;
+                if (avail > 0) {
+                    totalFrames += convertUsbPacketToMono(
+                        base + off, int(d.actual_length),
+                        in2Ch_, in2Subframe_,
+                        usbIn2InterleavedScratch_, st->inputMixer2,
+                        st->inputChannelMode.load(std::memory_order_relaxed),
+                        usbIn2MonoScratch_.data() + totalFrames, avail);
+                }
+                st->usb2PktsOk.fetch_add(1, std::memory_order_relaxed);
+            } else if (d.status != 0) {
+                st->usb2PktsErr.fetch_add(1, std::memory_order_relaxed);
+            }
+            off += d.length;
+        }
+        if (totalFrames > 0) {
+            if (startupDiscardFrames2_ > 0) {
+                startupDiscardFrames2_ -= totalFrames;
+                return;
+            }
+            if (!st->liveRingPausedForTest()) {
+                st->liveRing2.write(usbIn2MonoScratch_.data(), size_t(totalFrames));
+            }
+            st->updateIn2Meters(usbIn2MonoScratch_.data(), totalFrames);
+        }
+    }
+
+    void disconnectMic2(bool zeroInFlight) {
+        if (zeroInFlight) inFlightIn2_ = 0;
+        usb2Disconnected_.store(true, std::memory_order_release);
+        if (st_) st_->mic2Active.store(false, std::memory_order_relaxed);
+    }
+
+    void resubmitMic2(struct usbdevfs_urb* done) {
+        for (int attempt = 0; ; ++attempt) {
+            if (stopFlag_.load(std::memory_order_acquire) || usb2Disconnected_.load(std::memory_order_relaxed)) return;
+            if (submitUrbOnFd(fd2_, done) == 0) {
+                ++inFlightIn2_;
+                return;
+            }
+            const int err = errno;
+            if (attempt < 2 && (err == EINTR || err == EAGAIN)) continue;
+            if (err == ENODEV || err == ESHUTDOWN || err == EBADF || inFlightIn2_ < 8) {
+                disconnectMic2(err == ENODEV || err == ESHUTDOWN);
+            }
+            return;
+        }
     }
 
     void processCompletedInUrb(struct usbdevfs_urb* done, int64_t tReap) {
@@ -694,7 +873,13 @@ private:
             }
             st->resampler.process(st->liveRing, mono, totalFrames, double(outRate_));
             st->vocalChain.syncParams(st->vocalParams);
-            for (int i = 0; i < totalFrames; ++i) mono[i] = st->vocalChain.process(mono[i]);
+            if (hasMic2_ && !usb2Disconnected_.load(std::memory_order_acquire) && int(outMono2Scratch_.size()) >= totalFrames) {
+                st->resampler2.process(st->liveRing2, outMono2Scratch_.data(), totalFrames, double(outRate_));
+                for (int i = 0; i < totalFrames; ++i)
+                    mono[i] = st->vocalChain.processDual(mono[i], outMono2Scratch_[size_t(i)]);
+            } else {
+                for (int i = 0; i < totalFrames; ++i) mono[i] = st->vocalChain.process(mono[i]);
+            }
             // Stereo AudioPlaybackCapture music (48 kHz) mixed AFTER the vocal chain: zero added vocal latency,
             // and never blocks (empty FIFO -> vocal only).
             if (outRate_ == 48000 && !musicScratch_.empty()) {
@@ -704,15 +889,22 @@ private:
         }
 
         const int mask = testing ? st->chirpChanMask.load(std::memory_order_relaxed) : 3;
+        const float pan = testing ? 0.f : std::clamp(st->vocalParams.outputPan.load(std::memory_order_relaxed), -1.f, 1.f);
+        const float gL = (pan > 0.f) ? (1.f - pan) : 1.f;
+        const float gR = (pan < 0.f) ? (1.f + pan) : 1.f;
         const float mg = (musicFrames > 0) ? st->musicGain.load(std::memory_order_relaxed) : 0.f;
         uint8_t* dst = static_cast<uint8_t*>(u->buffer);
         for (int i = 0; i < totalFrames; ++i) {
-            float v = std::clamp(mono[i], -1.f, 1.f);
-            float vl = v, vr = v;
+            float vl = mono[i] * gL;
+            float vr = mono[i] * gR;
+            float v = (outCh_ == 1) ? std::clamp(mono[i], -1.f, 1.f) : std::clamp(vl, -1.f, 1.f);
             if (i < musicFrames) {
-                vl = softClip(mono[i] + musicScratch_[size_t(i) * 2] * mg);
-                vr = softClip(mono[i] + musicScratch_[size_t(i) * 2 + 1] * mg);
+                vl = softClip(vl + musicScratch_[size_t(i) * 2] * mg);
+                vr = softClip(vr + musicScratch_[size_t(i) * 2 + 1] * mg);
                 v = (outCh_ == 1) ? 0.5f * (vl + vr) : vl;
+            } else {
+                vl = std::clamp(vl, -1.f, 1.f);
+                vr = std::clamp(vr, -1.f, 1.f);
             }
             for (int c = 0; c < outCh_; ++c) {
                 const float chSrc = (outCh_ == 1) ? v : (c == 0 ? vl : (c == 1 ? vr : v));
@@ -757,45 +949,82 @@ private:
 
     void usbReaperLoop() {
         setpriority(PRIO_PROCESS, 0, -19);
-        struct pollfd pfd{fd_, POLLOUT, 0};
         while (!stopFlag_.load(std::memory_order_acquire) && !usbDisconnected_.load(std::memory_order_relaxed)) {
-            const int pr = poll(&pfd, 1, 15);
+            const bool pollMic2 = hasMic2_ && !usb2Disconnected_.load(std::memory_order_acquire);
+            struct pollfd pfds[2]{
+                {fd_, POLLOUT, 0},
+                {pollMic2 ? fd2_ : -1, POLLOUT, 0}
+            };
+            const nfds_t nfds = pollMic2 ? 2 : 1;
+            const int pr = poll(pfds, nfds, 15);
             if (pr == 0) continue;
-            if (pr < 0 || (pfd.revents & (POLLNVAL | POLLHUP | POLLERR))) {
-                const int err = pr < 0 ? errno : ((pfd.revents & POLLNVAL) ? EBADF : ENODEV);
+            if (pr < 0) {
+                const int err = errno;
                 if (err == EINTR) continue;
                 pollReapErrors_.fetch_add(1, std::memory_order_relaxed);
                 requestRecovery(err);
                 break;
             }
-            for (int i = 0; i < inNumUrbs_ + outNumUrbs_; ++i) {
-                if (stopFlag_.load(std::memory_order_acquire) || usbDisconnected_.load(std::memory_order_relaxed)) break;
-                struct usbdevfs_urb* done = nullptr;
-                const int result = ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done);
-                if (result < 0 || !done) {
-                    const int err = result < 0 ? errno : EIO;
-                    if (err == EAGAIN) break; // completion queue empty
-                    if (err == EINTR) continue;
-                    pollReapErrors_.fetch_add(1, std::memory_order_relaxed);
-                    requestRecovery(err);
-                    break;
+            if (pfds[0].revents & (POLLNVAL | POLLHUP | POLLERR)) {
+                const int err = (pfds[0].revents & POLLNVAL) ? EBADF : ENODEV;
+                pollReapErrors_.fetch_add(1, std::memory_order_relaxed);
+                requestRecovery(err);
+                break;
+            }
+            if (pollMic2 && (pfds[1].revents & (POLLNVAL | POLLHUP | POLLERR))) {
+                disconnectMic2((pfds[1].revents & POLLNVAL) == 0);
+            }
+            if (pfds[0].revents & POLLOUT) {
+                for (int i = 0; i < inNumUrbs_ + outNumUrbs_; ++i) {
+                    if (stopFlag_.load(std::memory_order_acquire) || usbDisconnected_.load(std::memory_order_relaxed)) break;
+                    struct usbdevfs_urb* done = nullptr;
+                    const int result = ioctl(fd_, USBDEVFS_REAPURBNDELAY, &done);
+                    if (result < 0 || !done) {
+                        const int err = result < 0 ? errno : EIO;
+                        if (err == EAGAIN) break; // completion queue empty
+                        if (err == EINTR) continue;
+                        pollReapErrors_.fetch_add(1, std::memory_order_relaxed);
+                        requestRecovery(err);
+                        break;
+                    }
+                    const bool isOut = done->endpoint != inEp_;
+                    if (isOut) --inFlightOut_;
+                    else --inFlightIn_;
+                    if (done->status == -ENODEV || done->status == -ESHUTDOWN || done->status == -ENOENT) {
+                        auto& errors = isOut ? st_->usbOutUrbErr : st_->usbInUrbErr;
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                        requestRecovery(-done->status);
+                        break;
+                    }
+                    if (isOut) {
+                        accountOutUrb(done);
+                        fillOutUrb(done, false);
+                    } else {
+                        processCompletedInUrb(done, nowMonoNs());
+                    }
+                    resubmit(done, isOut);
                 }
-                const bool isOut = done->endpoint != inEp_;
-                if (isOut) --inFlightOut_;
-                else --inFlightIn_;
-                if (done->status == -ENODEV || done->status == -ESHUTDOWN || done->status == -ENOENT) {
-                    auto& errors = isOut ? st_->usbOutUrbErr : st_->usbInUrbErr;
-                    errors.fetch_add(1, std::memory_order_relaxed);
-                    requestRecovery(-done->status);
-                    break;
+            }
+            if (pollMic2 && !usb2Disconnected_.load(std::memory_order_acquire) && (pfds[1].revents & POLLOUT)) {
+                for (int i = 0; i < in2NumUrbs_; ++i) {
+                    if (stopFlag_.load(std::memory_order_acquire) || usb2Disconnected_.load(std::memory_order_acquire)) break;
+                    struct usbdevfs_urb* done = nullptr;
+                    const int result = ioctl(fd2_, USBDEVFS_REAPURBNDELAY, &done);
+                    if (result < 0 || !done) {
+                        const int err = result < 0 ? errno : EIO;
+                        if (err == EAGAIN) break;
+                        if (err == EINTR) continue;
+                        disconnectMic2(err == ENODEV || err == ESHUTDOWN);
+                        break;
+                    }
+                    --inFlightIn2_;
+                    if (done->status == -ENODEV || done->status == -ESHUTDOWN || done->status == -ENOENT) {
+                        disconnectMic2(done->status != -ENOENT);
+                        break;
+                    }
+                    processCompletedIn2Urb(done);
+                    resubmitMic2(done);
                 }
-                if (isOut) {
-                    accountOutUrb(done);
-                    fillOutUrb(done, false);
-                } else {
-                    processCompletedInUrb(done, nowMonoNs());
-                }
-                resubmit(done, isOut);
             }
         }
     }
@@ -830,14 +1059,26 @@ private:
             }
             st->resampler.process(st->liveRing, mono, n, double(self->outRate_));
             st->vocalChain.syncParams(st->vocalParams);
-            for (int i = 0; i < n; ++i) mono[i] = st->vocalChain.process(mono[i]);
+            if (self->hasMic2_ && !self->usb2Disconnected_.load(std::memory_order_acquire)
+                && int(self->outMono2Scratch_.size()) >= n) {
+                float* mono2 = self->outMono2Scratch_.data();
+                st->resampler2.process(st->liveRing2, mono2, n, double(self->outRate_));
+                for (int i = 0; i < n; ++i) mono[i] = st->vocalChain.processDual(mono[i], mono2[i]);
+            } else {
+                for (int i = 0; i < n; ++i) mono[i] = st->vocalChain.process(mono[i]);
+            }
         }
 
         const int mask = testing ? st->chirpChanMask.load(std::memory_order_relaxed) : 3;
+        const float pan = testing ? 0.f : std::clamp(st->vocalParams.outputPan.load(std::memory_order_relaxed), -1.f, 1.f);
+        const float gL = (pan > 0.f) ? (1.f - pan) : 1.f;
+        const float gR = (pan < 0.f) ? (1.f + pan) : 1.f;
         float* out = static_cast<float*>(audioData);
         for (int i = 0; i < n; ++i) {
             for (int c = 0; c < self->outCh_; ++c) {
-                out[i * self->outCh_ + c] = (mask & (1 << std::min(c, 1))) ? mono[i] : 0.f;
+                const int lane = std::min(c, 1);
+                const float g = (self->outCh_ == 1) ? 1.f : (lane == 0 ? gL : gR);
+                out[i * self->outCh_ + c] = (mask & (1 << lane)) ? (mono[i] * g) : 0.f;
             }
         }
         if (numFrames > n) {
@@ -892,6 +1133,22 @@ private:
     std::vector<float> usbInMonoScratch_;
     std::vector<float> outMonoScratch_;
     std::vector<float> musicScratch_;   // interleaved stereo music pulled per OUT URB
+
+    // Optional secondary USB capture input (Dual USB Mic)
+    bool hasMic2_ = false;
+    int fd2_ = -1;
+    uint8_t in2Ep_ = 0;
+    int in2MaxPkt_ = 0, in2Ch_ = 1, in2Subframe_ = 2, in2Rate_ = 48000;
+    int in2PeriodUs_ = 1000, in2PktsPerUrb_ = 1, in2NumUrbs_ = 16, in2FramesPerUrb_ = 48;
+    double in2UrbMs_ = 1.0;
+    int startupDiscardFrames2_ = 0;
+    int inFlightIn2_ = 0;
+    std::atomic<bool> usb2Disconnected_{false};
+    std::vector<struct usbdevfs_urb*> in2Urbs_;
+    std::vector<float> usbIn2InterleavedScratch_;
+    std::vector<float> usbIn2MonoScratch_;
+    std::vector<float> outMono2Scratch_;
+
     bool wasTesting_ = false;           // OUT thread only (E3 URB fill / E2 AAudio callback): test -> live edge
     std::atomic<int64_t> pollReapErrors_{0};
 

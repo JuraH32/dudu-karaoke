@@ -181,6 +181,19 @@ public class UsbAudioHelper {
     private volatile boolean hwBoostEnabled = false;
     private final List<UsbInterface> claimedInterfaces = new ArrayList<>();
 
+    // Secondary capture slot (optional 2nd USB mic on another port, tracked by getDeviceName())
+    private UsbDeviceConnection activeConn2;
+    private UsbDevice activeDevice2;
+    private int activeAcIfaceNum2 = -1;
+    private int activeCaptureFuId2 = -1;
+    private boolean activeIsUac2_2 = false;
+    private int activeCaptureChannels2 = 1;
+    private volatile float hwGainMinDb2 = -20f, hwGainMaxDb2 = 20f, hwGainCurDb2 = 0f;
+    private volatile boolean hwGainSupported2 = false;
+    private volatile boolean hwBoostSupported2 = false;
+    private volatile boolean hwBoostEnabled2 = false;
+    private final List<UsbInterface> claimedInterfaces2 = new ArrayList<>();
+
     public UsbAudioHelper(Context ctx) {
         this.ctx = ctx.getApplicationContext();
         this.usbManager = (UsbManager) this.ctx.getSystemService(Context.USB_SERVICE);
@@ -217,6 +230,44 @@ public class UsbAudioHelper {
     public UsbDevice pickBestMicDevice() {
         List<UsbDevice> list = listAudioDevices();
         return list.isEmpty() ? null : list.get(0);
+    }
+
+    /** Returns the highest-scoring USB audio device distinct from primary (by device path), or null. */
+    public UsbDevice pickSecondaryMicDevice(UsbDevice primary) {
+        if (primary == null) return null;
+        String primName = primary.getDeviceName();
+        for (UsbDevice d : listAudioDevices()) {
+            if (d.getDeviceName().equals(primName)) continue;
+            if (hasAudioInInterface(d)) return d;
+        }
+        return null;
+    }
+
+    private static boolean hasAudioInInterface(UsbDevice d) {
+        for (int i = 0; i < d.getInterfaceCount(); i++) {
+            UsbInterface ifc = d.getInterface(i);
+            if (ifc.getInterfaceClass() == UsbConstants.USB_CLASS_AUDIO && ifc.getInterfaceSubclass() == 2) {
+                for (int e = 0; e < ifc.getEndpointCount(); e++) {
+                    if (ifc.getEndpoint(e).getDirection() == UsbConstants.USB_DIR_IN
+                        && ifc.getEndpoint(e).getType() == UsbConstants.USB_ENDPOINT_XFER_ISOC) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public UsbDevice getActiveDevice2() {
+        synchronized (claimLock) { return activeDevice2; }
+    }
+
+    public String getSecondaryDeviceLabel() {
+        synchronized (claimLock) {
+            if (activeDevice2 == null) return "none";
+            String name = activeDevice2.getProductName() != null ? activeDevice2.getProductName() : deviceKey(activeDevice2);
+            return name + (hwGainSupported2 ? String.format(Locale.US, " (PGA %.0f dB)", hwGainCurDb2) : "");
+        }
     }
 
     public int scoreDevice(UsbDevice d, String savedKey) {
@@ -572,6 +623,169 @@ public class UsbAudioHelper {
     }
 
     /**
+     * Claims a secondary USB audio device (IN only) on another port alongside the primary device.
+     * Matched by getDeviceName(), so two identical USB adapters work simultaneously.
+     * Returns null on success or an error message on failure (never disturbs primary!).
+     */
+    public String claimAndConfigureSecondary(UsbDevice dev2, EngineConfig cfg) {
+        synchronized (claimLock) {
+            return claimAndConfigureSecondaryLocked(dev2, cfg);
+        }
+    }
+
+    private String claimAndConfigureSecondaryLocked(UsbDevice dev2, EngineConfig cfg) {
+        releaseSecondaryLocked(true);
+        cfg.usb2Fd = -1;
+        cfg.usb2InEp = 0;
+        if (dev2 == null || usbManager == null) return "No secondary USB device";
+        if (activeDevice != null && dev2.getDeviceName().equals(activeDevice.getDeviceName())) {
+            return "Secondary USB device is the same port as primary";
+        }
+        if (!usbManager.hasPermission(dev2)) return "Secondary USB permission not granted yet";
+
+        UsbDeviceConnection conn2 = usbManager.openDevice(dev2);
+        if (conn2 == null) return "UsbManager.openDevice(mic2) returned null";
+        byte[] raw = conn2.getRawDescriptors();
+        if (raw == null) { conn2.close(); return "Could not read secondary USB descriptors"; }
+        ParsedUsbAudio parsed = new ParsedUsbAudio();
+        parsed.device = dev2;
+        parseRawDescriptors(raw, parsed);
+
+        int prefRate = (cfg.sampleRate > 0) ? cfg.sampleRate : 48000;
+        StreamAlt inAlt = parsed.pickBestInput(prefRate);
+        if (inAlt == null) { conn2.close(); return "Secondary USB device has no PCM AudioStreaming IN alt-setting"; }
+
+        List<UsbInterface> claimed2 = new ArrayList<>();
+        UsbInterface acIf = findInterface(dev2, parsed.acIfaceNum, 0);
+        if (acIf != null) {
+            if (!conn2.claimInterface(acIf, true)) {
+                conn2.close();
+                return "Failed to claim secondary AudioControl interface " + parsed.acIfaceNum;
+            }
+            claimed2.add(acIf);
+        }
+        UsbInterface inZero = findInterface(dev2, inAlt.ifaceNum, 0);
+        UsbInterface inTarget = findInterface(dev2, inAlt.ifaceNum, inAlt.altSetting);
+        if (inTarget == null || !conn2.claimInterface(inZero != null ? inZero : inTarget, true)) {
+            cleanupInterfaceList(conn2, claimed2);
+            return "Failed to claim secondary IN streaming interface";
+        }
+        claimed2.add(inZero != null ? inZero : inTarget);
+
+        int chosenInRate = inAlt.chooseRate(prefRate);
+        if (inAlt.isUac2 && inAlt.clockSourceId > 0) {
+            List<Integer> uac2Rates = queryUac2Rates(conn2, parsed.acIfaceNum, inAlt.clockSourceId);
+            if (!uac2Rates.isEmpty()) {
+                inAlt.discreteRates = uac2Rates;
+                chosenInRate = inAlt.chooseRate(prefRate);
+            }
+            chosenInRate = setUac2ClockRateChecked(conn2, parsed.acIfaceNum, inAlt.clockSourceId, chosenInRate, "IN2");
+        }
+        if (!conn2.setInterface(inTarget)) {
+            cleanupInterfaceList(conn2, claimed2);
+            return "setInterface(IN2 alt=" + inAlt.altSetting + ") failed";
+        }
+        if (!inAlt.isUac2 && (inAlt.epRateControlSupported || inAlt.discreteRates.size() > 1 || inAlt.minRate > 0)) {
+            int sr = setUac1EndpointRate(conn2, inAlt.endpointAddr, chosenInRate);
+            boolean ok = sr >= 0;
+            if (sr < 0) {
+                boolean z = (inZero != null) && conn2.setInterface(inZero);
+                int sr2 = setUac1EndpointRate(conn2, inAlt.endpointAddr, chosenInRate);
+                ok = sr2 >= 0;
+                boolean back = conn2.setInterface(inTarget);
+                Log.w(TAG, "UAC1 IN2 rate retry: alt0=" + z + " SET_CUR=" + sr2 + " back=" + back);
+                if (!back) {
+                    cleanupInterfaceList(conn2, claimed2);
+                    return "setInterface(IN2 alt=" + inAlt.altSetting + ") failed after rate retry";
+                }
+            }
+            chosenInRate = readBackUac1Rate(conn2, inAlt.endpointAddr, chosenInRate, ok, "IN2");
+        }
+
+        activeAcIfaceNum2 = Math.max(0, parsed.acIfaceNum);
+        activeCaptureFuId2 = parsed.findCaptureFeatureUnit(inAlt.terminalLink);
+        activeIsUac2_2 = parsed.isUac2;
+        activeCaptureChannels2 = inAlt.channels;
+        initCaptureFeatureUnitSecondary(conn2, deviceKey(dev2), activeAcIfaceNum2, activeCaptureFuId2, activeIsUac2_2, activeCaptureChannels2);
+
+        activeConn2 = conn2;
+        activeDevice2 = dev2;
+        claimedInterfaces2.clear();
+        claimedInterfaces2.addAll(claimed2);
+
+        cfg.usb2Fd = conn2.getFileDescriptor();
+        cfg.usb2InEp = inAlt.endpointAddr;
+        cfg.usb2InMaxPkt = inAlt.maxPacketSize;
+        cfg.usb2InChannels = inAlt.channels;
+        cfg.usb2InSubframeBytes = inAlt.subframeBytes;
+        cfg.usb2InSampleRate = chosenInRate;
+        cfg.usb2InBInterval = inAlt.bInterval;
+        cfg.usb2IsUac2 = inAlt.isUac2;
+        Log.i(TAG, "Claimed secondary USB Audio OK: " + inAlt.summary() + " rate=" + chosenInRate
+            + " path=" + dev2.getDeviceName() + " FU=" + activeCaptureFuId2);
+        return null;
+    }
+
+    private void initCaptureFeatureUnitSecondary(UsbDeviceConnection conn, String devKey, int acIf, int fuId, boolean uac2, int channels) {
+        hwGainSupported2 = false;
+        hwBoostSupported2 = false;
+        hwBoostEnabled2 = false;
+        if (fuId < 0) return;
+        int wIndex = (fuId << 8) | acIf;
+        byte[] zero = new byte[] { 0 };
+        for (int ch = 0; ch <= Math.min(channels, 2); ch++) {
+            conn.controlTransfer(0x21, 0x01, (0x01 << 8) | ch, wIndex, zero, 1, 150);
+        }
+        short minQ8 = 0, maxQ8 = 0;
+        boolean gotRange = false;
+        if (!uac2) {
+            byte[] bMin = new byte[2], bMax = new byte[2];
+            int r1 = conn.controlTransfer(0xA1, 0x82, (0x02 << 8) | 0, wIndex, bMin, 2, 150);
+            int r2 = conn.controlTransfer(0xA1, 0x83, (0x02 << 8) | 0, wIndex, bMax, 2, 150);
+            if (r1 < 2 || r2 < 2) {
+                r1 = conn.controlTransfer(0xA1, 0x82, (0x02 << 8) | 1, wIndex, bMin, 2, 150);
+                r2 = conn.controlTransfer(0xA1, 0x83, (0x02 << 8) | 1, wIndex, bMax, 2, 150);
+            }
+            if (r1 >= 2 && r2 >= 2) {
+                minQ8 = (short) ((bMin[0] & 0xFF) | ((bMin[1] & 0xFF) << 8));
+                maxQ8 = (short) ((bMax[0] & 0xFF) | ((bMax[1] & 0xFF) << 8));
+                gotRange = true;
+            }
+        }
+        boolean isUnipolar = false;
+        if (gotRange && maxQ8 >= minQ8) {
+            hwGainSupported2 = true;
+            hwGainMinDb2 = (minQ8 == Short.MIN_VALUE) ? -40f : (minQ8 / 256.0f);
+            hwGainMaxDb2 = maxQ8 / 256.0f;
+            isUnipolar = (hwGainMinDb2 >= -1.0f && hwGainMaxDb2 >= 10.0f);
+            String gainPrefKey = "hw_gain_" + devKey;
+            float targetDb = prefs.contains(gainPrefKey) ? prefs.getFloat(gainPrefKey, 0f)
+                : (isUnipolar ? Math.round(hwGainMinDb2 + 0.75f * (hwGainMaxDb2 - hwGainMinDb2))
+                    : ((hwGainMaxDb2 >= 0f && hwGainMinDb2 <= 0f) ? 0f : hwGainMinDb2 + 0.8f * (hwGainMaxDb2 - hwGainMinDb2)));
+            float clamped = Math.max(hwGainMinDb2, Math.min(hwGainMaxDb2, targetDb));
+            short q8 = (short) Math.round(clamped * 256.0f);
+            byte[] val = new byte[] { (byte) (q8 & 0xFF), (byte) ((q8 >> 8) & 0xFF) };
+            for (int ch = 0; ch <= Math.min(channels, 2); ch++) {
+                conn.controlTransfer(0x21, 0x01, (0x02 << 8) | ch, wIndex, val, 2, 150);
+            }
+            hwGainCurDb2 = clamped;
+        }
+        byte[] agcCur = new byte[1];
+        int rAgc = conn.controlTransfer(0xA1, uac2 ? 0x01 : 0x81, (0x07 << 8) | 0, wIndex, agcCur, 1, 150);
+        if (rAgc < 1) rAgc = conn.controlTransfer(0xA1, uac2 ? 0x01 : 0x81, (0x07 << 8) | 1, wIndex, agcCur, 1, 150);
+        if (rAgc >= 1) {
+            hwBoostSupported2 = true;
+            String boostPrefKey = "hw_boost_" + devKey;
+            boolean wantBoost = prefs.contains(boostPrefKey) ? prefs.getBoolean(boostPrefKey, isUnipolar) : isUnipolar;
+            byte[] bVal = new byte[] { (byte) (wantBoost ? 1 : 0) };
+            for (int ch = 0; ch <= Math.min(channels, 2); ch++) {
+                conn.controlTransfer(0x21, 0x01, (0x07 << 8) | ch, wIndex, bVal, 1, 150);
+            }
+            hwBoostEnabled2 = wantBoost;
+        }
+    }
+
+    /**
      * P1-2: Unmute capture Feature Unit, read hardware PGA range, apply persisted/smart gain,
      * and configure UAC1 +20 dB Mic Boost / AGC (CS=0x07).
      * Note: On C-Media/Realtek 3.5mm adapters (0..24 dB unipolar range), 0 dB is MINIMUM gain
@@ -723,11 +937,49 @@ public class UsbAudioHelper {
     }
 
     private void cleanupFailedClaim(UsbDeviceConnection conn) {
-        for (UsbInterface iface : claimedInterfaces) {
+        cleanupInterfaceList(conn, claimedInterfaces);
+    }
+
+    private static void cleanupInterfaceList(UsbDeviceConnection conn, List<UsbInterface> list) {
+        for (UsbInterface iface : list) {
             try { conn.releaseInterface(iface); } catch (Exception ignored) {}
         }
-        claimedInterfaces.clear();
+        list.clear();
         try { conn.close(); } catch (Exception ignored) {}
+    }
+
+    public void releaseSecondary(boolean reattachKernel) {
+        synchronized (claimLock) {
+            releaseSecondaryLocked(reattachKernel);
+        }
+    }
+
+    private void releaseSecondaryLocked(boolean reattachKernel) {
+        if (activeConn2 == null) return;
+        int fd = activeConn2.getFileDescriptor();
+        if (activeDevice2 != null) {
+            for (UsbInterface iface : claimedInterfaces2) {
+                UsbInterface alt0 = findInterface(activeDevice2, iface.getId(), 0);
+                if (alt0 != null) {
+                    try { activeConn2.setInterface(alt0); } catch (Exception ignored) {}
+                }
+            }
+        }
+        for (UsbInterface iface : claimedInterfaces2) {
+            try { activeConn2.releaseInterface(iface); } catch (Exception ignored) {}
+        }
+        claimedInterfaces2.clear();
+        if (reattachKernel && fd >= 0 && activeAcIfaceNum2 >= 0) {
+            NativeAudioEngine.nativeReattachUsbDriver(fd, activeAcIfaceNum2);
+        }
+        try { activeConn2.close(); } catch (Exception ignored) {}
+        activeConn2 = null;
+        activeDevice2 = null;
+        activeAcIfaceNum2 = -1;
+        activeCaptureFuId2 = -1;
+        hwGainSupported2 = false;
+        hwBoostSupported2 = false;
+        hwBoostEnabled2 = false;
     }
 
     /** P1-3: Release ALL interfaces FIRST, then re-attach kernel driver on AudioControl LAST! */
@@ -738,6 +990,7 @@ public class UsbAudioHelper {
     }
 
     private void releaseClaimedLocked(boolean reattachKernel) {
+        releaseSecondaryLocked(reattachKernel);
         if (activeConn == null) return;
         int fd = activeConn.getFileDescriptor();
         if (activeDevice != null) {

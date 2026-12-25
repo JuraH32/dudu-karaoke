@@ -48,7 +48,9 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     jint usbFd, jint usbInEp, jint usbInMaxPkt, jint usbInCh, jint usbInSubframe,
     jint usbInRate, jint usbInBInterval, jboolean usbIsUac2, jboolean usbReapInCb,
     jint usbOutEp, jint usbOutMaxPkt, jint usbOutCh, jint usbOutSubframe, jint usbOutRate, jint usbOutBInterval,
-    jint bufferFrames, jboolean exactBufferBursts) {
+    jint bufferFrames, jboolean exactBufferBursts,
+    jint usb2Fd, jint usb2InEp, jint usb2InMaxPkt, jint usb2InCh, jint usb2InSubframe,
+    jint usb2InRate, jint usb2InBInterval, jboolean usb2IsUac2) {
 
     std::lock_guard<std::mutex> lock(gState.lifecycleMutex);
     gState.invalidateTrials();
@@ -96,6 +98,14 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeOpen(
     cfg.usbOutSubframeBytes = usbOutSubframe;
     cfg.usbOutSampleRate = usbOutRate;
     cfg.usbOutBInterval = usbOutBInterval;
+    cfg.usb2Fd = usb2Fd;
+    cfg.usb2InEp = usb2InEp;
+    cfg.usb2InMaxPkt = usb2InMaxPkt;
+    cfg.usb2InChannels = usb2InCh;
+    cfg.usb2InSubframeBytes = usb2InSubframe;
+    cfg.usb2InSampleRate = usb2InRate;
+    cfg.usb2InBInterval = usb2InBInterval;
+    cfg.usb2IsUac2 = (usb2IsUac2 == JNI_TRUE);
     gState.cfg = cfg;
 
     gUsingJavaVocal.store(false, std::memory_order_relaxed);
@@ -177,6 +187,29 @@ Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetKaraokeEnabled(JNIEnv*
 JNIEXPORT void JNICALL
 Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetInputChannelMode(JNIEnv*, jclass, jint mode) {
     gState.inputChannelMode.store(mode, std::memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeSetMic2AndPan(
+    JNIEnv*, jclass, jboolean mic2Enabled, jfloat mic2GainDb, jfloat outputPan) {
+    const float g2 = std::isfinite(mic2GainDb) ? std::clamp(float(mic2GainDb), -40.f, 48.f) : 0.f;
+    const float pan = std::isfinite(outputPan) ? std::clamp(float(outputPan), -1.f, 1.f) : 0.f;
+    gState.vocalParams.mic2Enabled.store(mic2Enabled == JNI_TRUE, std::memory_order_relaxed);
+    gState.vocalParams.mic2GainDb.store(g2, std::memory_order_relaxed);
+    gState.vocalParams.outputPan.store(pan, std::memory_order_relaxed);
+    gState.vocalParams.dirtySeq.fetch_add(1, std::memory_order_release);
+}
+
+JNIEXPORT void JNICALL
+Java_com_dudu_karaokelab_audio_NativeAudioEngine_nativeGetMic2Meters(JNIEnv* env, jclass, jfloatArray outArr) {
+    if (!outArr || env->GetArrayLength(outArr) < 4) return;
+    float m[4]{
+        gState.in2Peak.load(std::memory_order_relaxed),
+        gState.in2Rms.load(std::memory_order_relaxed),
+        gState.vocalChain.isGate2Open() ? 1.f : 0.f,
+        gState.mic2Active.load(std::memory_order_relaxed) ? 1.f : 0.f
+    };
+    env->SetFloatArrayRegion(outArr, 0, 4, m);
 }
 
 JNIEXPORT void JNICALL

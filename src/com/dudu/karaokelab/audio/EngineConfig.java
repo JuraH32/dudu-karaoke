@@ -97,6 +97,16 @@ public class EngineConfig {
     public int usbOutSampleRate = 48000;
     public int usbOutBInterval = 1;
 
+    // Secondary Direct USB UAC capture input (optional Dual USB Mic)
+    public int usb2Fd = -1;
+    public int usb2InEp = 0;
+    public int usb2InMaxPkt = 0;
+    public int usb2InChannels = 1;
+    public int usb2InSubframeBytes = 2;
+    public int usb2InSampleRate = 48000;
+    public int usb2InBInterval = 1;
+    public boolean usb2IsUac2 = false;
+
     public EngineConfig copy() {
         EngineConfig c = new EngineConfig();
         c.backend = backend;
@@ -139,6 +149,14 @@ public class EngineConfig {
         c.usbOutSubframeBytes = usbOutSubframeBytes;
         c.usbOutSampleRate = usbOutSampleRate;
         c.usbOutBInterval = usbOutBInterval;
+        c.usb2Fd = usb2Fd;
+        c.usb2InEp = usb2InEp;
+        c.usb2InMaxPkt = usb2InMaxPkt;
+        c.usb2InChannels = usb2InChannels;
+        c.usb2InSubframeBytes = usb2InSubframeBytes;
+        c.usb2InSampleRate = usb2InSampleRate;
+        c.usb2InBInterval = usb2InBInterval;
+        c.usb2IsUac2 = usb2IsUac2;
         return c;
     }
 
